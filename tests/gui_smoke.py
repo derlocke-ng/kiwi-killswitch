@@ -111,7 +111,8 @@ CASES = [
 ]
 
 # A Kiwi network: (name, status, hero title, hero tone, rows offered, locked)
-NET = {"network": "home", "vpn": "kiwi-home", "network_modes": "full network off",
+NET = {"network": "home", "vpn": "kiwi-home", "network_vpn": "kiwi-home",
+       "network_modes": "full network off",
        "network_locked": False, "network_gateways": "home gateway 10.9.0.2",
        "network_error": ""}
 NET_CASES = [
@@ -200,6 +201,9 @@ def run(app):
                   and not win._nav_rows["Mode and trusted node"].get_visible()
                   and win._nav_rows["Hardening"].get_visible())
         else:
+            check(f"{name}: the network's modes name the network's connection, never yours",
+                  all("wg-home" not in r.get_subtitle() for r in win._net_rows
+                      if r.get_title() != own), str([r.get_subtitle() for r in win._net_rows]))
             check(f"{name}: your own VPN, your connections and all your pages stay",
                   rows[-2:] == [own, "Off"] and win.vpn_group.get_visible()
                   and win._nav_rows["DNS"].get_visible()
@@ -217,6 +221,11 @@ def run(app):
             check(f"{name}: the modes can be picked", all(c.get_sensitive() for c in checks)
                   and win.arm_switch.get_sensitive())
         win.destroy()
+
+    win = gui.Window(app, FakeDaemon(dict(NET_CASES[0][1], network_vpn="work-ovpn")))
+    titles = [r.get_title() for r in win._vpn_rows]
+    check("the network's own connection is not in your list", titles == ["wg-home"], str(titles))
+    win.destroy()
 
     d = FakeDaemon(NET_CASES[0][1])
     win = gui.Window(app, d)

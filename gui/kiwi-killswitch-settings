@@ -404,8 +404,8 @@ class Window(Adw.ApplicationWindow):
 
         pp = Adw.PreferencesPage()
         pp.add(hero)
+        pp.add(self.net_group)          # the network's modes first, when there is one
         pp.add(self.vpn_group)
-        pp.add(self.net_group)
         pp.add(nav)
 
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
@@ -435,6 +435,9 @@ class Window(Adw.ApplicationWindow):
             vpns = list(self.d.list_vpns())
         except GLib.Error:
             vpns = []
+        # beside a network, its own connection is its modes, not one of yours
+        if self._status.get("network"):
+            vpns = [v for v in vpns if v[0] != self._status.get("network_vpn")]
         current = self._val("vpn")
         # only while the TUNNEL is the exit — on a trusted node the selected
         # connection is not what is protecting anything
@@ -515,7 +518,8 @@ class Window(Adw.ApplicationWindow):
         self._net_rows = []
         esc = GLib.markup_escape_text
         net = str(st.get("network") or "")
-        vpn = str(st.get("vpn") or "")
+        # the network's own connection — in `own`, `vpn` is the person's
+        vpn = str(st.get("network_vpn") or st.get("vpn") or "")
         current = str(st.get("network_mode") or "")
         locked = bool(st.get("network_locked"))
         gw = " or the network's gateway" if st.get("network_gateways") else ""
@@ -645,6 +649,7 @@ class Window(Adw.ApplicationWindow):
         # for your own setup stay, unless the network locks this computer —
         # then the network decides the connection, the nodes and DNS.
         self.vpn_group.set_visible(not locked)
+        self.vpn_group.set_title("Your own VPN connections" if net else "Protected connection")
         self.vpn_group.set_description(VPN_BESIDE if net else VPN_ALONE)
         self.net_group.set_visible(bool(net))
         for title in ("DNS", "Mode and trusted node", "kiwi-nodes"):
