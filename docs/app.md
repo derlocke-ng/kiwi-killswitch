@@ -28,7 +28,7 @@ Settings:
 
 | Entry | What ticking it does |
 |---|---|
-| "home (Kiwi network)" | Only on a computer in a Kiwi network: the network's connection with the network's settings, mode `full`. Under it, the switch "Only the network" chooses mode `network`, and "Settings from home" shows what the network's file decides (read only). |
+| "home (Kiwi network)" | Only on a computer in a Kiwi network: the network's connection with the network's settings, mode `full`. Under it, the switch "Only the network" chooses mode `network` (when the network offers both modes), and "Settings from home" shows what the network's file decides (read only). |
 | one of your VPN connections | Protects that connection with your own settings (mode `own` on a Kiwi network). The label on the right says PROTECTING, CONNECTED or OFF. |
 | "No VPN (a trusted node only)" | Shown when you have a trusted kiwi-node. Only the node protects you, on its network; anywhere else everything is blocked. |
 | Off | Turns the kill switch off. |
