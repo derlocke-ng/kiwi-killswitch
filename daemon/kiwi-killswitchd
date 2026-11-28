@@ -2187,7 +2187,7 @@ class Firewall:
               "  }", "}"]
         return self._wrap(o, [])
 
-    def network_open(self, exits, mesh, resolvers):
+    def network_open(self, exits, mesh, resolvers, p=None):
         """A Kiwi network's `network` mode: the Internet stays open.
 
         Not a kill switch, and the status never says it is. What it does hold:
@@ -2202,27 +2202,54 @@ class Firewall:
           blocklist) and only through the network; with no path to them,
           lookups are dropped rather than sent anywhere else.
 
-        Output only, like node mode: nothing here is about what may come in."""
+        The person's own settings apply here too, as in `full`: an always-
+        allowed network (`bypass_subnets`, `allow_lan`) and a management
+        network may be reached around the mesh block — after the DNS rules, so
+        they do not become DNS holes, exactly as in the full ruleset. And with
+        `strict` hardening (the default) the same DNS and mesh rules cover what
+        this machine forwards for containers and VMs: forwarded packets never
+        pass the output hook. (`paranoid` adds nothing here: its netdev layer
+        guards a kill switch's drop policy, and this mode has none.)
+
+        Nothing inbound is filtered, as in node mode: `allow_in_ports` and
+        `strict_input` have nothing to open or tighten."""
+        p = p or {}
         ex = [e for e in dict.fromkeys(exits) if valid_iface(e)]
+        allowed = subnets_of(p.get("bypass_subnets", ""))
+        if truthy(p.get("allow_lan")):
+            allowed += Net.lan_subnets()
+        mgmt = subnets_of(p.get("mgmt_subnets", ""))
+
+        def rules():
+            out = []
+            for r in dict.fromkeys(resolvers):
+                if not (ex and is_literal_ip(r)):
+                    continue
+                fam = "ip6" if is_ipv6(r) else "ip"
+                out += [f'    oifname {self._set(ex)} {fam} daddr {r} udp dport 53 '
+                        'accept comment "network dns"',
+                        f'    oifname {self._set(ex)} {fam} daddr {r} tcp dport {{ 53, 853 }} '
+                        'accept comment "network dns"']
+            out += ['    udp dport 53 counter drop comment "dns: the network\'s resolvers only"',
+                    '    tcp dport { 53, 853 } counter drop comment "dns: the network\'s resolvers only"']
+            out += self._subnet_rules(allowed, "bypass")
+            out += self._subnet_rules(mgmt, "mgmt")
+            for sn in dict.fromkeys(n for n in map(norm_subnet, mesh) if n):
+                fam = "ip6" if is_ipv6(sn) else "ip"
+                via = f"oifname != {self._set(ex)} " if ex else ""
+                out.append(f'    {fam} daddr {sn} {via}counter drop comment "mesh off the network"')
+            return out
+
         o = [f"table inet {TABLE} {{", "  chain output {",
              f"    type filter hook output priority {PRIO}; policy accept;",
              '    oifname "lo" accept',
              '    udp sport 68 udp dport 67 accept comment "dhcp4"']
-        for r in dict.fromkeys(resolvers):
-            if not (ex and is_literal_ip(r)):
-                continue
-            fam = "ip6" if is_ipv6(r) else "ip"
-            o += [f'    oifname {self._set(ex)} {fam} daddr {r} udp dport 53 '
-                  'accept comment "network dns"',
-                  f'    oifname {self._set(ex)} {fam} daddr {r} tcp dport {{ 53, 853 }} '
-                  'accept comment "network dns"']
-        o += ['    udp dport 53 counter drop comment "dns: the network\'s resolvers only"',
-              '    tcp dport { 53, 853 } counter drop comment "dns: the network\'s resolvers only"']
-        for sn in dict.fromkeys(n for n in map(norm_subnet, mesh) if n):
-            fam = "ip6" if is_ipv6(sn) else "ip"
-            via = f"oifname != {self._set(ex)} " if ex else ""
-            o.append(f'    {fam} daddr {sn} {via}counter drop comment "mesh off the network"')
-        o += ["  }", "}"]
+        o += rules() + ["  }"]
+        if p.get("hardening") in ("strict", "paranoid"):
+            o += ["  chain forward {",
+                  f"    type filter hook forward priority {PRIO}; policy accept;"]
+            o += rules() + ["  }"]
+        o.append("}")
         return self._wrap(o, [])
 
     def hard_block(self, p):
@@ -3156,7 +3183,7 @@ class KillSwitch:
         resolvers = list(pol.dns)
         if not resolvers and ev.vpn_iface:
             resolvers = [r for r in Net.conn_dns(pol.vpn) if is_literal_ip(r)]
-        ok = self._load(self.fw.network_open(exits, self._mesh_to_block(pol), resolvers))
+        ok = self._load(self.fw.network_open(exits, self._mesh_to_block(pol), resolvers, p))
         if not ok:
             # the same answer as node mode: a ruleset that will not load ends
             # in a block, even for a mode that is meant to be open
@@ -3173,6 +3200,10 @@ class KillSwitch:
         else:
             ev.dns_path = "blocked"
             self._aux("dns", self.dns.clear)
+        # the management rule keeps its subnets off a full tunnel; here the
+        # tunnel is not the default route, but the rule follows the setting
+        # in every armed mode, so switching modes never leaves a stale one
+        self._aux("mgmt", self._sync_mgmt, p)
         self._cancel_watchdog()
         self._aux("network connection", self.conn.ensure, pol, mode, bool(ev.gw_node))
 
@@ -3660,7 +3691,12 @@ class Service:
                 self.ks.disarm()
             return None
         if method == "SetMode":
+            was_armed = cfg["armed"]
             self.ks.request_mode(str(params.unpack()[0]).strip())
+            if not was_armed and cfg["armed"]:
+                # from off into a mode that arms: that is arming, and the
+                # deadman covers arming (as Arm does without a network)
+                self.ks._arm_deadman()
             return None
         if method == "Apply":
             if cfg.promote(self.ks.refuse_setting):

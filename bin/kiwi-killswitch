@@ -51,9 +51,11 @@ usage: kiwi-killswitch <command>
   mode                   on a Kiwi network: its name, this computer's mode, the
                          modes it allows
   mode <full|network|own|off>
-                         full and network are the network's modes; own is your
-                         own VPN and settings, as without a network; refused
-                         only when the network locks this computer
+                         full: the network, everything through it; network:
+                         the network, only the network; own: your own
+                         connection and settings, as without a network (or:
+                         arm <name>); off. Refused only when the network
+                         locks this computer
 
   config                 the settings currently in effect
   pending                staged changes, not applied yet
@@ -93,17 +95,29 @@ case "${1:-status}" in
                   echo "this computer is not on a Kiwi network" >&2
                   exit 1
               fi
-              echo "network: $net"
-              echo "mode:    $(sed -n 's/^network_mode = //p' <<<"$st")$(grep -qx 'network_locked = true' <<<"$st" && echo '  (set by your network)')"
+              # the same one list as the Quick Settings menu: the network,
+              # your own connections, off
               modes="$(sed -n 's/^network_modes = //p' <<<"$st")"
-              if grep -qx 'network_locked = true' <<<"$st"; then
-                  echo "allowed: $modes"
+              locked=""; grep -qx 'network_locked = true' <<<"$st" && locked=1
+              case "$(sed -n 's/^network_mode = //p' <<<"$st")" in
+                  full)    now="$net (Kiwi network), everything through it" ;;
+                  network) now="$net (Kiwi network), only the network" ;;
+                  own)     now="your own connection $(sed -n 's/^vpn = //p' <<<"$st")" ;;
+                  *)       now="off" ;;
+              esac
+              echo "now:     $now${locked:+  (set by your network)}"
+              if [[ -n $locked ]]; then
+                  echo "choices: none — set by your network"
               else
-                  # the network adds its modes; your own and off stay yours
-                  m=""; for x in $modes; do [[ $x == off ]] || m+="$x "; done
-                  echo "allowed: ${m}own off"
+                  echo "choices:"
+                  [[ " $modes " == *" full "* ]] && \
+                      echo "  kiwi-killswitch mode full      $net (Kiwi network), everything through it"
+                  [[ " $modes " == *" network "* ]] && \
+                      echo "  kiwi-killswitch mode network   $net (Kiwi network), only the network"
+                  echo "  kiwi-killswitch arm <name>     one of your own connections (see: kiwi-killswitch list)"
+                  echo "  kiwi-killswitch mode off       off"
               fi
-              echo "now:     $(sed -n 's/^detail = //p' <<<"$st")" ;;
+              echo "detail:  $(sed -n 's/^detail = //p' <<<"$st")" ;;
     list)     call ListVpns | sed -E "s/^\(\[?//; s/\]?,?\)$//; s/\), \(/\n/g; s/[()']//g" ;;
     vpn)      call SetPending vpn "${2?connection name (empty for none)}" >/dev/null
               echo "staged vpn=${2} — run 'kiwi-killswitch apply'" ;;

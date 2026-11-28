@@ -50,15 +50,18 @@ async function main() {
     const toggle = Stubs.added[0].quickSettingsItems[0];
     const items = () => toggle._vpns.items;
     const labels = () => JSON.stringify(items().map(i => i.label));
+    const DOT = Stubs.Ornament.DOT;
+    const item = label => items().find(i => i.label === label);
+    const only = () => item('Only the network');
+    const idle = () => !toggle._busy;      // a daemon call has come back
 
-    await until(() => toggle.menu.header?.subtitle === 'home' && items().length === 4);
-    check('a network: the menu is headed with its name', toggle.menu.header?.subtitle === 'home',
-        JSON.stringify(toggle.menu.header));
-    check('...and offers exactly the modes it allows',
-        labels() === JSON.stringify(['Everything through the VPN', 'Only the network (and its DNS)',
-            'Off', 'Set by your network']), labels());
-    check('locked: none of them can be picked', items().every(i => !i.sensitive));
-    check('...the one in force is marked', items()[0].ornament === Stubs.Ornament.DOT);
+    // locked to full
+    await until(() => labels().includes('home (Kiwi network)') && items().length === 3);
+    check('locked: the network is one entry, its switch fixed, set by your network',
+        labels() === JSON.stringify(['home (Kiwi network)', 'Only the network',
+            'Set by your network']), labels());
+    check('...nothing can be picked, the network is the one marked, the switch off (full)',
+        items().every(i => !i.sensitive) && items()[0].ornament === DOT && only().state === false);
     check('...the toggle is on, and says who decides', toggle.checked &&
         toggle.subtitle === 'Blocking everything · set by your network', toggle.subtitle);
     check('...with the warning icon while it blocks', toggle.iconName === 'dialog-warning-symbolic',
@@ -75,44 +78,57 @@ async function main() {
     rewritePolicy(p => {
         p.locked = false;
     });
-    const unlocked = JSON.stringify(['Everything through the VPN', 'Only the network (and its DNS)',
-        '— Your own VPN', 'own-wg', 'Off']);
-    await until(() => labels() === unlocked && items().every(i => i.sensitive));
-    check('unlocked: the network\'s modes, then your own VPN as without a network, then Off',
-        labels() === unlocked, labels());
-    check('...all of them can be picked, and the network\'s own connection is not in your list',
-        items().every(i => i.sensitive) && !labels().includes('kiwi-home'));
+    const one = JSON.stringify(['home (Kiwi network)', 'Only the network', 'own-wg', 'Off']);
+    await until(() => labels() === one && items().every(i => i.sensitive));
+    check('unlocked: one list as without a network — the network, your own connections, Off',
+        labels() === one, labels());
+    check('...no headings, no mode list, and the network\'s own connection is not in yours',
+        !labels().includes('Your own') && !labels().includes('Everything')
+        && !labels().includes('kiwi-home'));
 
-    items()[1].activate();
-    await until(() => toggle.subtitle === 'Only home — internet direct');
-    check('network: the subtitle says the Internet goes direct',
-        toggle.subtitle === 'Only home — internet direct', toggle.subtitle);
+    only().toggle();
+    await until(() => idle() && toggle.subtitle === 'Only home — internet direct' && only()?.state === true);
+    check('"Only the network" on: network mode, the Internet goes direct',
+        toggle.subtitle === 'Only home — internet direct' && only().state === true, toggle.subtitle);
     check('...with the open padlock, never the closed one',
         toggle.iconName === 'changes-allow-symbolic', toggle.iconName);
-    check('...and network is the one marked', items()[1].ornament === Stubs.Ornament.DOT &&
-        items()[0].ornament === Stubs.Ornament.NONE);
+    check('...and the network is still the one marked', items()[0].ornament === DOT);
 
-    items()[3].activate();
-    await until(() => items()[3]?.ornament === Stubs.Ornament.DOT);
-    check('your own VPN: picking it protects it with your own settings, as without a network',
-        items()[3].ornament === Stubs.Ornament.DOT && items()[1].ornament === Stubs.Ornament.NONE
-        && toggle.checked, labels());
+    only().toggle();
+    await until(() => idle() && only()?.state === false && toggle.iconName !== 'changes-allow-symbolic');
+    check('"Only the network" off: everything through the VPN again (full)',
+        only().state === false && toggle.iconName !== 'changes-allow-symbolic', toggle.subtitle);
 
-    items()[4].activate();
-    await until(() => toggle.subtitle === 'Off' && !toggle.checked);
-    check('off: the toggle is off', !toggle.checked && toggle.subtitle === 'Off', toggle.subtitle);
+    item('own-wg').activate();
+    await until(() => idle() && item('own-wg')?.ornament === DOT);
+    check('your own connection: picking it protects it with your own settings, as before',
+        item('own-wg').ornament === DOT && items()[0].ornament !== DOT && toggle.checked, labels());
+    check('...and the network\'s switch goes, it is not the pick',
+        labels() === JSON.stringify(['home (Kiwi network)', 'own-wg', 'Off']), labels());
 
+    item('Off').activate();
+    await until(() => idle() && toggle.subtitle === 'Off' && !toggle.checked);
+    check('Off: the toggle is off', !toggle.checked && toggle.subtitle === 'Off'
+        && item('Off').ornament === DOT, toggle.subtitle);
+
+    items()[0].activate();
+    await until(() => idle() && items()[0].ornament === DOT && toggle.checked && only());
+    check('picking the network again: its default, with the switch back',
+        items()[0].ornament === DOT && toggle.checked && only().state === false, labels());
+
+    item('Off').activate();
+    await until(() => idle() && !toggle.checked);
     toggle.checked = true;
     toggle.emit('clicked');
-    await until(() => items()[0].ornament === Stubs.Ornament.DOT && toggle.checked);
-    check('switching it on again picks the network\'s default',
-        items()[0].ornament === Stubs.Ornament.DOT && toggle.checked);
+    await until(() => idle() && items()[0].ornament === DOT && toggle.checked);
+    check('switching it on from off picks the network\'s default',
+        items()[0].ornament === DOT && toggle.checked);
 
     GLib.unlink(policyPath);
-    await until(() => toggle.menu.header?.subtitle === '' && !labels().includes('Everything'));
-    check('the network goes: your connection list as without a network, the name gone',
-        toggle.menu.header?.subtitle === '' && labels().includes('own-wg')
-        && labels().includes('kiwi-home') && !labels().includes('Everything'), labels());
+    await until(() => !labels().includes('Kiwi network') && labels().includes('kiwi-home'));
+    check('the network goes: your connection list exactly as without a network',
+        labels().includes('own-wg') && labels().includes('kiwi-home')
+        && !labels().includes('Kiwi network'), labels());
 
     ext.disable();
 }

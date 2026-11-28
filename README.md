@@ -174,9 +174,12 @@ kiwi-killswitch mode network    # switch to another one
 kiwi-killswitch arm my-vpn      # protect your own connection: mode own
 ```
 
-Quick Settings and the app show the network's name and its modes, then your own VPN
-connections as before, then Off. A network can lock a computer to one mode; then only
-its modes are shown, marked "Set by your network", and none can be changed. A file
+Quick Settings keeps one list, as before: the network ("home (Kiwi network)"), your own
+VPN connections, Off. When the network is the pick, a switch under it, "Only the
+network", chooses between `full` and `network`. A network can lock a computer to one
+mode; then only the network's entry is shown, marked "Set by your network", and
+nothing can be changed. Which of your settings apply in which mode is in
+[docs/network.md](docs/network.md#which-setting-applies-where). A file
 that cannot be used is refused as a whole and the last good policy stays in force.
 Details are in [docs/network.md](docs/network.md).
 

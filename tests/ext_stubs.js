@@ -56,6 +56,30 @@ export class PopupSeparatorMenuItem extends Item {
     }
 }
 
+export class PopupSwitchMenuItem extends Item {
+    constructor(label, active) {
+        super(label);
+        this.state = Boolean(active);
+        this._toggled = [];
+    }
+
+    connect(signal, cb) {
+        if (signal === 'toggled')
+            this._toggled.push(cb);
+        else
+            super.connect(signal, cb);
+    }
+
+    setToggleState(on) {
+        this.state = Boolean(on);
+    }
+
+    toggle() {          // what a click does
+        this.state = !this.state;
+        this._toggled.forEach(cb => cb(this, this.state));
+    }
+}
+
 export class PopupMenuSection {
     constructor() {
         this.items = [];

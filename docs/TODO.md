@@ -21,6 +21,15 @@ is touched and no setting refused.
   across reboots, among the file's modes. The first draft (PR #6) had `vpn`,
   `split` and `dns`; the owner found two "network-ish" modes that differed only
   in DNS unreadable, so they became one, and the draft's words are refused.
+- **Every setting audited** (fourth round): each setting in `SETTABLE` in each
+  case, no file / `own` / `full` / `network` / locked, is now a lab check
+  (`netsettings`, 117 checks) and a table in network.md. Against the daemon
+  before the audit 6 cells failed: in `network` mode `bypass_subnets`,
+  `allow_lan` and `mgmt_subnets` did nothing (the mesh block dropped them),
+  `hardening` gave forwarded traffic no rules at all, and picking a mode from
+  Off did not start the deadman. Fixed. The Quick Settings menu became one
+  list again: the network as an entry with an "Only the network" switch, your
+  own connections, Off.
 - **The file adds, it does not take away.** The second cut refused the
   person's own settings under any file and offered only the network's modes:
   a computer that joined a network lost its own VPN, nodes and DNS without

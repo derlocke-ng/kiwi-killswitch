@@ -15,7 +15,7 @@ set -u
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 all=(validate endpoints nm rulesets failclosed inject mgmt net6 arp classify fwd churn monitor dbus
-     netfile netabsent netfull netgateway netnetwork netoff netbad netlocked netown netfallback netdbus
+     netfile netabsent netfull netgateway netnetwork netoff netbad netlocked netown netsettings netfallback netdbus
      ext gui)
 groups=("$@")
 (( ${#groups[@]} )) || groups=("${all[@]}")

@@ -46,17 +46,6 @@ function reason(e) {
     return e.message.replace(/^GDBus\.Error:\S+\s+/, '');
 }
 
-// A Kiwi network's modes, as one line each in the menu. A function, not a
-// table: gettext must not run before GNOME has registered the extension.
-function modeLabel(mode) {
-    switch (mode) {
-    case 'full': return _('Everything through the VPN');
-    case 'network': return _('Only the network (and its DNS)');
-    case 'off': return _('Off');
-    default: return mode;
-    }
-}
-
 // For a daemon that predates the `state` field — the two halves of this app
 // are installed separately, so a new toggle can meet an old daemon.
 function legacyState(st) {
@@ -119,44 +108,61 @@ class KillSwitchToggle extends QuickSettings.QuickMenuToggle {
         return false;
     }
 
-    // On a Kiwi network the menu offers the network's modes. Unless the
-    // network locks this computer, it ADDS them: below come your own VPN
-    // connections exactly as without a network (picking one protects it with
-    // your own settings, the `own` mode), and Off. Locked, only the file's
-    // modes are shown, and none can be picked.
+    // On a Kiwi network the menu is still ONE list of things to protect, as
+    // without a network: the network itself first ("home (Kiwi network)"),
+    // then your own connections, then Off. When the network is the pick, one
+    // switch under it says how much of it: "Only the network" off is `full`
+    // (everything through it), on is `network`. Picking one of your own
+    // connections protects it with your own settings (`own`), as before.
+    // Locked: only the network's entry, its switch fixed as the file says.
     _buildModeList(st, vpns) {
         const modes = String(st.network_modes || '').split(' ').filter(m => m);
         const locked = Boolean(st.network_locked);
+        const mode = String(st.network_mode || '');
         const own = locked ? [] : vpns.filter(([name]) => name !== st.network_vpn);
-        if (this._same(['net', st.network, modes, st.network_mode, locked, own, st.vpn]))
+        if (this._same(['net', st.network, modes, mode, locked, own, st.vpn]))
             return;
-        this.menu.setHeader('network-vpn-symbolic', _('Kiwi Kill Switch'), st.network);
+        this.menu.setHeader('network-vpn-symbolic', _('Kiwi Kill Switch'), '');
         this._vpns.removeAll();
-        const add = (label, mode, method, arg, on) => {
+        const pick = (label, method, arg, on) => {
             const item = new PopupMenu.PopupMenuItem(label);
             item.connect('activate', () => this._act(method,
                 new GLib.Variant('(s)', [arg])));
             item.setOrnament(on ? PopupMenu.Ornament.DOT : PopupMenu.Ornament.NONE);
             item.setSensitive(!locked);
             this._vpns.addMenuItem(item);
+            return item;
         };
-        for (const mode of modes) {
-            if (mode !== 'off' || locked)
-                add(modeLabel(mode), mode, 'SetMode', mode, mode === st.network_mode);
+
+        // the network: which of its modes "picking it" means — the one in
+        // force, else its default, else whichever of the two it offers
+        const usable = ['full', 'network'].filter(m => modes.includes(m));
+        const onNet = mode === 'full' || mode === 'network';
+        const target = onNet ? mode
+            : usable.includes(st.network_default) ? st.network_default : usable[0];
+        const net = pick(_('%s (Kiwi network)').replace('%s', st.network),
+            'SetMode', target || 'full', onNet);
+        if (!target)
+            net.setSensitive(false);
+        if (onNet && usable.length === 2) {
+            const only = new PopupMenu.PopupSwitchMenuItem(_('Only the network'),
+                mode === 'network');
+            only.connect('toggled', (_item, on) => this._act('SetMode',
+                new GLib.Variant('(s)', [on ? 'network' : 'full'])));
+            only.setSensitive(!locked);
+            this._vpns.addMenuItem(only);
         }
-        if (!locked) {
-            if (own.length > 0)
-                this._vpns.addMenuItem(new PopupMenu.PopupSeparatorMenuItem(_('Your own VPN')));
-            for (const [name, _type, active] of own) {
-                add(active === 'yes' ? `${name}  ✓` : name, 'own', 'Arm', name,
-                    st.network_mode === 'own' && st.vpn === name);
-            }
-            add(modeLabel('off'), 'off', 'SetMode', 'off', st.network_mode === 'off');
-        } else {
+        if (locked) {
             const note = new PopupMenu.PopupMenuItem(_('Set by your network'));
             note.setSensitive(false);
             this._vpns.addMenuItem(note);
+            return;
         }
+        for (const [name, _type, active] of own) {
+            pick(active === 'yes' ? `${name}  ✓` : name, 'Arm', name,
+                mode === 'own' && st.vpn === name);
+        }
+        pick(_('Off'), 'SetMode', 'off', mode === 'off');
     }
 
     _buildVpnList(vpns, current) {

@@ -981,6 +981,212 @@ def t_netown():
         peer.close()
 
 
+def t_netsettings():
+    """Every setting in SETTABLE, in each case: no file (as 0.2.5), own, full,
+    network, locked (to full). Staged through the real D-Bus handler, applied,
+    and checked where it acts: the loaded ruleset, resolved, policy rules, the
+    daemon's timers. docs/network.md, "Which setting applies where", is this
+    table in words."""
+    peer = Peer()
+    orig_doh = ksd.Resolver._doh_query
+    try:
+        real = lan(peer)
+        sh("ip", "link", "add", "nic1", "type", "dummy")
+        sh("ip", "link", "set", "nic1", "up")
+        fake_physical("lan0", "nic1")
+        mine = {"name": "m1", "ip": "10.9.0.2", "mac": real, "dns": "10.9.0.2"}
+        # both VPNs name their servers by hostname, so the DoH settings show
+        answers = {"own.example": ["198.51.100.7"], "vpn.home.example": ["198.51.100.9"]}
+        ksd.Resolver._doh_query = lambda self, server, verify, name, qtype: \
+            answers.get(name, []) if qtype == 1 else []
+        V = ksd.GLib.Variant
+        CASES = ("none", "own", "full", "network", "locked")
+
+        def world():
+            net_world()
+            FAKE["all"].append("own-wg:wireguard")
+            FAKE["show"][("wireguard.peers", "own-wg")] = \
+                "wireguard.peers:KEY= allowed-ips=0.0.0.0/0 endpoint=own.example:51820"
+            FAKE["show"][("wireguard.peers", "kiwi-home")] = \
+                "wireguard.peers:KEY= allowed-ips=0.0.0.0/0 endpoint=vpn.home.example:51820"
+
+        def setup(case, exit, pre):
+            world()
+            cfg, ks = fresh(**dict(dict(vpn="own-wg", nodes=[mine], trusted_node=""), **pre))
+            if case == "none":
+                ks.arm()
+            else:
+                net_file(default="network" if case == "network" else "full",
+                         locked=case == "locked",
+                         gateways=[dict(POLICY["gateways"][0],
+                                        macs=[real] if exit else ["02:00:00:00:00:01"])])
+                ks.load_policy()
+                if case == "own":
+                    ks.request_mode("own")
+                else:
+                    ks.follow_policy()
+            svc = ksd.Service.__new__(ksd.Service)
+            svc.cfg, svc.ks, svc.conn = cfg, ks, None
+            return cfg, ks, svc
+
+        def teardown(ks):
+            ks._cancel_watchdog()
+            ks._cancel_deadman()
+            if ks.conn._retry:
+                ksd.GLib.source_remove(ks.conn._retry)
+                ks.conn._retry = 0
+            ks._del_mgmt_routes()
+            ksd.nft_drop_tables()
+
+        def has(*s):
+            return lambda c: all(x in c["rs"] for x in s)
+
+        def lacks(*s):
+            return lambda c: not any(x in c["rs"] for x in s)
+
+        def both(*f):
+            return lambda c: all(g(c) for g in f)
+
+        def node_is(name):
+            return lambda c: c["ks"].status["node"] == name
+
+        def called(*cmd):
+            return lambda c: list(cmd) in c["calls"]
+
+        def never(word):
+            return lambda c: not any(word in " ".join(x) for x in c["calls"] if x[0] == "resolvectl")
+
+        def armed_deadman(c):
+            c["svc"]._dispatch("Arm", V("(s)", ("",)))
+            return c["ks"]._deadman_timer != 0
+
+        def instant(c):
+            c["svc"]._dispatch("SetPending", V("(ss)", ("allow_in_ports", "2223")))
+            return c["cfg"]["allow_in_ports"] == "2223" and not c["cfg"]["pending"]
+
+        def fwd_net(c):
+            fwd = c["rs"].partition("chain forward")[2]
+            return "mesh off the network" in fwd and "the network's resolvers only" in fwd
+
+        A, I, M, R = "applies", "the network decides it", "has nothing to act on here", "refused"
+        ROWS = [  # key, value, setup settings, a gateway on the LAN?, {case: (kind, check)}
+            ("vpn", "own-wg", {"vpn": ""}, False,
+             {"none": (A, has("198.51.100.7")), "own": (A, has("198.51.100.7")),
+              "full": (I, both(lacks("198.51.100.7"), has("198.51.100.9"))),
+              "network": (I, lacks("198.51.100.7")), "locked": R}),
+            ("mode", "node", {}, False,
+             {"none": (A, has("force dns to the node")), "own": (A, has("force dns to the node")),
+              "full": (I, both(has("ks-drop-out"), lacks("force dns"))),
+              "network": (I, both(has("mesh off the network"), lacks("force dns"))), "locked": R}),
+            ("trusted_node", "m1", {}, True,
+             {"none": (A, node_is("m1")), "own": (A, node_is("m1")),
+              "full": (I, node_is("home gateway")), "network": (I, node_is("home gateway")),
+              "locked": R}),
+            ("auto_node", "1", {}, True,
+             {"none": (A, node_is("m1")), "own": (A, node_is("m1")),
+              "full": (I, node_is("home gateway")), "network": (I, node_is("home gateway")),
+              "locked": R}),
+            ("dns_mode", "custom", {"dns_custom": "9.9.9.9"}, False,
+             {"none": (A, has('9.9.9.9 udp dport 53 accept comment "resolver"')),
+              "own": (A, has('9.9.9.9 udp dport 53 accept comment "resolver"')),
+              # (9.9.9.9 is a default DoH server too: only a DNS rule counts)
+              "full": (I, lacks("9.9.9.9 udp dport 53")),
+              "network": (I, lacks("9.9.9.9 udp dport 53")), "locked": R}),
+            ("dns_custom", "9.9.9.9", {"dns_mode": "custom"}, False,
+             {"none": (A, has('9.9.9.9 udp dport 53 accept comment "resolver"')),
+              "own": (A, has('9.9.9.9 udp dport 53 accept comment "resolver"')),
+              # (9.9.9.9 is a default DoH server too: only a DNS rule counts)
+              "full": (I, lacks("9.9.9.9 udp dport 53")),
+              "network": (I, lacks("9.9.9.9 udp dport 53")), "locked": R}),
+            ("dns_dot", "1", {"dns_mode": "custom", "dns_custom": "9.9.9.9"}, False,
+             {"none": (A, called("resolvectl", "dnsovertls", "lan0", "yes")),
+              "own": (A, called("resolvectl", "dnsovertls", "lan0", "yes")),
+              "full": (I, never("dnsovertls lan0 yes")), "network": (I, never("dnsovertls lan0 yes")),
+              "locked": R}),
+            ("dns_search", "~lan", {"dns_mode": "custom", "dns_custom": "9.9.9.9"}, False,
+             {"none": (A, called("resolvectl", "domain", "lan0", "~.", "~lan")),
+              "own": (A, called("resolvectl", "domain", "lan0", "~.", "~lan")),
+              "full": (I, never("~lan")), "network": (I, never("~lan")), "locked": R}),
+            ("bypass_subnets", "172.30.0.0/16", {}, False,
+             dict({c: (A, has('ip daddr 172.30.0.0/16 accept comment "bypass"'))
+                   for c in CASES[:4]}, locked=R)),
+            ("allow_lan", "1", {}, False,
+             dict({c: (A, has('ip daddr 10.9.0.0/24 accept comment "bypass"'))
+                   for c in CASES[:4]}, locked=R)),
+            ("allow_in_ports", "2222", {}, False,
+             dict({c: (A, has("tcp dport 2222 accept")) for c in CASES},
+                  network=(M, lacks("chain input")))),
+            ("mgmt_subnets", "172.31.0.0/16", {}, False,
+             dict({c: (A, both(has('ip daddr 172.31.0.0/16 accept comment "mgmt"'),
+                               lambda c: "to 172.31.0.0/16 lookup main" in c["rules"]))
+                   for c in CASES[:4]}, locked=R)),
+            ("strict_input", "1", {"trusted_node": "m1"}, True,
+             dict({c: (A, has("ct state established,related iifname")) for c in CASES},
+                  network=(M, lacks("chain input")))),
+            ("hardening", "standard", {}, False,
+             dict({c: (A, lacks("chain forward")) for c in CASES[:4]}, locked=R)),
+            ("hardening", "paranoid", {}, False,
+             dict({c: (A, has("table netdev")) for c in CASES},
+                  network=(M, both(lacks("table netdev"), has("chain forward"))))),
+            ("hardening", "strict", {"hardening": "standard"}, False,
+             dict({c: (A, has("chain forward")) for c in CASES}, network=(A, fwd_net))),
+            ("hardening_confirmed", "1", {"hardening": "paranoid"}, False,
+             dict({c: (A, lambda c: c["timer_before"] != 0 and c["ks"]._hard_timer == 0)
+                   for c in CASES},
+                  network=(M, lambda c: c["timer_before"] == 0 and c["ks"]._hard_timer == 0))),
+            ("hardening_confirm_sec", "20", {"hardening": "paranoid"}, False,
+             dict({c: (A, lambda c: c["cfg"]["hardening_confirm_sec"] == "20"
+                       and c["ks"]._hard_timer != 0) for c in CASES},
+                  network=(M, lambda c: c["ks"]._hard_timer == 0))),
+            ("instant_apply", "1", {}, False, {c: (A, instant) for c in CASES}),
+            ("developer_mode", "1", {"deadman_sec": 60}, False,
+             dict({c: (A, armed_deadman) for c in CASES[:4]}, locked=R)),
+            ("deadman_sec", "60", {"developer_mode": True}, False,
+             dict({c: (A, armed_deadman) for c in CASES[:4]}, locked=R)),
+            ("doh_servers", "203.0.113.53", {}, False,
+             dict({c: (A, has("ip daddr 203.0.113.53 tcp dport 443")) for c in CASES},
+                  network=(M, lacks("203.0.113.53")))),
+            ("doh_path", "/q", {}, False,
+             dict({c: (A, lambda c: c["cfg"]["doh_path"] == "/q") for c in CASES},
+                  network=(M, lambda c: c["cfg"]["doh_path"] == "/q"))),
+        ]
+        done = set()
+        for key, value, pre, exit, expect in ROWS:
+            done.add(key)
+            for case in CASES:
+                e = expect[case]
+                cfg, ks, svc = setup(case, exit, pre)
+                timer_before = ks._hard_timer
+                FAKE["calls"].clear()
+                why = raised(svc._dispatch, "SetPending", V("(ss)", (key, value)))
+                if e == R:
+                    check(f"{key}={value} — {case}: refused, with the reason",
+                          "set by your network" in why and key not in cfg["pending"], why)
+                else:
+                    kind, pred = e
+                    if not why:
+                        svc._dispatch("Apply", None)
+                    c = {"rs": sh("nft", "list", "ruleset"), "calls": list(FAKE["calls"]),
+                         "rules": sh("ip", "rule"), "ks": ks, "cfg": cfg, "svc": svc,
+                         "timer_before": timer_before}
+                    good = not why and pred(c)
+                    check(f"{key}={value} — {case}: {kind}", good,
+                          why or f"{ks.status.get('state')} {ks.status.get('detail')}")
+                teardown(ks)
+        check("every setting in SETTABLE is in the table", done == set(ksd.SETTABLE),
+              str(set(ksd.SETTABLE) - done))
+        cfg, ks, svc = setup("full", False, {"developer_mode": True, "deadman_sec": 60})
+        svc._dispatch("SetMode", V("(s)", ("off",)))
+        off = ks._deadman_timer
+        svc._dispatch("SetMode", V("(s)", ("network",)))
+        check("deadman: picking a mode from off is arming, and starts it as Arm does",
+              off == 0 and ks._deadman_timer != 0)
+        teardown(ks)
+    finally:
+        ksd.Resolver._doh_query = orig_doh
+        peer.close()
+
+
 def t_netfallback():
     net_world()
     cfg, ks = on_network()
@@ -1066,9 +1272,9 @@ def t_netdbus():
               and "network_locked = true" in out and "network_gateways = home gateway 10.9.0.2" in out,
               out + err)
         rc, out, err = cli("mode")
-        check("CLI mode: the network, the mode, what is allowed",
-              rc == 0 and "network: home" in out and "full  (set by your network)" in out
-              and "allowed: full network off" in out, out + err)
+        check("CLI mode, locked: the network as one choice, set by your network",
+              rc == 0 and "now:     home (Kiwi network), everything through it  (set by your network)"
+              in out and "choices: none — set by your network" in out, out + err)
         rc, out, err = cli("mode", "network")
         check("CLI mode network on a locked computer: refused, the reason alone, exit 1",
               rc == 1 and err.startswith("set by your network home") and "GDBus" not in err,
@@ -1090,8 +1296,14 @@ def t_netdbus():
               and "'network_mode': <'off'>" in call("GetStatus")[1] and "kiwi_ks" not in tables())
         check("Arm('') is the network's default again", call("Arm", "")[0] == 0
               and "'network_mode': <'full'>" in call("GetStatus")[1] and "kiwi_ks" in tables())
+        rc, out, err = cli("mode")
+        check("CLI mode, unlocked: the same one list as the menu — the network, "
+              "your own connections, off",
+              rc == 0 and "kiwi-killswitch mode full      home (Kiwi network), everything" in out
+              and "kiwi-killswitch mode network   home (Kiwi network), only the network" in out
+              and "kiwi-killswitch arm <name>" in out and "kiwi-killswitch mode off" in out, out + err)
         rc, out, err = cli("mode", "off")
-        check("CLI mode off works", rc == 0 and "mode:    off" in out, f"{rc} {out} {err}")
+        check("CLI mode off works", rc == 0 and "now:     off" in out, f"{rc} {out} {err}")
         net_gone()
         out = until(lambda o: "'network': <''>" in o)
         check("the file goes: the daemon is on its own settings again", "'network': <''>" in out
@@ -1836,7 +2048,7 @@ GROUPS = {"validate": t_validate, "rulesets": t_rulesets, "failclosed": t_failcl
           "monitor": t_monitor, "dbus": t_dbus,
           "netfile": t_netfile, "netabsent": t_netabsent, "netfull": t_netfull,
           "netgateway": t_netgateway, "netnetwork": t_netnetwork, "netoff": t_netoff, "netbad": t_netbad, "netlocked": t_netlocked,
-          "netown": t_netown, "netfallback": t_netfallback, "netdbus": t_netdbus, "ext": t_ext}
+          "netown": t_netown, "netsettings": t_netsettings, "netfallback": t_netfallback, "netdbus": t_netdbus, "ext": t_ext}
 
 if __name__ == "__main__":
     which = sys.argv[1] if len(sys.argv) > 1 else ""
