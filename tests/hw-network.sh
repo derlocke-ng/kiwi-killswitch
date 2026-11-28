@@ -150,6 +150,7 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
+trap 'exit 129' HUP                 # a dropped SSH session still cleans up
 
 # ---- the safety net, then the checkout -----------------------------------------
 say "safety net: in 30 minutes, the old daemon's --panic and no policy"
