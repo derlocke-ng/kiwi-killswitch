@@ -360,6 +360,13 @@ Then, in this order:
      protects `ks-hw-own`, not the network's connection; the network's
      gateway does not count; with `ks-hw-own` up it is the exit and the
      Internet never sees this machine's address; `ks-hw-net` stays down.
+   - `own`, only its networks: the script sets its clone `ks-hw-own` to carry
+     only its own network (never-default), as a person would. Without the
+     switch the status says "carries only its own networks" and the Internet
+     is blocked. With it: not a kill switch; the Internet sees this machine's
+     own address; its network goes into `ks-hw-own`; only its domain goes to
+     its resolver (no `~.`); its network cannot be sent out the LAN interface;
+     the connection is not changed by the kill switch.
    - `full` with a wrong MAC: `ks-hw-net` comes up; the Internet sees the
      tunnel's address or nothing, never this machine's; nothing leaves through
      the LAN interface itself.

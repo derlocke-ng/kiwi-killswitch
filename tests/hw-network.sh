@@ -83,8 +83,9 @@ EOF
 routed_into() { ip route get "$1" | grep -q " dev $2 "; }
 every_name_to() { resolvectl domain "$1" | grep -q '~\.'; }
 status_has() { "$CLI" status | grep -qx -- "$1"; }
-mesh_drops() { nft list chain inet kiwi_ks output 2>/dev/null \
-               | sed -n 's/.*packets \([0-9]*\) .*mesh off the network.*/\1/p' | head -1; }
+mesh_drops() { drops_of "mesh off the network"; }
+drops_of() { nft list chain inet kiwi_ks output 2>/dev/null \
+               | sed -n "s/.*packets \([0-9]*\) .*$1.*/\1/p" | head -1; }
 
 # ---- refuse what this must not run on -----------------------------------------
 (( EUID == 0 )) || die "run it as root: sudo $0 WG_CONNECTION [DOMAIN]"
@@ -151,8 +152,10 @@ cleanup() {
     elif [[ "$(field armed)" != true ]]; then
         "$CLI" arm >/dev/null 2>&1
     fi
-    # the person's own `vpn` setting, as it was found
+    # the person's own `vpn` setting, as it was found, and nothing remembered
+    # about the clone's networks
     "$CLI" revert >/dev/null 2>&1
+    "$CLI" split forget "$OWN" >/dev/null 2>&1
     if [[ "$("$CLI" config | sed -n 's/^vpn = //p')" != "$own_vpn_before" ]]; then
         "$CLI" vpn "$own_vpn_before" >/dev/null 2>&1 && "$CLI" apply >/dev/null 2>&1
     fi
@@ -264,6 +267,39 @@ echo "   the Internet now sees ${seen:-(nothing: blocked)}"
 check "the Internet through $OWN or not at all, never this machine's address" \
       test -z "$seen" -o "$seen" != "$real"
 check "...$CONN still down (own does not touch it but to keep it down)" inactive
+
+# ---- own, only its networks: a VPN that carries only its own networks ----------
+say "own, only its networks: $OWN set to carry only its own networks (never-default)"
+# the test makes its OWN clone a split VPN, as a person would in GNOME Settings;
+# the kill switch itself never changes a connection of yours
+nmcli connection modify id "$OWN" ipv4.never-default yes >/dev/null
+nmcli connection up id "$OWN" >/dev/null 2>&1
+own_net=$(ip -4 -o route show dev "$OWN" | awk '$1 != "default" {print $1; exit}')
+own_host=$(nmcli -g IP4.DNS connection show id "$OWN" | cut -d'|' -f1 | tr -d ' ')
+echo "   $OWN carries $own_net; a host in it: $own_host"
+check "without “Only its networks”: blocking, and the status says why, not 'protected'" \
+      wait_for 20 sh -c "$CLI status | grep -q 'carries only its own networks'"
+check "...the Internet is blocked, as it says" test -z "$(ip_seen)"
+check "Only its networks: switched on for $OWN" "$CLI" split on "$OWN"
+check "...its domain named by hand (corp.test)" "$CLI" split domains corp.test "$OWN"
+check "...not a kill switch (dns-only), and says so" wait_is state dns-only 20
+check "...the status names its network ($own_net)" \
+      sh -c "$CLI status | grep -q '^split_subnets = .*$own_net'"
+seen=$(ip_seen)
+check "the Internet goes direct: this machine's own address ($real)" test -n "$real" -a "$seen" == "$real"
+check "its network goes into $OWN" routed_into "$own_host" "$OWN"
+check "only its domain goes to its resolver (~corp.test on $OWN, no ~.)" \
+      sh -c "resolvectl domain $OWN | grep -q '~corp.test' && ! resolvectl domain $OWN | grep -q '~\.'"
+before=$(drops_of "its networks off its tunnel")
+out=$(ping -c1 -W2 -I "$landev" "$own_host" 2>&1)
+rc=$? after=$(drops_of "its networks off its tunnel")
+check "its network cannot be sent out $landev ($before -> $after dropped)" \
+      test "$rc" -ne 0 -a "${after:-0}" -gt "${before:-0}"
+check "...and $OWN itself was not changed by the kill switch (still never-default yes, as set here)" \
+      test "$(nmcli -g ipv4.never-default connection show id "$OWN")" == yes
+"$CLI" split forget "$OWN" >/dev/null
+check "Only its networks off again: blocking, with the reason" \
+      wait_for 20 sh -c "$CLI status | grep -q 'carries only its own networks'"
 nmcli connection down id "$OWN" >/dev/null 2>&1
 "$CLI" mode full >/dev/null
 check "back to full: the network's gateway again" wait_is state trusted-node 20

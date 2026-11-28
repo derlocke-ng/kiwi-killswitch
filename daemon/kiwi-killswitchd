@@ -105,6 +105,10 @@ DEFAULTS = {
     "nodes": [],                    # [{name, ip, mac, dns}]
     "endpoint_cache": {},           # hostname -> [ip, ...]
     "pending": {},                  # staged changes, promoted by Apply()
+    # "Only its networks" for the person's own connections, per connection:
+    # {name: {split, subnets, domains}} — subnets/domains name them by hand,
+    # empty means "as the connection itself routes them"
+    "split": {},
     # --- a Kiwi network (only used while NETWORK_JSON exists) ---
     "network_mode": "",             # the person's pick among the file's modes; "" = its default
     "network": {},                  # the last good policy: {policy, sha256}
@@ -193,6 +197,8 @@ INTROSPECTION = f"""
     <method name="WriteNode"><arg type="a{{ss}}" name="node" direction="in"/></method>
     <method name="DeleteNode"><arg type="s" name="name" direction="in"/></method>
     <method name="SetMode"><arg type="s" name="mode" direction="in"/></method>
+    <method name="WriteSplit"><arg type="a{{ss}}" name="split" direction="in"/></method>
+    <method name="ListSplit"><arg type="aa{{ss}}" name="split" direction="out"/></method>
     <signal name="Changed"/>
   </interface>
 </node>
@@ -476,6 +482,40 @@ def clean_node(node):
         raise ValueError(f"not a MAC address: {out['mac']}")
     if out["dns"] and not is_literal_ip(out["dns"]):
         raise ValueError(f"not an IP address: {out['dns']}")
+    return out
+
+
+MAX_SPLIT = 64
+
+
+def clean_split(entry):
+    """One connection's "Only its networks" entry, validated like settings.
+
+    `vpn` names the connection (the same rules as the `vpn` setting); `split`
+    is 1 or 0; `subnets` and `domains` name its networks and DNS domains by
+    hand — empty means: as the connection itself routes them. Keys that are
+    missing keep their stored value."""
+    out = {}
+    vpn = str(entry.get("vpn", ""))
+    if not vpn:
+        raise ValueError("vpn: which connection?")
+    out["vpn"] = clean_setting("vpn", vpn)
+    if "split" in entry:
+        out["split"] = clean_setting("dns_dot", entry["split"]) == "1"   # a 1/0 switch
+    if "subnets" in entry:
+        subnets = clean_setting("bypass_subnets", entry["subnets"]).split()
+        if any(ipaddress.ip_network(n).prefixlen == 0 for n in subnets):
+            raise ValueError("subnets: the whole Internet is not its networks — "
+                             "leave “Only its networks” off for that")
+        out["subnets"] = " ".join(subnets)
+    if "domains" in entry:
+        doms = []
+        for tok in _tokens(entry["domains"]):
+            t = tok.lstrip("~").rstrip(".").lower()
+            if not t or not _HOST_RE.match(t):
+                raise ValueError(f"domains: '{tok}' is not a domain")
+            doms.append(t)
+        out["domains"] = " ".join(dict.fromkeys(doms))
     return out
 
 
@@ -945,9 +985,11 @@ class Config:
         if not isinstance(self.data.get("nodes"), list):
             self.data["nodes"] = []
         self.data["nodes"] = [n for n in self.data["nodes"] if isinstance(n, dict)]
-        for k in ("endpoint_cache", "pending", "network"):
+        for k in ("endpoint_cache", "pending", "network", "split"):
             if not isinstance(self.data.get(k), dict):
                 self.data[k] = {}
+        self.data["split"] = {str(n): e for n, e in self.data["split"].items()
+                              if isinstance(e, dict)}
         for k in ("network_mode", "network_aside"):
             if not isinstance(self.data.get(k), str):
                 self.data[k] = ""
@@ -1618,6 +1660,55 @@ class Net:
                 out.append(val)
         return out
 
+    _PREFIX = re.compile(r"[0-9A-Fa-f.:]+/\d{1,3}")
+
+    @staticmethod
+    def split_subnets(conn, tun):
+        """The networks a split connection carries — read, never changed.
+
+        Its own static routes and, for WireGuard, its peers' allowed-ips, from
+        the saved profile, so they are known while it is down; and whatever
+        the kernel routes into its tunnel right now (routes OpenVPN pushes,
+        peer routes, its own subnet). Default routes are not "its networks":
+        a peer that allows everything carries only what is routed to it."""
+        found = []
+        for field in ("ipv4.routes", "ipv6.routes", "wireguard.peers"):
+            out = run(["nmcli", "-t", "-f", field, "connection", "show", conn]).stdout
+            if field == "wireguard.peers":
+                out = " ".join(m.group(1).replace(";", " ")
+                               for m in re.finditer(r"allowed-ips=([^\s,]+)", out))
+            found += Net._PREFIX.findall(out)
+        if tun:
+            for fam in ("-4", "-6"):
+                for ln in run(["ip", fam, "-o", "route", "show", "dev", tun]).stdout.splitlines():
+                    f = ln.split()
+                    if f and f[0] != "default":
+                        found.append(f[0] if "/" in f[0] else
+                                     f[0] + ("/128" if ":" in f[0] else "/32"))
+        out = []
+        for n in map(norm_subnet, found):
+            if not n:
+                continue
+            plen = ipaddress.ip_network(n).prefixlen
+            if plen == 0 or (plen == 1 and n in ("0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1")):
+                continue                    # a default route in one piece or two
+            out.append(n)
+        return list(dict.fromkeys(out))
+
+    @staticmethod
+    def split_domains(conn):
+        """The DNS domains a split connection answers for: its saved search
+        and routing domains, and those it was handed when it connected."""
+        out = []
+        r = run(["nmcli", "-t", "-f", "ipv4.dns-search,ipv6.dns-search,IP4.DOMAIN,IP6.DOMAIN",
+                 "connection", "show", conn]).stdout
+        for ln in r.splitlines():
+            for tok in re.split(r"[,\s]+", ln.partition(":")[2]):
+                t = tok.lstrip("~").rstrip(".").lower()
+                if t and t != "--" and _HOST_RE.match(t):
+                    out.append(t)
+        return list(dict.fromkeys(out))
+
     @staticmethod
     def device_dns(dev):
         """The resolvers NetworkManager configured on this device.
@@ -1680,7 +1771,8 @@ class Eval:
         self.resolver = ""          # chosen DNS server
         self.resolvers = []         # ...all of them, when there is more than one
         self.dns_link = ""          # the link it is set on
-        self.dns_path = "blocked"   # tunnel | system | custom | network | blocked
+        self.dns_path = "blocked"   # tunnel | system | custom | network | split | blocked
+        self.live = ""              # where the kernel sends general traffic right now
         # both candidate paths, kept for a network's `network` mode, which may
         # use the tunnel and a gateway at once
         self.vpn_iface = ""         # the protected connection's live tunnel
@@ -1815,7 +1907,7 @@ class Situation:
         # on an interface the ruleset does not permit, and connecting your VPN
         # makes things worse rather than better. The kernel is the authority on
         # which one is carrying traffic.
-        live = Net.route_dev()
+        live = ev.live = Net.route_dev()
         if vpn_ifc and vpn_ifc == live:
             ev.exit_iface, ev.exit_is_tunnel, ev.complete = vpn_ifc, True, True
         elif node and node_dev and node_dev == live:
@@ -2187,7 +2279,8 @@ class Firewall:
               "  }", "}"]
         return self._wrap(o, [])
 
-    def network_open(self, exits, mesh, resolvers, p=None):
+    def network_open(self, exits, mesh, resolvers, p=None, force_dns=True,
+                     label="mesh off the network"):
         """A Kiwi network's `network` mode: the Internet stays open.
 
         Not a kill switch, and the status never says it is. What it does hold:
@@ -2212,7 +2305,11 @@ class Firewall:
         guards a kill switch's drop policy, and this mode has none.)
 
         Nothing inbound is filtered, as in node mode: `allow_in_ports` and
-        `strict_input` have nothing to open or tighten."""
+        `strict_input` have nothing to open or tighten.
+
+        The person's own split VPN ("Only its networks") uses the same shape
+        with `force_dns` off: its networks only through its tunnel, every other
+        name looked up as before."""
         p = p or {}
         ex = [e for e in dict.fromkeys(exits) if valid_iface(e)]
         allowed = subnets_of(p.get("bypass_subnets", ""))
@@ -2222,7 +2319,7 @@ class Firewall:
 
         def rules():
             out = []
-            for r in dict.fromkeys(resolvers):
+            for r in dict.fromkeys(resolvers if force_dns else []):
                 if not (ex and is_literal_ip(r)):
                     continue
                 fam = "ip6" if is_ipv6(r) else "ip"
@@ -2230,14 +2327,15 @@ class Firewall:
                         'accept comment "network dns"',
                         f'    oifname {self._set(ex)} {fam} daddr {r} tcp dport {{ 53, 853 }} '
                         'accept comment "network dns"']
-            out += ['    udp dport 53 counter drop comment "dns: the network\'s resolvers only"',
-                    '    tcp dport { 53, 853 } counter drop comment "dns: the network\'s resolvers only"']
+            if force_dns:
+                out += ['    udp dport 53 counter drop comment "dns: the network\'s resolvers only"',
+                        '    tcp dport { 53, 853 } counter drop comment "dns: the network\'s resolvers only"']
             out += self._subnet_rules(allowed, "bypass")
             out += self._subnet_rules(mgmt, "mgmt")
             for sn in dict.fromkeys(n for n in map(norm_subnet, mesh) if n):
                 fam = "ip6" if is_ipv6(sn) else "ip"
                 via = f"oifname != {self._set(ex)} " if ex else ""
-                out.append(f'    {fam} daddr {sn} {via}counter drop comment "mesh off the network"')
+                out.append(f'    {fam} daddr {sn} {via}counter drop comment "{label}"')
             return out
 
         o = [f"table inet {TABLE} {{", "  chain output {",
@@ -2395,6 +2493,30 @@ class Dns:
             run(["resolvectl", "flush-caches"])
             log(f"dns: {ev.dns_path} via {' '.join(servers)} on {link}")
 
+    def apply_split(self, link, servers, domains):
+        """A split VPN ("Only its networks"): only its own domains go to its
+        resolvers, on its tunnel's link; every other name is looked up as
+        before. Every other link is NetworkManager's again — including any
+        that an earlier full mode told to stay out of DNS."""
+        for other in sorted(self.touched):
+            if other != link:
+                self._restore(other)
+                self.touched.remove(other)
+                self.cfg.save()
+        servers = [r for r in dict.fromkeys(servers) if is_literal_ip(r)]
+        doms = ["~" + d for d in domains if _HOST_RE.match(d)]
+        run(["resolvectl", "dns", link] + servers)
+        run(["resolvectl", "domain", link] + doms)
+        # routing domains only: general lookups stay where they were
+        run(["resolvectl", "default-route", link, "no"])
+        run(["resolvectl", "dnsovertls", link, "no"])
+        self._mark(link)
+        want = (link, tuple(servers), tuple(doms), False)
+        if want != self._applied:
+            self._applied = want
+            run(["resolvectl", "flush-caches"])
+            log(f"dns: only {' '.join(doms)} via {' '.join(servers)} on {link}")
+
     @staticmethod
     def _restore(link):
         run(["resolvectl", "revert", link])
@@ -2423,7 +2545,7 @@ class Dns:
         re-activated, its link had lost `~.`. Lookups fail closed meanwhile
         (the backstop drops every other resolver), but they fail. The
         reconcile tick asks this, one resolvectl call, and re-asserts."""
-        if not self._applied:
+        if not self._applied or not self._applied[2]:
             return True
         link, domains = self._applied[0], self._applied[2]
         shown = run(["resolvectl", "domain", link]).stdout.partition(":")[2].split()
@@ -2672,7 +2794,46 @@ class KillSwitch:
                      network_gateways=", ".join(f"{g['name']} {g['ip']}" for g in pol.gateways),
                      network_dns=" ".join(pol.dns), network_mesh=" ".join(pol.mesh),
                      network_domains=" ".join(pol.domains))
+        # "Only its networks" for the person's own connection: whether it is
+        # set for it, and what is routed and asked through it right now
+        entry = self.cfg["split"].get(str(self.cfg["vpn"]), {})
+        now = getattr(self, "_split_now", None) or ("", "")
+        f.update(split=bool(entry.get("split")), split_subnets=now[0], split_domains=now[1])
         return f
+
+    # ---- "Only its networks" for the person's own connections ----
+    def _split_entry(self):
+        name = str(self.cfg["vpn"])
+        e = self.cfg["split"].get(name) if name else None
+        return e if e and e.get("split") else None
+
+    def refuse_split(self):
+        pol = self.policy
+        if pol is not None and pol.locked:
+            return f"set by your network {pol.network}: no own VPN on this computer"
+        return ""
+
+    def write_split(self, entry):
+        """Store one connection's choice; only what was given changes. An
+        entry with nothing left to remember is dropped."""
+        name = entry["vpn"]
+        cur = dict(self.cfg["split"].get(name, {}))
+        cur.update({k: v for k, v in entry.items() if k != "vpn"})
+        if not (cur.get("split") or cur.get("subnets") or cur.get("domains")):
+            self.cfg["split"].pop(name, None)
+        else:
+            if name not in self.cfg["split"] and len(self.cfg["split"]) >= MAX_SPLIT:
+                raise ValueError(f"no more than {MAX_SPLIT} connections can be remembered")
+            self.cfg["split"][name] = {"split": bool(cur.get("split")),
+                                       "subnets": str(cur.get("subnets", "")),
+                                       "domains": str(cur.get("domains", ""))}
+        self.cfg.save()
+        log(f"split: {name} — only its networks {'on' if cur.get('split') else 'off'}")
+        if self.cfg["armed"]:
+            self.sync()
+        else:
+            self._status_disarmed()
+        self._notify()
 
     def load_policy(self):
         """Re-read NETWORK_JSON when it changed. True when what is in force —
@@ -3122,6 +3283,7 @@ class KillSwitch:
         hostname in a connection was enough — and then `armed` was already
         saved, no table had been loaded, the status still read "disarmed", and
         the next start crashed on the same input: fail-open, and silent."""
+        self._split_now = None
         try:
             mode = self.network_mode()
             # `own` is the kill switch as without a network: the person's own
@@ -3129,6 +3291,7 @@ class KillSwitch:
             pol = self.policy if mode not in ("", "own") else None
             sit = Situation(self.cfg, self.resolver, pol)
             ev = sit.evaluate()
+            split = self._split_entry() if pol is None else None
             if pol is not None and mode == "network":
                 self._apply_open(sit.p, ev, pol)
             elif pol is not None:
@@ -3138,6 +3301,8 @@ class KillSwitch:
                 self._apply_full(sit.p, ev, pol)
             elif sit.p["mode"] == "node":
                 self._apply_node(sit.p, ev)
+            elif split:
+                self._apply_split(sit.p, ev, split)
             else:
                 self._apply_full(sit.p, ev)
             if mode == "own":
@@ -3146,6 +3311,66 @@ class KillSwitch:
             log(f"apply failed — {type(e).__name__}: {e}")
             self._fail_closed()
         self.status.update(self._net_fields())
+
+    def _apply_split(self, p, ev, entry):
+        """The person's own VPN with "Only its networks": not a kill switch —
+        the Internet goes direct. Its networks go only through its tunnel
+        (with it down they are blocked, not sent onto whatever LAN this is),
+        and only its domains go to its resolvers; every other name is looked
+        up as before. The connection itself is never changed: what it routes
+        is read from it (Net.split_subnets), or named by the person."""
+        vpn, tun = p["vpn"], ev.vpn_iface
+        subnets = subnets_of(entry.get("subnets", "")) or Net.split_subnets(vpn, tun)
+        domains = _tokens(entry.get("domains", "")) or Net.split_domains(vpn)
+        exits = [tun] if tun else []
+        block = []
+        for sn in subnets:
+            if Net.local_overlap(sn):
+                log_once(f"split:{sn}", f"split: {sn} overlaps a network this computer is "
+                                        "on — not blocking it off the tunnel")
+            else:
+                block.append(sn)
+        ok = self._load(self.fw.network_open(exits, block, [], p, force_dns=False,
+                                             label="its networks off its tunnel"))
+        if not ok:
+            log("split ruleset rejected — falling back to a hard block")
+            exits = []
+            self._load_fallback(p)
+        enforcing = nft_present()
+        resolvers = [r for r in Net.conn_dns(vpn) if is_literal_ip(r)] if exits else []
+        if exits and resolvers and domains:
+            dns_path = "split"
+            self._aux("dns", self.dns.apply_split, tun, resolvers, domains)
+        else:
+            dns_path = "system"
+            self._aux("dns", self.dns.clear)
+        self._aux("mgmt", self._sync_mgmt, p)
+        self._cancel_watchdog()
+        self._split_now = (" ".join(subnets), " ".join(domains))
+        nets = ", ".join(subnets) or "none known"
+        if not enforcing:
+            state, detail = "unprotected", "NOT PROTECTED — firewall failed, check the journal"
+        elif not ok:
+            state, detail = "blocking", "blocking (firewall error — check the journal)"
+        else:
+            # "dns-only", as for a network's `network` mode: the word every
+            # front-end shows as "not protected" — this is not a kill switch
+            state = "dns-only"
+            if not exits:
+                detail = (f"only {vpn}'s networks: waiting for {vpn} — its networks "
+                          f"({nets}) are blocked until it is up, the Internet goes direct")
+            elif ev.live == tun:
+                detail = (f"only {vpn}'s networks is on, but {vpn} carries everything "
+                          "(it is the default route): the Internet goes through it, and "
+                          f"directly if it drops. Set {vpn} to carry only its own "
+                          "networks in GNOME Settings")
+            else:
+                detail = f"only {vpn}'s networks through it ({nets}), the Internet direct"
+        self.status.update(armed=True, enforcing=enforcing, state=state, mode="split",
+                           exit_iface=tun, vpn=vpn, dns_path=dns_path,
+                           hardening=p["hardening"], node="", conflicts="", detail=detail)
+        self._log_change(f"applied split: vpn={vpn} via={tun or 'none'} "
+                         f"nets={' '.join(subnets) or 'none'} dns={dns_path} enforcing={enforcing}")
 
     def _own_conn(self):
         """In `own` the network's connection is not used — unless it is the
@@ -3282,6 +3507,23 @@ class KillSwitch:
                 detail += (" — but the system is routing through another uplink, "
                            "so traffic is blocked. Disconnect that uplink, or "
                            f"give {ev.exit_iface} priority in GNOME Settings.")
+        elif ev.live and ev.live != ev.exit_iface:
+            # The tunnel is up, but the kernel sends everything else another
+            # way — a VPN that carries only its own networks (never-default),
+            # or one whose default route is not in place yet. Only its
+            # networks get through; everything else is dropped. That was
+            # reported as "protected via <vpn>" while nothing on the Internet
+            # could be reached. Say what is happening instead.
+            state = "blocking"
+            if pol is not None:
+                detail = (f"blocking — {ev.exit_iface} does not carry everything "
+                          "yet, so everything else is blocked")
+            else:
+                who = p["vpn"] or ev.exit_iface
+                detail = (f"blocking — {who} carries only its own networks (it is "
+                          "not the default route), so everything else is blocked. "
+                          "Turn on “Only its networks” to let the rest go direct, "
+                          f"or set {who} to carry everything")
         else:
             state = "protected"
             detail = f"protected via {ev.exit_iface}"
@@ -3363,6 +3605,7 @@ class KillSwitch:
         self.cfg.save()
         self._aux("dns", self.dns.clear)
         self._aux("mgmt", self._del_mgmt_routes)
+        self._split_now = None          # nothing is routed or asked through it now
         self._status_disarmed()
 
     def _status_disarmed(self):
@@ -3746,6 +3989,19 @@ class Service:
                     self._promoted()
             self._emit_changed()
             return None
+        if method == "WriteSplit":
+            # "Only its networks" for one of the person's own connections;
+            # applied at once, like picking a connection
+            why = self.ks.refuse_split()
+            if why:
+                raise ValueError(why)
+            self.ks.write_split(clean_split(params.unpack()[0]))
+            return None
+        if method == "ListSplit":
+            rows = [{"vpn": n, "split": "1" if e.get("split") else "0",
+                     "subnets": str(e.get("subnets", "")), "domains": str(e.get("domains", ""))}
+                    for n, e in sorted(cfg["split"].items())]
+            return GLib.Variant("(aa{ss})", (rows,))
         if method == "ListVpns":
             return GLib.Variant("(a(sss))", (Net.all_vpns(),))
         if method == "ListNodes":

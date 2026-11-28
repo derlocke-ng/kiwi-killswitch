@@ -35,6 +35,19 @@ status() {
     fi
 }
 
+# A string as a GVariant literal for gdbus: quotes and backslashes escaped.
+gv() { local s=${1//\\/\\\\}; s=${s//\'/\\\'}; printf "'%s'" "$s"; }
+
+# "Only its networks" for one of your own connections (default: the one you protect)
+split_write() {     # split_write <connection> <key> <value> [<key> <value>…]
+    local vpn=$1 dict out; shift
+    [[ -n $vpn ]] || { echo "which connection? add its name" >&2; exit 2; }
+    dict="'vpn': $(gv "$vpn")"
+    while (( $# )); do dict+=", '$1': $(gv "$2")"; shift 2; done
+    out="$(call WriteSplit "{$dict}" 2>&1 >/dev/null)" || { reason <<<"$out"; exit 1; }
+}
+my_vpn() { call GetConfig | fmt | sed -n 's/^vpn = //p'; }
+
 # The daemon's reason, without gdbus's "GDBus.Error:<name>:" in front of it.
 reason() { sed -E 's/^Error: GDBus\.Error:[A-Za-z0-9_.]+: //' >&2; }
 
@@ -56,6 +69,16 @@ usage: kiwi-killswitch <command>
                          connection and settings, as without a network (or:
                          arm <name>); off. Refused only when the network
                          locks this computer
+
+  split                  which of your own connections carry only their networks
+  split on|off [vpn]     "Only its networks" for vpn (default: the connection you
+                         protect): its networks through it, the Internet direct,
+                         its domains to its resolver. The connection is not changed
+  split subnets "<cidrs>" [vpn]
+  split domains "<names>" [vpn]
+                         name its networks or domains yourself ("" = as the
+                         connection routes them)
+  split forget [vpn]     forget everything about vpn's networks
 
   config                 the settings currently in effect
   pending                staged changes, not applied yet
@@ -157,6 +180,32 @@ case "${1:-status}" in
                   exit 1
               fi ;;
 
+    split)    case "${2:-}" in
+                  on|off)  vpn="${3:-$(my_vpn)}"
+                           split_write "$vpn" split "$([[ $2 == on ]] && echo 1 || echo 0)"
+                           echo "$vpn: only its networks $2" ;;
+                  subnets|domains)
+                           vpn="${4:-$(my_vpn)}"
+                           split_write "$vpn" "$2" "${3?give the $2, or \"\" for the connection's own}"
+                           echo "$vpn: $2 ${3:-(the connection's own)}" ;;
+                  forget)  vpn="${3:-$(my_vpn)}"
+                           split_write "$vpn" split 0 subnets "" domains ""
+                           echo "$vpn: forgotten" ;;
+                  "")      rows="$(call ListSplit)"
+                           if [[ $rows == *"@aa{ss} []"* ]]; then
+                               echo "none of your connections carries only its networks"
+                           else
+                               # gdbus quotes a value that holds a ' with "…"
+                               sed -E "s/^\(\[//; s/\],?\)\$//; s/\}, \{/\n/g; s/[{}]//g" <<<"$rows" \
+                               | sed -E "s/'([a-z]+)': '([^']*)'/\1=\2/g; s/'([a-z]+)': \"([^\"]*)\"/\1=\2/g" \
+                               | sed -E "s/, /  /g; s/split=1/only its networks/; s/split=0/full/"
+                           fi
+                           st="$(call GetStatus | fmt)"
+                           nets="$(sed -n 's/^split_subnets = //p' <<<"$st")"
+                           [[ -n $nets ]] && echo "now:  $(sed -n 's/^vpn = //p' <<<"$st") carries $nets; its domains: $(sed -n 's/^split_domains = //p' <<<"$st")"
+                           true ;;
+                  *)       usage ;;
+              esac ;;
     nodes)    call ListNodes \
               | sed -E "s/^\(\[//; s/\],?\)\$//; s/\}, \{/\n/g; s/[{}]//g" \
               | sed -E "s/'([a-z]+)': '([^']*)'/\1=\2/g; s/, /  /g" ;;

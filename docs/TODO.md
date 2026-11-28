@@ -21,6 +21,14 @@ is touched and no setting refused.
   across reboots, among the file's modes. The first draft (PR #6) had `vpn`,
   `split` and `dns`; the owner found two "network-ish" modes that differed only
   in DNS unreadable, so they became one, and the draft's words are refused.
+- **Only its networks** (fifth round), asked for by the owner: for a person's
+  own VPN that carries only some networks, a per-connection switch — its
+  networks only through it, its domains to its resolver, the rest direct; the
+  connection is read, never changed. `WriteSplit`/`ListSplit`, status `split`,
+  `split_subnets`, `split_domains`, CLI `split`, a switch in Quick Settings.
+  Also: such a VPN without the switch was reported "protected via …" while
+  everything else was blocked; the status now says "blocking" and why. Lab
+  group `ownsplit`; on hardware a split step in `hw-network.sh`.
 - **Every setting audited** (fourth round): each setting in `SETTABLE` in each
   case, no file / `own` / `full` / `network` / locked, is now a lab check
   (`netsettings`, 117 checks) and a table in network.md. Against the daemon
