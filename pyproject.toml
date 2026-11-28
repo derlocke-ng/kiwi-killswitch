@@ -1,0 +1,18 @@
+# The settings app (src/kiwi_killswitch) only: the daemon, the CLI and the
+# extension are not Python packages. No build: install.sh copies the package.
+[project]
+name = "kiwi-killswitch"
+version = "0.3.0"
+description = "Fail-closed VPN kill switch for GNOME: the settings app"
+requires-python = ">=3.11"
+license = { text = "GPL-3.0-or-later" }
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+# the kit is kiwi-template's, copied unchanged; kiwi_icon.py is kiwi-icons'
+extend-exclude = ["src/kiwi_killswitch/kit"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+ignore = ["E501"]

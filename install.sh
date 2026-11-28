@@ -193,6 +193,31 @@ sys_uninstall() {
 }
 
 # ---------------- user scope ------------------------------------------------
+# The settings app is a Python package (src/kiwi_killswitch, with the kit
+# copied from kiwi-template) in ~/.local/lib/kiwi-killswitch, started by a
+# launcher, ~/.local/bin/kiwi-killswitch-settings: the command the desktop
+# entry and the Quick Settings toggle run. The app keeps its own settings
+# (window size, the icon chosen in Preferences) in ~/.config/kiwi-killswitch;
+# the kill switch's settings stay with the daemon, in /etc/kiwi-killswitch.
+APP_LIB="$HOME/.local/lib/kiwi-killswitch"
+APP_BIN="$HOME/.local/bin/kiwi-killswitch-settings"
+APP_CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/kiwi-killswitch"
+
+# Has the person chosen an icon in Preferences → Appearance? Then an update
+# must not put the stock one back: the app wrote theirs where it goes.
+custom_icon() {
+    [[ -f "$APP_CONFIG/settings.json" ]] || return 1
+    python3 - "$APP_CONFIG/settings.json" <<'PY'
+import json, sys
+try:
+    s = json.load(open(sys.argv[1]))
+except (OSError, ValueError):
+    sys.exit(1)
+custom = s.get("kit.icon_file") or s.get("kit.icon_color") or s.get("kit.icon_style", "classic") != "classic"
+sys.exit(0 if custom else 1)
+PY
+}
+
 user_install() {
     if ! want_gui; then
         say "no GTK4/GNOME stack (or KIWI_GUI=0) — skipping extension + settings app"
@@ -203,15 +228,31 @@ user_install() {
     mkdir -p "$ext_dir"
     cp "$SRC/extension/extension.js" "$SRC/extension/metadata.json" "$ext_dir/"
 
-    say "installing the settings app"
-    install -Dm755 "$SRC/gui/kiwi-killswitch-settings" \
-        "$HOME/.local/bin/kiwi-killswitch-settings"
+    say "installing the settings app -> $APP_LIB"
+    mkdir -p "$APP_LIB" "$(dirname "$APP_BIN")"
+    rm -rf "${APP_LIB:?}/kiwi_killswitch" "$APP_LIB/data"
+    cp -r "$SRC/src/kiwi_killswitch" "$APP_LIB/kiwi_killswitch"
+    find "$APP_LIB" -name __pycache__ -type d -prune -exec rm -rf {} +
+    # the stock icon, kept for "back to the stock icon" in Preferences
+    install -Dm644 "$SRC/data/kiwi-killswitch.svg" "$APP_LIB/data/kiwi-killswitch.svg"
+    # -P: a folder named like the package in the current directory must not
+    # stand in for it
+    cat > "$APP_BIN" <<EOW
+#!/usr/bin/env bash
+export PYTHONPATH="$APP_LIB\${PYTHONPATH:+:\$PYTHONPATH}"
+exec python3 -P -m kiwi_killswitch.ui "\$@"
+EOW
+    chmod 755 "$APP_BIN"
     local data="${XDG_DATA_HOME:-$HOME/.local/share}"
     install -Dm644 "$SRC/data/kiwi-killswitch.desktop" \
         "$data/applications/$APP_ID.desktop"
     # one scalable icon rather than a pile of bitmaps, as kiwi-updater does
-    install -Dm644 "$SRC/data/kiwi-killswitch.svg" \
-        "$data/icons/hicolor/scalable/apps/$APP_ID.svg"
+    if custom_icon; then
+        say "kept the app icon chosen in Preferences"
+    else
+        install -Dm644 "$SRC/data/kiwi-killswitch.svg" \
+            "$data/icons/hicolor/scalable/apps/$APP_ID.svg"
+    fi
     command -v gtk-update-icon-cache >/dev/null 2>&1 && \
         gtk-update-icon-cache -qtf "$data/icons/hicolor" 2>/dev/null || true
     command -v update-desktop-database >/dev/null 2>&1 && \
@@ -235,12 +276,20 @@ user_uninstall() {
         gnome-extensions disable "$EXT_UUID" 2>/dev/null || true
     rm -rf "$ext_dir"
     local data="${XDG_DATA_HOME:-$HOME/.local/share}"
-    rm -f "$HOME/.local/bin/kiwi-killswitch-settings" \
+    rm -f "$APP_BIN" \
           "$data/applications/$APP_ID.desktop" \
           "$data/icons/hicolor/scalable/apps/$APP_ID.svg"
+    rm -rf "${APP_LIB:?}"
     command -v gtk-update-icon-cache >/dev/null 2>&1 && \
         gtk-update-icon-cache -qtf "$data/icons/hicolor" 2>/dev/null || true
-    say "extension + settings app removed"
+    command -v update-desktop-database >/dev/null 2>&1 && \
+        update-desktop-database -q "$data/applications" 2>/dev/null || true
+    if [[ $PURGE == 1 ]]; then
+        rm -rf "${APP_CONFIG:?}"
+        say "extension + settings app removed, its window size and icon choice too (--purge)"
+    else
+        say "extension + settings app removed. Kept $APP_CONFIG (window size, icon choice) — uninstall with --purge to drop it too."
+    fi
 }
 
 case "$ACTION" in

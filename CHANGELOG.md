@@ -25,7 +25,7 @@ version in kiwi.manifest.
   ("home (Kiwi network)", with an "Only the network" switch for `network`),
   your own connections, Off. Your pick is kept across reboots.
 - **Locked computers.** A network can lock a computer to one mode. Quick
-  Settings and the app show only its modes, as "Set by your network";
+  Settings and the app show only the network's entry, as "Set by your network";
   changing the mode, using your own VPN, turning the switch off and opening
   holes around the tunnel are refused with the reason. `--panic` still works
   and sets the policy aside.
@@ -46,6 +46,24 @@ version in kiwi.manifest.
 - **The status tells the truth about such a VPN without the switch**: it
   used to say "protected via …" while everything but the VPN's networks was
   blocked; it now says "blocking" and why.
+- **The settings app on kiwi-template's kit**, like the other Kiwi apps: the
+  header bar with Refresh, Preferences (the app's icon, the window size) and
+  the menu (Help, About); the window remembers its size. The front page has
+  the same one list as Quick Settings: the network with its "Only the
+  network" switch and its settings (read only), your own connections, "No
+  VPN (a trusted node only)" when a trusted node can stand in, and Off. A
+  tick acts at once. The settings pages are grouped by where they apply, and
+  a line on top of a group says what does not apply with the entry ticked
+  now, by the table in `docs/network.md`. Every setting the daemon has is in
+  the app; the Paranoid deadline (`hardening_confirm_sec`) is new there.
+  Pages show changes made elsewhere without being reopened. The command is
+  still `kiwi-killswitch-settings`; the app is now a Python package in
+  `~/.local/lib/kiwi-killswitch`, and `uninstall --purge` (user scope) also
+  removes `~/.config/kiwi-killswitch`. See `docs/app.md`.
+- `tests/run.sh gui` changes every setting through the app against the real
+  daemon and checks it is staged, applied and shown. It runs on a runtime
+  folder of its own with buses that cannot start anything: no second
+  document portal on the desktop's `/run/user/$UID`.
 - `uninstall --purge` keeps `network.json`: it belongs to the network.
 - `tests/hw-network.sh` checks every mode on a real test machine by itself,
   with a safety net and a clean-up.
