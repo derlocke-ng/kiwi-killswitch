@@ -440,8 +440,8 @@ computer that joined a network lost its own VPN, trusted nodes and DNS choices
 without anyone asking. That was wrong. Now a fourth mode that is never in the
 file, `own`, is the kill switch exactly as without a network, with the person's
 settings; on a computer the file does not lock, `own` and `off` are always
-available and the settings are never refused. In `own` the policy is simply
-not consulted: `apply()` runs the standalone path. Only `locked` (a managed
+available and the settings are never refused. In `own`, `apply()` does not
+consult the policy at all and runs the standalone path. Only `locked` (a managed
 computer) removes `own` and refuses the settings.
 
 **The file is untrusted input, validated as a whole.** Every field is checked
