@@ -37,6 +37,27 @@ function cancelled(e) {
         e.matches(Gio.io_error_quark(), Gio.IOErrorEnum.CANCELLED);
 }
 
+// The daemon's reason for refusing, without the D-Bus error name in front.
+// (strip_remote_error works in place and returns a boolean, not the text.)
+function reason(e) {
+    if (!(e instanceof GLib.Error))
+        return String(e);
+    Gio.DBusError.strip_remote_error(e);
+    return e.message.replace(/^GDBus\.Error:\S+\s+/, '');
+}
+
+// A Kiwi network's modes, as one line each in the menu. A function, not a
+// table: gettext must not run before GNOME has registered the extension.
+function modeLabel(mode) {
+    switch (mode) {
+    case 'vpn': return _('Everything through the network');
+    case 'split': return _('Only the network');
+    case 'dns': return _('Only the network’s DNS');
+    case 'off': return _('Off');
+    default: return mode;
+    }
+}
+
 // For a daemon that predates the `state` field — the two halves of this app
 // are installed separately, so a new toggle can meet an old daemon.
 function legacyState(st) {
@@ -89,13 +110,46 @@ class KillSwitchToggle extends QuickSettings.QuickMenuToggle {
             () => this._refresh(), () => this._refresh());
     }
 
-    _buildVpnList(vpns, current) {
-        // Rebuilding the section under an open menu resets hover and focus,
-        // so only do it when what it would show is different.
-        const key = JSON.stringify([vpns, current]);
+    // Rebuilding the section under an open menu resets hover and focus, so
+    // only do it when what it would show is different.
+    _same(key) {
+        key = JSON.stringify(key);
         if (key === this._menuKey)
-            return;
+            return true;
         this._menuKey = key;
+        return false;
+    }
+
+    // On a Kiwi network the menu offers the network's modes — exactly the
+    // ones its file allows this computer — instead of a VPN picker: the
+    // network names the protected connection itself.
+    _buildModeList(st) {
+        const modes = String(st.network_modes || '').split(' ').filter(m => m);
+        const locked = Boolean(st.network_locked);
+        if (this._same(['net', st.network, modes, st.network_mode, locked]))
+            return;
+        this.menu.setHeader('network-vpn-symbolic', _('Kiwi Kill Switch'), st.network);
+        this._vpns.removeAll();
+        for (const mode of modes) {
+            const item = new PopupMenu.PopupMenuItem(modeLabel(mode));
+            item.connect('activate', () => this._act('SetMode',
+                new GLib.Variant('(s)', [mode])));
+            item.setOrnament(mode === st.network_mode
+                ? PopupMenu.Ornament.DOT : PopupMenu.Ornament.NONE);
+            item.setSensitive(!locked);
+            this._vpns.addMenuItem(item);
+        }
+        if (locked) {
+            const note = new PopupMenu.PopupMenuItem(_('Set by your network'));
+            note.setSensitive(false);
+            this._vpns.addMenuItem(note);
+        }
+    }
+
+    _buildVpnList(vpns, current) {
+        if (this._same([vpns, current]))
+            return;
+        this.menu.setHeader('network-vpn-symbolic', _('Kiwi Kill Switch'), '');
         this._vpns.removeAll();
         if (vpns.length === 0) {
             const item = new PopupMenu.PopupMenuItem(_('No VPN connections'));
@@ -135,13 +189,15 @@ class KillSwitchToggle extends QuickSettings.QuickMenuToggle {
             return;
         this._busy = true;
         this.reactive = false;
-        this.subtitle = method === 'Disarm' ? _('Turning off…') : _('Arming…');
+        this.subtitle = method === 'Disarm' ? _('Turning off…')
+            : method === 'SetMode' ? _('Switching…') : _('Arming…');
         try {
             await call(method, params, null, this._cancellable);
         } catch (e) {
             if (cancelled(e))
                 return;
-            Main.notify(_('Kiwi Kill Switch'), e.message);
+            // e.g. "set by your network home: this computer stays on vpn"
+            Main.notify(_('Kiwi Kill Switch'), reason(e));
         }
         if (this._gone)
             return;
@@ -163,9 +219,12 @@ class KillSwitchToggle extends QuickSettings.QuickMenuToggle {
             st = {};
             for (const k in dict)
                 st[k] = dict[k].deepUnpack();
-            const v = await call('ListVpns', null,
-                new GLib.VariantType('(a(sss))'), this._cancellable);
-            vpns = v.deepUnpack()[0];
+            // on a Kiwi network the menu lists modes, not connections
+            if (!st.network) {
+                const v = await call('ListVpns', null,
+                    new GLib.VariantType('(a(sss))'), this._cancellable);
+                vpns = v.deepUnpack()[0];
+            }
         } catch (e) {
             if (cancelled(e))
                 return;
@@ -185,13 +244,17 @@ class KillSwitchToggle extends QuickSettings.QuickMenuToggle {
         const state = st.state ?? legacyState(st);
         if (!this._busy)
             this.checked = state !== 'off';
-        this._buildVpnList(vpns, st.vpn || '');
+        if (st.network)
+            this._buildModeList(st);
+        else
+            this._buildVpnList(vpns, st.vpn || '');
 
         let sub;
         switch (state) {
         case 'off':
             this.iconName = 'changes-allow-symbolic';
-            this.subtitle = _('Off');
+            this.subtitle = st.network && st.network_locked
+                ? _('Off · set by your network') : _('Off');
             this._warned = false;
             return;
         case 'unprotected':
@@ -211,17 +274,25 @@ class KillSwitchToggle extends QuickSettings.QuickMenuToggle {
             sub = _('Blocking everything');
             break;
         case 'dns-only':
-            // Node mode leaves the internet open: never the closed padlock,
-            // never a word that reads as "safe".
+            // Node mode, and a network's split and dns modes, leave the
+            // internet open: never the closed padlock, never a word that
+            // reads as "safe".
             this.iconName = 'changes-allow-symbolic';
-            sub = _('DNS only — not protected');
+            if (st.network_mode === 'split')
+                sub = _('Only %s — internet direct').replace('%s', st.network);
+            else if (st.network_mode === 'dns')
+                sub = _('%s DNS — internet direct').replace('%s', st.network);
+            else
+                sub = _('DNS only — not protected');
             break;
         default:
             this.iconName = 'changes-prevent-symbolic';
             sub = st.detail || _('Protected');
         }
         this._warned = false;
-        if (st.pending && Number(st.pending) > 0)
+        if (st.network && st.network_locked)
+            sub += _(' · set by your network');
+        else if (st.pending && Number(st.pending) > 0)
             sub += _(' · unapplied changes');
         this.subtitle = sub;
     }

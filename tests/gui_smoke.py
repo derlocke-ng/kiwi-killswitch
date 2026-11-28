@@ -42,6 +42,10 @@ class FakeDaemon:
                              "exit_iface": "", "vpn": "wg-home", "dns_path": "tunnel",
                              "hardening": "strict", "node": "", "conflicts": "",
                              "pending": 0, "detail": ""}, **status)
+        self.modes_set = []
+
+    def set_mode(self, mode):
+        self.modes_set.append(mode)
 
     def status(self):
         return dict(self._status)
@@ -106,7 +110,43 @@ CASES = [
     ("old daemon, blocking", {"detail": "blocking"}, "Blocking everything", "warn", "CONNECTED"),
 ]
 
+# A Kiwi network: (name, status, hero title, hero tone, rows offered, locked)
+NET = {"network": "home", "vpn": "kiwi-home", "network_modes": "vpn split dns off",
+       "network_locked": False, "network_gateways": "home gateway 10.9.0.2",
+       "network_error": ""}
+NET_CASES = [
+    ("network, vpn through the tunnel",
+     dict(NET, state="protected", mode="vpn", network_mode="vpn", exit_iface="kiwi-home",
+          detail="protected via kiwi-home"), "Protected", "ok", 4, False),
+    ("network, vpn through its gateway",
+     dict(NET, state="trusted-node", mode="vpn", network_mode="vpn", exit_iface="lan0",
+          node="home gateway", detail="protected by home gateway"), "Protected", "ok", 4, False),
+    ("network, split", dict(NET, state="dns-only", mode="split", network_mode="split",
+                            exit_iface="kiwi-home", detail="split: home through kiwi-home"),
+     "Split", "off", 4, False),
+    ("network, dns, tunnel not up yet",
+     dict(NET, state="dns-only", mode="dns", network_mode="dns", exit_iface="",
+          detail="DNS blocked until kiwi-home is up — internet open"), "Network DNS", "off", 4, False),
+    ("network, off", dict(NET, armed=False, enforcing=False, state="off", mode="off",
+                          network_mode="off", detail="disarmed"), "Not protecting", "off", 4, False),
+    ("network, locked to vpn, blocking",
+     dict(NET, state="blocking", mode="vpn", network_mode="vpn", network_modes="vpn off",
+          network_locked=True, detail="blocking — waiting for kiwi-home"),
+     "Blocking everything", "warn", 2, True),
+]
+
 fails = 0
+
+
+def widgets(widget, cls):
+    out = []
+    child = widget.get_first_child()
+    while child:
+        if isinstance(child, cls):
+            out.append(child)
+        out += widgets(child, cls)
+        child = child.get_next_sibling()
+    return out
 
 
 def check(name, cond, detail=""):
@@ -126,7 +166,50 @@ def run(app):
               got_title == title and tones == [tone], f"{got_title!r} {tones}")
         check(f"{name}: the selected connection is marked {pill}",
               pills[:1] == [pill], str(pills))
+        check(f"{name}: no network, so no network group", not win.net_group.get_visible()
+              and win.vpn_group.get_visible())
         win.destroy()
+
+    for name, status, title, tone, nrows, locked in NET_CASES:
+        d = FakeDaemon(status)
+        win = gui.Window(app, d)
+        tones = [c for c in win.hero.get_css_classes() if c in ("ok", "bad", "warn", "off")]
+        check(f"{name}: says “{title}” in the {tone} colour",
+              win.hero_title.get_label() == title and tones == [tone],
+              f"{win.hero_title.get_label()!r} {tones}")
+        rows = [r.get_title() for r in win._net_rows]
+        checks = widgets(win.net_group, Gtk.CheckButton)
+        ticked = [r.get_title() for r, c in zip(win._net_rows, checks) if c.get_active()]
+        want = GLib.markup_escape_text(gui.NET_MODES[status["network_mode"]][0])   # rows parse markup
+        check(f"{name}: the network's name heads exactly its {nrows} modes, the one in force ticked",
+              win.net_group.get_visible() and not win.vpn_group.get_visible()
+              and win.net_group.get_title() == "home" and len(rows) == nrows
+              and ticked == [want], f"{rows} {ticked}")
+        check(f"{name}: the pages for what the network decides are hidden",
+              not win._nav_rows["DNS"].get_visible()
+              and not win._nav_rows["Mode and trusted node"].get_visible()
+              and win._nav_rows["Hardening"].get_visible())
+        if locked:
+            check(f"{name}: locked — shown, not changeable, set by your network",
+                  all(not c.get_sensitive() for c in checks) and not win.arm_switch.get_sensitive()
+                  and win.net_group.get_description() == "Set by your network.")
+        else:
+            check(f"{name}: the modes can be picked", all(c.get_sensitive() for c in checks)
+                  and win.arm_switch.get_sensitive())
+        win.destroy()
+
+    d = FakeDaemon(NET_CASES[0][1])
+    win = gui.Window(app, d)
+    widgets(win.net_group, Gtk.CheckButton)[1].set_active(True)
+    check("picking a mode asks the daemon for it, at once (not staged)", d.modes_set == ["split"],
+          str(d.modes_set))
+    win.destroy()
+    win = gui.Window(app, FakeDaemon({"state": "off", "armed": False, "network": "",
+                                      "network_error": "version 2 is not one this kill switch reads (1)"}))
+    check("a refused network.json is said in the banner", win.warn_banner.get_revealed()
+          and "version 2" in win.warn_banner.get_title(), win.warn_banner.get_title())
+    win.destroy()
+
     win = gui.Window(app, FakeDaemon({"state": "protected", "exit_iface": "wg0"}))
     for builder in (win._page_dns, win._page_mode, win._page_nodes, win._page_reach,
                     win._page_hardening, win._page_advanced):

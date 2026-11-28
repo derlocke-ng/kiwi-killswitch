@@ -14,7 +14,9 @@
 set -u
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-all=(validate endpoints nm rulesets failclosed inject mgmt net6 arp classify fwd churn monitor dbus gui)
+all=(validate endpoints nm rulesets failclosed inject mgmt net6 arp classify fwd churn monitor dbus
+     netfile netabsent netvpn netgateway netsplit netdns netoff netbad netlocked netfallback netdbus
+     ext gui)
 groups=("$@")
 (( ${#groups[@]} )) || groups=("${all[@]}")
 
@@ -42,11 +44,11 @@ for g in "${groups[@]}"; do
         if [[ ! -s $state/gui ]] || (( f )); then broken+=("gui"); fi
         rm -rf "$state"; continue
     fi
-    if [[ $g == dbus ]]; then
+    if [[ $g == dbus || $g == netdbus || $g == ext ]]; then
         if command -v dbus-run-session >/dev/null 2>&1; then
             wrap="dbus-run-session --"
         else
-            echo "== dbus"; echo "  skip  (dbus-run-session not installed)"; continue
+            echo "== $g"; echo "  skip  (dbus-run-session not installed)"; continue
         fi
     fi
     # shellcheck disable=SC2016  # expanded by the inner shell, on purpose

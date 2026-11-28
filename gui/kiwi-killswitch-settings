@@ -19,6 +19,7 @@ Three things shape this UI:
     while already on tethering, then hit apply" leak-free: there is never a
     half-applied state, and never a disarm in between.
 """
+import re
 import signal
 
 import gi
@@ -91,7 +92,21 @@ DNS_PATH = {
     "custom": "a resolver you chose",
     "fallback": "through the VPN (this network isn't trusted)",
     "unmanaged": "left to the system (confined to the VPN)",
+    "network": "to your network's resolvers",
+    "split": "your network's names to it, the rest as usual",
     "blocked": "blocked",
+}
+
+# A Kiwi network's modes: (title, what it means). {net} is the network's name,
+# {vpn} its connection. One sentence each.
+NET_MODES = {
+    "vpn": ("Everything through the network",
+            "Nothing leaves outside {vpn}{gw}."),
+    "split": ("Only the network",
+              "{net}'s addresses and names through {vpn}, the Internet direct."),
+    "dns": ("Only the network's DNS",
+            "Every lookup to {net}, the Internet direct."),
+    "off": ("Off", "Normal networking, {vpn} down."),
 }
 
 HARDENING_DETAIL = [
@@ -108,6 +123,11 @@ HARDENING_DETAIL = [
      "One wrong allow-rule takes this machine fully offline, so the first "
      "apply undoes itself unless you confirm it."),
 ]
+
+
+def reason(err):
+    """The daemon's own words for a refusal, without the D-Bus error name."""
+    return re.sub(r"^GDBus\.Error:\S+\s+", "", err.message)
 
 
 class Daemon:
@@ -164,6 +184,9 @@ class Daemon:
     def arm(self, vpn=""):
         self._call("Arm", GLib.Variant("(s)", (vpn,)))
 
+    def set_mode(self, mode):
+        self._call("SetMode", GLib.Variant("(s)", (mode,)))
+
     def disarm(self):
         self._call("Disarm")
 
@@ -194,6 +217,8 @@ class Window(Adw.ApplicationWindow):
         self._vpn_rows = []
         self._vpn_checks = []
         self._vpn_sync = False
+        self._net_rows = []
+        self._nav_rows = {}
 
         self.toasts = Adw.ToastOverlay()
         self.nav = Adw.NavigationView()
@@ -348,6 +373,9 @@ class Window(Adw.ApplicationWindow):
                         "a time — any other tunnel you start cannot reach its "
                         "server while armed. You connect and disconnect them "
                         "yourself in GNOME Settings.")
+        # On a Kiwi network this takes the connection list's place: the
+        # network names the connection, the person picks among its modes.
+        self.net_group = Adw.PreferencesGroup(visible=False)
 
         nav = Adw.PreferencesGroup(title="Settings")
         for icon, title, subtitle, builder in (
@@ -369,10 +397,12 @@ class Window(Adw.ApplicationWindow):
             row.add_suffix(Gtk.Image(icon_name="go-next-symbolic"))
             row.connect("activated", lambda _r, b=builder: self._push(b))
             nav.add(row)
+            self._nav_rows[title] = row
 
         pp = Adw.PreferencesPage()
         pp.add(hero)
         pp.add(self.vpn_group)
+        pp.add(self.net_group)
         pp.add(nav)
 
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
@@ -469,6 +499,55 @@ class Window(Adw.ApplicationWindow):
         if self._val("vpn") != target:
             self._stage("vpn", target)
 
+    # ---------------- a Kiwi network ----------------
+    def _rebuild_net_group(self, st):
+        """One row per mode the network allows this computer, the one in
+        force ticked. A radio group this time: on a network there is always
+        exactly one mode, "off" included. Locked, the rows are shown and
+        cannot be changed — the network's file decides."""
+        for row in self._net_rows:
+            self.net_group.remove(row)
+        self._net_rows = []
+        esc = GLib.markup_escape_text
+        net = str(st.get("network") or "")
+        vpn = str(st.get("vpn") or "")
+        current = str(st.get("network_mode") or "")
+        locked = bool(st.get("network_locked"))
+        gw = " or the network's gateway" if st.get("network_gateways") else ""
+        self.net_group.set_title(esc(net))
+        self.net_group.set_description(
+            "Set by your network." if locked else "How this computer uses this network.")
+        first = None
+        for mode in str(st.get("network_modes") or "").split():
+            title, what = NET_MODES.get(mode, (mode, ""))
+            row = Adw.ActionRow(title=esc(title),
+                                subtitle=esc(what.format(net=net, vpn=vpn, gw=gw)))
+            chk = Gtk.CheckButton(valign=Gtk.Align.CENTER)
+            if first is None:
+                first = chk
+            else:
+                chk.set_group(first)
+            chk.set_active(mode == current)
+            chk.set_sensitive(not locked)
+            chk.connect("toggled", self._on_mode_toggled, mode)
+            row.add_prefix(chk)
+            if not locked:
+                row.set_activatable_widget(chk)
+            self.net_group.add(row)
+            self._net_rows.append(row)
+
+    def _on_mode_toggled(self, btn, mode):
+        # A mode is a complete action, like arming: not staged.
+        if self._loading or not btn.get_active():
+            return
+        if str(self._status.get("network_mode")) == mode:
+            return
+        try:
+            self.d.set_mode(mode)
+        except GLib.Error as e:
+            self.toast(reason(e))
+        self._refresh()
+
     def _push(self, builder):
         self._reload()
         self.nav.push(builder())
@@ -497,14 +576,24 @@ class Window(Adw.ApplicationWindow):
             return False
 
         self._status = st
-        self.arm_switch.set_sensitive(True)
+        net = str(st.get("network") or "")
+        nmode = str(st.get("network_mode") or "")
+        locked = bool(net and st.get("network_locked"))
+        # on a locked computer the network decides on and off as well
+        self.arm_switch.set_sensitive(not locked)
+        self.arm_switch.set_tooltip_text("Set by your network" if locked else None)
         armed = bool(st.get("armed"))
         detail = str(st.get("detail", ""))
         self.arm_switch.set_active(armed)
         state = self._state(st)
         core = detail.split(" — conflicting tunnel")[0]
+        vpn = str(st.get("vpn") or "")
 
-        if state == "off":
+        if state == "off" and net:
+            self._set_hero("off", "changes-allow-symbolic", "Not protecting",
+                           "Set by your network." if locked else
+                           f"Normal networking. Pick how this computer uses {net} below.")
+        elif state == "off":
             self._set_hero("off", "changes-allow-symbolic", "Not protecting",
                            "Normal networking. Pick a connection below and turn "
                            "this on.")
@@ -517,6 +606,20 @@ class Window(Adw.ApplicationWindow):
             self._set_hero("warn", "network-offline-symbolic", "Blocking everything",
                            f"{core}\nNothing can leave until a permitted path "
                            "is back. This is the switch working.")
+        elif net and nmode in ("split", "dns"):
+            # The network's own open modes: not a kill switch, and not shown
+            # in the colour that means one — but not an alarm either, since
+            # the network offers them on purpose.
+            waiting = "" if st.get("exit_iface") else f"\nWaiting for {vpn}."
+            if nmode == "split":
+                # not network-vpn-symbolic: Adwaita draws that as a padlock
+                self._set_hero("off", "network-workgroup-symbolic", "Split",
+                               f"Only {net} goes through {vpn}. The Internet goes "
+                               f"direct.{waiting}")
+            else:
+                self._set_hero("off", "network-server-symbolic", "Network DNS",
+                               f"Every lookup goes to {net}. The Internet goes "
+                               f"direct.{waiting}")
         elif state == "dns-only":
             # Node mode leaves the internet open. It must never be shown in the
             # colour, or with the word, that means traffic cannot leak.
@@ -531,9 +634,20 @@ class Window(Adw.ApplicationWindow):
                            f"{core}  ·  DNS {dns}"
                            f"  ·  {st.get('hardening', '?')} hardening")
 
-        self._rebuild_vpn_list()
+        # On a network: its modes instead of the connection list, and no pages
+        # for what the network decides (the protected connection, trusted
+        # nodes, DNS).
+        self.vpn_group.set_visible(not net)
+        self.net_group.set_visible(bool(net))
+        for title in ("DNS", "Mode and trusted node", "kiwi-nodes"):
+            self._nav_rows[title].set_visible(not net)
+        if net:
+            self._rebuild_net_group(st)
+        else:
+            self._rebuild_vpn_list()
 
         conflicts = str(st.get("conflicts") or "")
+        net_error = str(st.get("network_error") or "")
         prov = (armed and str(st.get("hardening")) == "paranoid"
                 and self._cfg.get("hardening_confirmed") != "1")
         if prov:
@@ -546,6 +660,12 @@ class Window(Adw.ApplicationWindow):
             self.warn_banner.set_title(
                 f"Another tunnel is running: {conflicts}. It cannot reach its "
                 "server while armed.")
+            self.warn_banner.set_button_label("")
+            self.warn_banner.set_revealed(True)
+        elif net_error:
+            self.warn_banner.set_title(
+                f"Your network's settings could not be used: {net_error}."
+                + (" The last good ones stay in force." if net else ""))
             self.warn_banner.set_button_label("")
             self.warn_banner.set_revealed(True)
         else:
@@ -591,7 +711,7 @@ class Window(Adw.ApplicationWindow):
         try:
             self.d.arm() if self.arm_switch.get_active() else self.d.disarm()
         except GLib.Error as e:
-            self.toast(f"Failed: {e.message}")
+            self.toast(reason(e))
         self._refresh()
 
     def _apply(self):
