@@ -234,7 +234,11 @@ Three independent sources, because each one misses something:
   `NOT PROTECTED` instantly (it is recomputed from the kernel on every read) and
   it was restored within one tick. Every five minutes it re-evaluates
   regardless, for what no snapshot shows: an endpoint edited in NetworkManager,
-  a gateway whose MAC changed, a resolver setting NM pushed back.
+  a gateway whose MAC changed, a resolver setting NM pushed back. Each tick also
+  asks resolved whether the steered link still has `~.` (one `resolvectl`
+  call): NetworkManager pushes its own view when a connection (re)activates,
+  and on the test box that landed after the daemon's apply for the same event,
+  leaving lookups blocked until the next resync.
 
 ### Idle has to be idle
 
@@ -425,7 +429,7 @@ Merely being on a known LAN must not disable the VPN the user asked for.
 
 On a computer that belongs to a Kiwi network, kiwi-server's client agent (root)
 writes `/etc/kiwi-killswitch/network.json`: the network's connection, the modes
-the computer may use (`vpn`, `split`, `dns`, `off`), its default, whether it is
+the computer may use (`full`, `network`, `off`), its default, whether it is
 locked, the gateways, resolvers, mesh subnets and domains. The user-facing
 description is [network.md](network.md). Without the file none of the code
 below runs, and status, rulesets and NetworkManager calls are what they were.
@@ -445,7 +449,7 @@ is not offered to a policy nobody at the computer agreed to.
 to the journal and to `network_error` in the status. With no good policy ever
 seen, the daemon carries on as without a file. A missing file is different: it
 is the network letting go, so the remembered policy is forgotten, the person's
-own settings apply, and `armed` stays as it was. A computer that was in `vpn`
+own settings apply, and `armed` stays as it was. A computer that was in `full`
 keeps blocking until someone decides otherwise.
 
 **While a policy is in force, it is the only writer of `armed`.** `armed` is
@@ -460,19 +464,23 @@ the mode returns. A locked policy always means the default.
 
 | mode | nftables | the network's NM connection |
 |---|---|---|
-| `vpn` | the full fail-closed ruleset, exactly as without a network; the exit is the tunnel or a matched gateway's uplink, DNS goes to the file's resolvers on that link | `ipv4.never-default no`, `ipv4.dns-search ~<domain>…`, `+ipv4.routes <mesh>`, autoconnect yes, brought up unless a gateway matched |
-| `split` | output only, `policy accept`; mesh subnets dropped on every interface but the tunnel (or a matched gateway's uplink) | `never-default yes`, the same domains and routes, autoconnect yes, up |
-| `dns` | as `split`, plus DNS (udp/53, tcp/53, tcp/853) accepted only to the file's resolvers and only out the tunnel or gateway, dropped otherwise | as `split` |
+| `full` | the full fail-closed ruleset, exactly as without a network; the exit is the tunnel or a matched gateway's uplink; resolved sends every name (`~.`) to the file's resolvers on that link | `ipv4.never-default no`, `ipv4.dns-search ~<domain>…`, `+ipv4.routes <mesh>`; autoconnect yes and brought up, but on a matched gateway's LAN autoconnect no and not brought up |
+| `network` | output only, `policy accept`; mesh subnets dropped on every interface but the tunnel (or a matched gateway's uplink); DNS (udp/53, tcp/53, tcp/853) accepted only to the file's resolvers and only out the tunnel or gateway, dropped otherwise; resolved sends every name there | `never-default yes`, the same domains and routes, autoconnect and up as in `full` |
 | `off` | no tables | autoconnect no, brought down once on the way in |
 
 The mesh routes are there because NetworkManager adds **no** peer route for a
-WireGuard peer with `AllowedIPs 0.0.0.0/0` when `never-default` is set, so split
+WireGuard peer with `AllowedIPs 0.0.0.0/0` when `never-default` is set, so network
 mode would otherwise route nothing into the tunnel. A mesh subnet that overlaps a
 network the computer is attached to (not counting tunnels) is left out of the
 block: a gateway's LAN inside the mesh, or a hotel using the same 10.x range,
 would otherwise be cut off, DHCP included.
 
-`split` and `dns` report `state = dns-only`, the word every front-end, old ones
+DNS follows the mode, with no separate switch: in both `full` and `network`
+every name goes to the network's resolvers, because they carry the network's
+blocklist; a mode that sent only the network's own domains there was in a first
+draft and was dropped before release, as was a third, DNS-only mode.
+
+`network` reports `state = dns-only`, the word every front-end, old ones
 included, shows as "not protected". A new state word would have fallen into the
 "protected" branch of a toggle installed before network modes existed, and the
 two halves of this app are installed separately.
@@ -486,12 +494,17 @@ reads the profile first and modifies only what differs, so an idle machine
 makes no change; an identical change that NetworkManager does not keep is not
 retried for two minutes, because each re-activation triggers the events that
 would bring the daemon back to retry it. "Up" is rate-limited to once in 30
-seconds and skipped on a gateway's LAN; "down" happens once, on the way into
-`off`, so a person who brings it up by hand while off is left alone.
+seconds, and a timer comes back when the wait is over: the event that found the
+connection down is already handled, and nothing else would ask again until the
+5-minute resync. On a gateway's LAN it is skipped and autoconnect is switched
+off, because NetworkManager starts an autoconnect profile the moment the flag
+is set; the hardware test caught exactly that, a tunnel coming up next to the
+gateway. "Down" happens once, on the way into `off`, so a person who brings it
+up by hand while off is left alone.
 
 **Locked.** A locked policy refuses `SetMode` to anything but the default,
 `Disarm`, and `Arm` with another connection, all with a reason. It also refuses
-the settings that would turn `vpn` into `off` by another name (`bypass_subnets`,
+the settings that would turn `full` into `off` by another name (`bypass_subnets`,
 `allow_lan`, `mgmt_subnets`, `hardening=standard`, `developer_mode`,
 `deadman_sec`), drops such a change if it was staged before the lock, and the
 deadman timer does not disarm it. Values already in force when the lock came

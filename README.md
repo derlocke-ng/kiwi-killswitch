@@ -154,17 +154,16 @@ network, and its resolvers. Without that file nothing changes.
 
 | mode | what happens |
 |---|---|
-| `vpn` | Fail-closed, as described above: everything goes through the network's connection, and DNS goes to the network's resolvers inside it. On the LAN of one of the network's gateways (matched on IP and MAC), that gateway stands in for the connection. |
-| `split` | Only the network's subnets and names go through its connection. Everything else uses the local network directly. |
-| `dns` | Every DNS query goes to the network's resolvers through its connection. Everything else uses the local network directly. |
+| `full` | Everything through the VPN, fail-closed as described above, and every name is looked up at the network's resolvers. On the LAN of one of the network's gateways (matched on IP and MAC), that gateway stands in for the VPN. |
+| `network` | Only the network's subnets go through the VPN, and every name is still looked up at the network's resolvers. Everything else uses the local network directly. |
 | `off` | The kill switch is off and the network's connection is down. |
 
-`split` and `dns` are not a kill switch: traffic outside the network leaves with your
-real address, and the toggle never shows them as protected.
+`network` is not a kill switch: traffic outside the network leaves with your real
+address, and the toggle never shows it as protected.
 
 ```bash
 kiwi-killswitch mode            # the network, this computer's mode, the modes it may use
-kiwi-killswitch mode split      # switch to another one
+kiwi-killswitch mode network    # switch to another one
 ```
 
 Quick Settings and the app show the network's name and offer exactly the modes it

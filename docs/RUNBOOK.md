@@ -330,58 +330,50 @@ tunnel's own port.
 
 ## 20. A Kiwi network's modes
 
-The daemon **changes** the connection a policy names (default route, DNS routing
-domains, routes, autoconnect, up and down). Use a connection made for the test,
-never one you need unchanged: a clone works, and must not run at the same time
-as its original (same WireGuard listen port).
+`tests/hw-network.sh` runs this section by itself, on a **test** machine, as
+root:
 
 ```bash
-sudo nmcli connection clone <a wireguard connection> ks-net-test
+sudo tests/hw-network.sh <a wireguard connection> [<the network's domain>]
 ```
 
-The safety net has to remove the policy as well. The old daemon's `--panic` does
-not know about it, and the new daemon would arm again from the file on restart:
+It refuses to run while any WireGuard connection is up (its copy would clash on
+the listen port), when the machine is already on a Kiwi network, and over SSH
+unless `mgmt_subnets` covers the session and `allow_in_ports` opens its port.
+Then, in this order:
 
-```bash
-sudo systemd-run --on-active=900 --unit=ks-panic sh -c \
-  'rm -f /etc/kiwi-killswitch/network.json; /usr/local/sbin/kiwi-killswitchd.prev --panic'
-```
+1. A 30-minute safety net: a copy of the installed daemon runs `--panic` and
+   `network.json` is removed. The old daemon's `--panic` does not know about the
+   policy, and the new daemon would arm again from the file on restart.
+2. This checkout's daemon is installed (system scope only).
+3. The connection is cloned to `ks-net-test`, with its own interface name;
+   the original is never changed.
+   The policies are made from the clone: its DNS server, a `/16` of its address
+   as the mesh, the default route's gateway with its real MAC second of two,
+   plus a wrong-MAC, a locked and a broken variant.
+4. Each check prints PASS or FAIL:
+   - `off`: nothing loaded; the address the Internet sees is noted.
+   - `full` on the gateway's LAN: state `trusted-node`, `ks-net-test` not up
+     and not set to connect by itself.
+   - `full` with a wrong MAC: `ks-net-test` comes up; the Internet sees the
+     tunnel's address or nothing, never this machine's; nothing leaves through
+     the LAN interface itself.
+   - `network`: state `dns-only`; the Internet sees this machine's own address;
+     the mesh routes into `ks-net-test`; resolved sends every name there (`~.`);
+     a lookup at 1.1.1.1 is dropped; a ping into the mesh out of the LAN
+     interface is dropped and counted, and with `ks-net-test` down a ping into
+     the mesh is dropped and counted too.
+   - `off` again: nothing loaded, `ks-net-test` down, autoconnect off.
+   - locked to `full`: `mode network` and `disarm` are refused.
+   - a broken file: refused with the reason in the status, `full` stays.
+   - `--panic`: the policy is set aside, the switch off, nothing loaded.
+5. On every exit: the policy and `ks-net-test` are removed, the safety net is
+   stopped, and the switch is left armed or disarmed as it was found. This
+   checkout's daemon stays installed; without `network.json` it behaves as
+   before.
 
-Write a policy (root, mode 0644, by rename), with the network's real resolver,
-mesh and domain, and the LAN gateway's IP and MAC (`ip neigh`):
-
-```bash
-sudo install -m 0644 /dev/stdin /etc/kiwi-killswitch/network.json.tmp <<'EOF'
-{"version": 1, "network": "test", "vpn": "ks-net-test",
- "modes": ["vpn", "split", "dns", "off"], "default": "vpn", "locked": false,
- "gateways": [{"name": "lan gateway", "ip": "<gw ip>", "macs": ["<gw mac>"]}],
- "dns": ["<resolver>"], "mesh": ["<mesh/cidr>"], "domains": ["<domain>"]}
-EOF
-sudo mv /etc/kiwi-killswitch/network.json.tmp /etc/kiwi-killswitch/network.json
-```
-
-Within a second `kiwi-killswitch mode` shows the network. Then, for each mode:
-
-```bash
-kiwi-killswitch mode vpn     # gateway matches: state trusted-node, ks-net-test not brought up
-                             # put a wrong MAC in the file: blocking, then ks-net-test comes up
-nmcli -t -f ipv4.never-default,ipv4.dns-search,ipv4.routes,connection.autoconnect \
-      connection show id ks-net-test        # no, ~<domain>, <mesh>, yes
-resolvectl query <name>.<domain>            # -- link: ks-net-test
-kiwi-killswitch mode split   # never-default yes; curl ifconfig.me shows the real address,
-ip route get <mesh host>     #   the mesh goes into ks-net-test
-sudo nmcli connection down ks-net-test
-ping -c1 -W2 <mesh host>     # must fail: ks-drop counter "mesh off the network" rises
-kiwi-killswitch mode dns     # resolvectl status: ~. on ks-net-test, other links Default Route: no
-kiwi-killswitch mode off     # no tables, ks-net-test down, autoconnect no
-```
-
-Then `"locked": true`: `kiwi-killswitch mode split` and `kiwi-killswitch disarm`
-must be refused with "set by your network", and the toggle's modes greyed out. A
-file with a broken field (`"macs": []`) must be refused with the reason in
-`kiwi-killswitch status` while the previous mode stays. Clean up by removing the
-file, `kiwi-killswitch disarm`, `sudo nmcli connection delete ks-net-test` and
-`sudo systemctl stop ks-panic.timer`.
+The extension and the app are not part of it: look at them in a GNOME session
+while a policy is in place.
 
 ## Recovery
 

@@ -14,10 +14,13 @@ network's policy"). Without the file nothing changes: the 195 checks from
 before pass unchanged, and `netabsent` checks that no NetworkManager connection
 is touched and no setting refused.
 
-- Modes `vpn` (the full kill switch, the network's gateways standing in on
-  their LAN, matched on IP and any of several MACs), `split` and `dns` (open,
-  the mesh only through the network, in `dns` every lookup to its resolvers),
-  `off`. The person's pick is kept across reboots, among the file's modes.
+- Three modes, DNS following them: `full` (the kill switch, the network's
+  gateways standing in on their LAN, matched on IP and any of several MACs),
+  `network` (open; the mesh only through the network; every name to its
+  resolvers, which carry its blocklist), `off`. The person's pick is kept
+  across reboots, among the file's modes. The first draft (PR #6) had `vpn`,
+  `split` and `dns`; the owner found two "network-ish" modes that differed only
+  in DNS unreadable, so they became one, and the draft's words are refused.
 - `locked`: SetMode, Disarm, Arm with another connection and the hole-opening
   settings are refused with a reason; the deadman does not disarm. `--panic`
   sets the policy aside by its hash until the network sends a new one.
@@ -28,16 +31,29 @@ is touched and no setting refused.
 - D-Bus `SetMode`; CLI `kiwi-killswitch mode`; Quick Settings and the app show
   the network's name and exactly its modes. `install.sh uninstall --purge`
   keeps `network.json`.
-- Tests: 11 `net*` groups (real nftables and traffic in namespaces, a stand-in
-  for NetworkManager's profile) and `ext`, the first test of the extension:
-  the real `extension.js` under gjs against the real daemon. It found a bug on
-  its first run (a refusal notification read "true").
-- Checked read-only on the test box: its NetworkManager 1.56 prints the
-  properties `NetConn` parses in the form it expects, a missing profile exits
-  10, `-w 0` is accepted; `nmcli --offline` confirmed the `modify` arguments.
+- Tests: 10 `net*` groups (real nftables and traffic in namespaces, small
+  stand-ins for NetworkManager's profile and resolved's domains) and `ext`, the
+  first test of the extension: the real `extension.js` under gjs against the
+  real daemon. It found a bug on its first run (a refusal notification read
+  "true"). 419 checks, also on the test box.
+- **Tested on real hardware** (the test box, Bluefin 44, NetworkManager 1.56,
+  a clone of a real Kiwi WireGuard connection, the real LAN gateway):
+  `tests/hw-network.sh`, which runs RUNBOOK §20 by itself, 33 of 33 checks.
+  Its first runs found three daemon bugs, fixed here:
+  1. On a gateway's LAN the tunnel came up anyway: the daemon set autoconnect
+     on, and NetworkManager starts such a profile the moment the flag is set.
+     Autoconnect is now off while a gateway stands in.
+  2. After the daemon re-activated the connection, NetworkManager's own push
+     to resolved could land after ours and remove `~.`; nothing re-asserted it
+     until the 5-minute resync. The reconcile tick now checks it.
+  3. A connection still down after the 30-second wait was not asked for again
+     until some event came along; a timer comes back now.
+  Also: a mode picked for a network is forgotten when its file goes.
 
-Not verified: the modes against a real NetworkManager, resolved and a real
-gateway. The sequence is RUNBOOK §20; installing needs root on the test box.
+Not verified on hardware: the Internet through the network's tunnel in `full`
+mode (the test network's master did not forward the test box's traffic, so the
+check passed as "blocked", the other allowed outcome); the extension and the
+app by eye in a GNOME session.
 
 ### 2026-10-28 — 0.2.3: the kiwi-icons icon
 
@@ -434,9 +450,11 @@ means what it says and the settings app greys out the picker while it is on.
 
 ## Next
 
-- [ ] Run RUNBOOK §20 on the test box: every network mode against a real
-      NetworkManager, resolved and gateway; locked; a refused file.
-- [ ] kiwi-server's agent: for `vpn` mode the network's connection needs a peer
+- [ ] Run `tests/hw-network.sh` against a network whose master forwards the
+      test box's traffic, so `full` mode is seen carrying the Internet through
+      the tunnel, not only blocking. Look at the toggle and the app in a GNOME
+      session while a policy is in place.
+- [ ] kiwi-server's agent: for `full` mode the network's connection needs a peer
       with `AllowedIPs 0.0.0.0/0` (the kill switch does not change peers), and
       IPv6 mesh subnets need IPv6 enabled on the profile.
 - [ ] Confirm the repo/org name and D-Bus name before first publish. Currently
@@ -478,8 +496,8 @@ means what it says and the settings app greys out the picker while it is on.
 - Any `wheel` process can disarm without a password. That is what "no prompt,
   ever" means; the bus policy is the boundary.
 - Node mode (`mode=node`) is not leak protection and the UI says so. Neither
-  are a Kiwi network's `split` and `dns`.
-- A network's `split` and `dns` modes steer this computer only: forwarded
+  is a Kiwi network's `network` mode.
+- A network's `network` mode steers this computer only: forwarded
   traffic (containers, VMs) is not forced to the network's resolvers.
 - `install.sh uninstall` on a locked computer goes through `--panic`, which sets
   the network's policy aside; a reinstall stays off until the network sends a

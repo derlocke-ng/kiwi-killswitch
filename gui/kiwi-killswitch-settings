@@ -93,19 +93,16 @@ DNS_PATH = {
     "fallback": "through the VPN (this network isn't trusted)",
     "unmanaged": "left to the system (confined to the VPN)",
     "network": "to your network's resolvers",
-    "split": "your network's names to it, the rest as usual",
     "blocked": "blocked",
 }
 
 # A Kiwi network's modes: (title, what it means). {net} is the network's name,
 # {vpn} its connection. One sentence each.
 NET_MODES = {
-    "vpn": ("Everything through the network",
-            "Nothing leaves outside {vpn}{gw}."),
-    "split": ("Only the network",
-              "{net}'s addresses and names through {vpn}, the Internet direct."),
-    "dns": ("Only the network's DNS",
-            "Every lookup to {net}, the Internet direct."),
+    "full": ("Everything through the VPN",
+             "Nothing leaves outside {vpn}{gw}. Every name is asked of {net}."),
+    "network": ("Only the network (and its DNS)",
+                "{net} through {vpn}, every name asked of {net}, the Internet direct."),
     "off": ("Off", "Normal networking, {vpn} down."),
 }
 
@@ -606,20 +603,16 @@ class Window(Adw.ApplicationWindow):
             self._set_hero("warn", "network-offline-symbolic", "Blocking everything",
                            f"{core}\nNothing can leave until a permitted path "
                            "is back. This is the switch working.")
-        elif net and nmode in ("split", "dns"):
-            # The network's own open modes: not a kill switch, and not shown
-            # in the colour that means one — but not an alarm either, since
-            # the network offers them on purpose.
-            waiting = "" if st.get("exit_iface") else f"\nWaiting for {vpn}."
-            if nmode == "split":
-                # not network-vpn-symbolic: Adwaita draws that as a padlock
-                self._set_hero("off", "network-workgroup-symbolic", "Split",
-                               f"Only {net} goes through {vpn}. The Internet goes "
-                               f"direct.{waiting}")
-            else:
-                self._set_hero("off", "network-server-symbolic", "Network DNS",
-                               f"Every lookup goes to {net}. The Internet goes "
-                               f"direct.{waiting}")
+        elif net and nmode == "network":
+            # The network's open mode: not a kill switch, and not shown in the
+            # colour that means one — but not an alarm either, since the
+            # network offers it on purpose. Not network-vpn-symbolic: Adwaita
+            # draws that as a padlock.
+            waiting = ("" if st.get("exit_iface") else
+                       f"\nWaiting for {vpn}: until then names cannot be looked up.")
+            self._set_hero("off", "network-workgroup-symbolic", "Only the network",
+                           f"Only {net} goes through {vpn}, and every name is asked "
+                           f"of {net}. The Internet goes direct.{waiting}")
         elif state == "dns-only":
             # Node mode leaves the internet open. It must never be shown in the
             # colour, or with the word, that means traffic cannot leak.

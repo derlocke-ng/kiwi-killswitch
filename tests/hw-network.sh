@@ -1,0 +1,303 @@
+#!/usr/bin/env bash
+# A Kiwi network's modes on real hardware: docs/RUNBOOK.md §20, by itself.
+#
+#   sudo tests/hw-network.sh WG_CONNECTION [DOMAIN]
+#
+# For a TEST machine only. It installs this checkout's daemon, clones the
+# WireGuard connection WG_CONNECTION to ks-net-test (the original is never
+# changed), writes policies to /etc/kiwi-killswitch/network.json and checks
+# what each mode really does: firewall, routes, resolved, NetworkManager.
+# Every check prints PASS or FAIL; the exit status is 1 if one failed.
+#
+# Before anything it sets a 30-minute safety net (the old daemon's --panic,
+# and the policy removed), and on every exit it cleans up: the policy and
+# ks-net-test go, the safety net is stopped, and the switch is left armed or
+# disarmed as it was found. The installed daemon stays the checkout's; without
+# network.json it behaves as before.
+#
+# It refuses to run when a WireGuard connection is up (ks-net-test would clash
+# on the listen port), when the machine is already on a Kiwi network, and over
+# SSH unless mgmt_subnets covers the session and allow_in_ports opens its port
+# — arming would cut the session otherwise.
+set -uo pipefail
+
+CLI=/usr/local/bin/kiwi-killswitch
+DAEMON=/usr/local/sbin/kiwi-killswitchd
+NET_JSON=/etc/kiwi-killswitch/network.json
+PREV=/usr/local/sbin/kiwi-killswitchd.hwprev
+NET_UNIT=ks-hw-panic
+CONN=ks-net-test
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+die()  { printf 'hw-network: %s\n' "$*" >&2; exit 2; }
+say()  { printf '\n== %s\n' "$*"; }
+pass=0 fail=0
+check() {   # check "what" <command...>
+    local what=$1; shift
+    if "$@" >/dev/null 2>&1; then
+        printf '  PASS  %s\n' "$what"; pass=$((pass + 1))
+    else
+        printf '  FAIL  %s\n' "$what"; fail=$((fail + 1))
+    fi
+}
+field()  { "$CLI" status 2>/dev/null | sed -n "s/^$1 = //p"; }
+is()     { [[ "$(field "$1")" == "$2" ]]; }
+wait_is() {  # wait_is FIELD VALUE SECONDS
+    local end=$((SECONDS + $3))
+    while (( SECONDS < end )); do is "$1" "$2" && return 0; sleep 1; done
+    is "$1" "$2"
+}
+not()      { ! "$@"; }
+active()   { nmcli -t -f NAME connection show --active | grep -qxF "$CONN"; }
+inactive() { ! active; }
+wait_for() {  # wait_for SECONDS <command...>
+    local end=$((SECONDS + $1)); shift
+    while (( SECONDS < end )); do "$@" && return 0; sleep 1; done
+    "$@"
+}
+tables()   { nft list table inet kiwi_ks >/dev/null 2>&1; }
+notables() { ! tables; }
+put() {      # install a policy the way kiwi-server's agent does: whole, by rename
+    install -m 0644 -o root -g root "$1" "$NET_JSON.tmp" && mv -f "$NET_JSON.tmp" "$NET_JSON"
+}
+ip_seen() {  # the address the Internet sees, by IP (no name lookup involved)
+    curl -s --max-time 8 "$@" https://1.1.1.1/cdn-cgi/trace | sed -n 's/^ip=//p'
+}
+dns_answers() {  # dns_answers SERVER: does a plain UDP lookup get an answer?
+    python3 - "$1" <<'EOF'
+import socket, sys
+q = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01"
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.settimeout(3)
+try:
+    s.sendto(q, (sys.argv[1], 53))
+    s.recv(512)
+except OSError:
+    sys.exit(1)
+EOF
+}
+routed_into() { ip route get "$1" | grep -q " dev $2 "; }
+every_name_to() { resolvectl domain "$1" | grep -q '~\.'; }
+status_has() { "$CLI" status | grep -qx -- "$1"; }
+mesh_drops() { nft list chain inet kiwi_ks output 2>/dev/null \
+               | sed -n 's/.*packets \([0-9]*\) .*mesh off the network.*/\1/p' | head -1; }
+
+# ---- refuse what this must not run on -----------------------------------------
+(( EUID == 0 )) || die "run it as root: sudo $0 WG_CONNECTION [DOMAIN]"
+WG="${1:-}"
+DOMAIN="${2:-}"
+[[ -n $WG ]] || die "usage: sudo $0 WG_CONNECTION [DOMAIN]"
+for t in nmcli nft ip curl python3 resolvectl systemd-run; do
+    command -v "$t" >/dev/null || die "missing: $t"
+done
+[[ -x $CLI && -x $DAEMON ]] || die "kiwi-killswitch is not installed — install it first"
+"$CLI" status >/dev/null 2>&1 || die "the daemon does not answer — check: journalctl -u kiwi-killswitchd"
+[[ "$(nmcli -g connection.type connection show id "$WG" 2>/dev/null)" == wireguard ]] \
+    || die "$WG is not a WireGuard connection in NetworkManager"
+if nmcli -t -f TYPE connection show --active | grep -qx wireguard; then
+    die "a WireGuard connection is up; bring it down first ($CONN would clash on the listen port)"
+fi
+[[ -e $NET_JSON ]] && die "$NET_JSON exists: this machine is on a Kiwi network — not a test machine"
+nmcli -t -f NAME connection show | grep -qxF "$CONN" \
+    && die "$CONN exists from an earlier run — delete it first: nmcli connection delete $CONN"
+# sudo resets the environment, so SSH_CONNECTION is looked for in the
+# processes above this one too: sudo itself still has it
+ssh_conn=${SSH_CONNECTION:-} pid=$$
+while [[ -z $ssh_conn && $pid -gt 1 ]]; do
+    pid=$(ps -o ppid= -p "$pid" | tr -d ' ')
+    [[ -n $pid ]] || break
+    ssh_conn=$(tr '\0' '\n' <"/proc/$pid/environ" 2>/dev/null | sed -n 's/^SSH_CONNECTION=//p')
+done
+if [[ -n $ssh_conn ]]; then
+    client=${ssh_conn%% *} sport=$(awk '{print $4}' <<<"$ssh_conn")
+    mgmt=$("$CLI" config | sed -n 's/^mgmt_subnets = //p')
+    ports=$("$CLI" config | sed -n 's/^allow_in_ports = //p')
+    python3 -c 'import ipaddress,sys; c=ipaddress.ip_address(sys.argv[1]); sys.exit(not any(c in ipaddress.ip_network(n) for n in sys.argv[2].split()))' \
+        "$client" "$mgmt" || die "over SSH from $client, which mgmt_subnets ($mgmt) does not cover: arming would cut this session"
+    [[ " $ports " == *" $sport "* ]] || die "allow_in_ports ($ports) does not include $sport, the port this session came in on"
+fi
+gw=$(ip -4 route show default | awk '/via/ {print $3; exit}')
+landev=$(ip -4 route show default | awk '/via/ {for (i = 1; i < NF; i++) if ($i == "dev") print $(i+1); exit}')
+[[ -n $gw && -n $landev ]] || die "no IPv4 default route through a gateway"
+mac=$(ip neigh show "$gw" dev "$landev" | awk '{for (i = 1; i < NF; i++) if ($i == "lladdr") print $(i+1)}')
+if [[ -z $mac ]]; then
+    ping -c1 -W1 "$gw" >/dev/null 2>&1
+    mac=$(ip neigh show "$gw" dev "$landev" | awk '{for (i = 1; i < NF; i++) if ($i == "lladdr") print $(i+1)}')
+fi
+[[ -n $mac ]] || die "cannot learn the MAC of the gateway $gw"
+was_armed=$(field armed)
+
+# ---- clean up on every way out -------------------------------------------------
+work=$(mktemp -d)
+cleanup() {
+    set +e
+    say "cleaning up"
+    rm -f "$NET_JSON" "$NET_JSON.tmp"
+    sleep 3                                     # the daemon lets go of the network
+    if [[ $was_armed == false ]]; then
+        "$CLI" disarm >/dev/null 2>&1
+    elif [[ "$(field armed)" != true ]]; then
+        "$CLI" arm >/dev/null 2>&1
+    fi
+    nmcli connection delete "$CONN" >/dev/null 2>&1
+    systemctl stop "$NET_UNIT.timer" >/dev/null 2>&1
+    systemctl reset-failed "$NET_UNIT.service" >/dev/null 2>&1
+    rm -f "$PREV"
+    rm -rf "$work"
+    echo "  the switch is $(field state), as found ($( [[ $was_armed == true ]] && echo armed || echo disarmed))"
+    echo
+    echo "passed $pass, failed $fail"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+trap 'exit 129' HUP                 # a dropped SSH session still cleans up
+
+# ---- the safety net, then the checkout -----------------------------------------
+say "safety net: in 30 minutes, the old daemon's --panic and no policy"
+cp "$DAEMON" "$PREV"
+systemctl stop "$NET_UNIT.timer" >/dev/null 2>&1
+systemctl reset-failed "$NET_UNIT.service" >/dev/null 2>&1
+systemd-run --quiet --on-active=1800 --unit="$NET_UNIT" /bin/sh -c \
+    "rm -f $NET_JSON $NET_JSON.tmp; $PREV --panic" || die "cannot set up the safety net"
+say "installing this checkout ($(git -C "$REPO" log --oneline -1 2>/dev/null || echo "$REPO"))"
+KIWI_SCOPE=system "$REPO/install.sh" install >/dev/null || die "install.sh failed"
+wait_for 20 "$CLI" status >/dev/null 2>&1 || die "the new daemon does not answer"
+
+# ---- the test connection and the policies --------------------------------------
+say "cloning $WG to $CONN"
+nmcli connection clone id "$WG" "$CONN" >/dev/null || die "cannot clone $WG"
+# its own interface name too: a clone keeps the original's, and the checks below
+# (and anyone reading `ip link`) should see ks-net-test, not the original's device
+nmcli connection modify id "$CONN" connection.autoconnect no \
+      connection.interface-name "$CONN" >/dev/null || die "cannot set up $CONN"
+addr=$(nmcli -g ipv4.addresses connection show id "$CONN" | cut -d, -f1 | tr -d ' ')
+dns=$(nmcli -g ipv4.dns connection show id "$CONN" | tr ',' ' ')
+[[ -n $addr ]] || die "$CONN has no IPv4 address"
+[[ -n $dns ]] || die "$CONN has no DNS server: a policy needs the network's resolver"
+GW="$gw" MAC="$mac" ADDR="$addr" DNS="$dns" DOMAIN="$DOMAIN" CONN="$CONN" WORK="$work" python3 - <<'EOF'
+import ipaddress, json, os
+e = os.environ
+mesh = str(ipaddress.ip_network(e["ADDR"].split("/")[0] + "/16", strict=False))
+base = {"version": 1, "network": "hwtest", "vpn": e["CONN"],
+        "modes": ["full", "network", "off"], "default": "off", "locked": False,
+        "gateways": [{"name": "lan gateway", "ip": e["GW"],
+                      "macs": ["02:00:00:00:00:01", e["MAC"].lower()]}],
+        "dns": e["DNS"].split(), "mesh": [mesh],
+        "domains": [e["DOMAIN"]] if e["DOMAIN"] else []}
+wrong = dict(base, gateways=[dict(base["gateways"][0], macs=["02:00:00:00:00:01", "02:00:00:00:00:02"])])
+variants = {"start": base, "wrongmac": wrong,
+            "locked": dict(base, default="full", locked=True),
+            "broken": dict(base, default="full", locked=True,
+                           gateways=[dict(base["gateways"][0], macs=[])])}
+for name, d in variants.items():
+    with open(os.path.join(e["WORK"], name + ".json"), "w") as fh:
+        json.dump(d, fh, indent=1)
+with open(os.path.join(e["WORK"], "meshhost"), "w") as fh:
+    first = e["DNS"].split()[0]
+    inside = ipaddress.ip_address(first) in ipaddress.ip_network(mesh)
+    fh.write(first if inside else str(ipaddress.ip_network(mesh).network_address + 1))
+print(f"   mesh {mesh}, resolver {e['DNS']}, gateway {e['GW']} {e['MAC']}, "
+      f"domain {e['DOMAIN'] or '(none)'}")
+EOF
+meshhost=$(cat "$work/meshhost")
+
+# ---- off: the starting point, and the real address ------------------------------
+say "the policy, starting in off"
+put "$work/start.json"
+check "the daemon took the policy (network = hwtest)" wait_is network hwtest 10
+check "off: nothing loaded" notables
+real=$(ip_seen)
+echo "   the Internet sees this machine as ${real:-(nothing)}"
+
+# ---- full, on the gateway's LAN ------------------------------------------------
+say "full, on the LAN of the gateway it lists (its real MAC second of two)"
+"$CLI" mode full >/dev/null
+check "full: the gateway stands in (state trusted-node)" wait_is state trusted-node 20
+check "...by its name" is node "lan gateway"
+sleep 5
+check "...and $CONN is not brought up" inactive
+check "...nor left to start by itself (autoconnect no)" \
+      test "$(nmcli -g connection.autoconnect connection show id "$CONN")" == no
+
+# ---- full, the gateway not trusted ---------------------------------------------
+say "full, the gateway answering from a MAC the policy does not list"
+put "$work/wrongmac.json"
+check "$CONN comes up" wait_for 45 active
+wait_is state protected 30 >/dev/null
+echo "   state: $(field state) — $(field detail)"
+seen=$(ip_seen)
+echo "   the Internet now sees ${seen:-(nothing: blocked)}"
+check "the Internet through the tunnel or not at all, never this machine's address" \
+      test -z "$seen" -o "$seen" != "$real"
+check "nothing leaves through $landev itself" test -z "$(ip_seen --interface "$landev")"
+
+# ---- network --------------------------------------------------------------------
+say "network: only the mesh through $CONN, every name to the network's resolver"
+"$CLI" mode network >/dev/null
+check "network: not a kill switch (state dns-only)" wait_is state dns-only 20
+wait_for 45 active >/dev/null
+check "...names go to the network (dns_path network)" wait_is dns_path network 30
+seen=$(ip_seen)
+check "the Internet goes direct: this machine's own address ($real)" test -n "$real" -a "$seen" == "$real"
+check "the mesh goes into $CONN" routed_into "$meshhost" "$CONN"
+# NetworkManager pushes its own view to resolved after a (re)activation; the
+# daemon's reconcile tick notices and puts ~. back within 15 seconds
+check "resolved sends every name to $CONN (~.), within 20 seconds" wait_for 20 every_name_to "$CONN"
+echo "   resolvectl: $(resolvectl domain "$CONN" 2>&1)"
+check "a lookup at another resolver (1.1.1.1) is dropped" not dns_answers 1.1.1.1
+# The mesh must never leave through the LAN. Each probe runs while the ruleset
+# stands still: a reload resets the counters, and the daemon reloads about a
+# second after $CONN goes down.
+before=$(mesh_drops)
+out=$(ping -c1 -W2 -I "$landev" "$meshhost" 2>&1)
+rc=$? after=$(mesh_drops)
+echo "   ping -I $landev $meshhost: $(tail -1 <<<"$out")"
+check "the mesh cannot be sent out $landev, even with $CONN up" test "$rc" -ne 0
+check "...the firewall dropped it (mesh off the network: $before -> $after)" test "${after:-0}" -gt "${before:-0}"
+nmcli connection down id "$CONN" >/dev/null 2>&1
+sleep 4                                       # the daemon settles; its retry comes later
+echo "   with $CONN down: $(ip route get "$meshhost" | head -1)"
+before=$(mesh_drops)
+out=$(ping -c1 -W2 "$meshhost" 2>&1)
+rc=$? after=$(mesh_drops)
+echo "   ping $meshhost: $(tail -1 <<<"$out")"
+check "with $CONN down, a ping into the mesh fails" test "$rc" -ne 0
+check "...dropped by the firewall, not sent onto the LAN ($before -> $after)" test "${after:-0}" -gt "${before:-0}"
+
+# ---- off --------------------------------------------------------------------------
+say "off"
+wait_for 45 active >/dev/null           # the daemon brings it back up in network mode
+"$CLI" mode off >/dev/null
+check "off: nothing loaded" wait_for 10 notables
+check "...$CONN is brought down" wait_for 15 inactive
+check "...and does not come back by itself" \
+      test "$(nmcli -g connection.autoconnect connection show id "$CONN")" == no
+
+# ---- locked ------------------------------------------------------------------------
+say "locked to full"
+put "$work/locked.json"
+check "locked: full, set by the network" wait_is network_locked true 10
+check "...armed in full" wait_is network_mode full 10
+check "kiwi-killswitch mode network is refused" not "$CLI" mode network
+check "kiwi-killswitch disarm is refused" not "$CLI" disarm
+check "...and it is still armed in full" status_has "network_mode = full"
+
+# ---- a broken file -------------------------------------------------------------------
+say "a broken file (a gateway without MACs)"
+put "$work/broken.json"
+sleep 3
+check "it is refused, with the reason in the status" sh -c "$CLI status | grep -q '^network_error = .*MAC'"
+check "...and the previous mode stays: full" status_has "network_mode = full"
+check "...armed" status_has "armed = true"
+
+# ---- panic ----------------------------------------------------------------------------
+say "--panic on a locked computer"
+put "$work/locked.json"
+wait_is network_error "" 10 >/dev/null
+"$DAEMON" --panic >/dev/null 2>&1
+wait_for 20 "$CLI" status >/dev/null 2>&1
+check "panic: the policy is set aside" wait_is network_aside true 15
+check "...the switch is off" is armed false
+check "...nothing loaded" notables
+
+(( fail == 0 ))

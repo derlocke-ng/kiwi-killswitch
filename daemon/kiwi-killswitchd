@@ -136,8 +136,10 @@ MODES = ("full", "node")
 DNS_MODES = ("tunnel", "system", "custom")
 INT_RANGE = {"hardening_confirm_sec": (15, 3600), "deadman_sec": (0, 86400)}
 
-# A Kiwi network's modes, in the order the front-ends offer them.
-NET_MODES = ("vpn", "split", "dns", "off")
+# A Kiwi network's modes, in the order the front-ends offer them. DNS follows
+# the mode: `full` sends every name to the network's resolvers, `network` only
+# the network's own domains, `off` nothing.
+NET_MODES = ("full", "network", "off")
 NET_FIELDS = ("version", "network", "vpn", "modes", "default", "locked",
               "gateways", "dns", "mesh", "domains")
 NETWORK_MAX_BYTES = 64 * 1024
@@ -594,7 +596,7 @@ class NetworkPolicy:
             if not n:
                 raise ValueError(f"mesh: {_show(s)} is not a network — use CIDR")
             if ipaddress.ip_network(n).prefixlen == 0:
-                # in split mode this would be a default route through the
+                # in network mode this would be a default route through the
                 # tunnel: the whole Internet is not a mesh
                 raise ValueError(f"mesh: {n} is the whole Internet, not a mesh")
             mesh.append(n)
@@ -669,7 +671,7 @@ def read_network(cfg):
     """(policy, error, sha256) — the policy in force and why a file was refused.
 
     A refused file is answered with the LAST GOOD policy (kept in the config),
-    never with "no policy": a network that locked this computer to `vpn` must
+    never with "no policy": a network that locked this computer to `full` must
     not be undone by a torn or hostile write. With nothing good to fall back on
     the kill switch carries on as if there were no file, which is what it did
     before the file existed. A missing file is the network letting go."""
@@ -1669,8 +1671,8 @@ class Eval:
         self.resolvers = []         # ...all of them, when there is more than one
         self.dns_link = ""          # the link it is set on
         self.dns_path = "blocked"   # tunnel | system | custom | network | blocked
-        # both candidate paths, kept for a network's split and dns modes, which
-        # may use the tunnel and a gateway at once
+        # both candidate paths, kept for a network's `network` mode, which may
+        # use the tunnel and a gateway at once
         self.vpn_iface = ""         # the protected connection's live tunnel
         self.gw_node = None         # a network gateway (or node) that matched
         self.gw_dev = ""            # ...and the uplink it was found on
@@ -2175,8 +2177,8 @@ class Firewall:
               "  }", "}"]
         return self._wrap(o, [])
 
-    def network_open(self, exits, mesh, resolvers=None):
-        """A Kiwi network's `split` and `dns` modes: the Internet stays open.
+    def network_open(self, exits, mesh, resolvers):
+        """A Kiwi network's `network` mode: the Internet stays open.
 
         Not a kill switch, and the status never says it is. What it does hold:
 
@@ -2186,8 +2188,8 @@ class Firewall:
           LAN that happens to use the same 10.x range would get them. `mesh`
           is already cut down to the subnets that do not overlap this machine's
           own attached networks (see Net.local_overlap).
-        * in `dns` mode (`resolvers` given) every lookup goes to the network's
-          resolvers and only through the network; with no path to them,
+        * every lookup goes to the network's resolvers (they carry its
+          blocklist) and only through the network; with no path to them,
           lookups are dropped rather than sent anywhere else.
 
         Output only, like node mode: nothing here is about what may come in."""
@@ -2196,17 +2198,16 @@ class Firewall:
              f"    type filter hook output priority {PRIO}; policy accept;",
              '    oifname "lo" accept',
              '    udp sport 68 udp dport 67 accept comment "dhcp4"']
-        if resolvers is not None:
-            for r in dict.fromkeys(resolvers):
-                if not (ex and is_literal_ip(r)):
-                    continue
-                fam = "ip6" if is_ipv6(r) else "ip"
-                o += [f'    oifname {self._set(ex)} {fam} daddr {r} udp dport 53 '
-                      'accept comment "network dns"',
-                      f'    oifname {self._set(ex)} {fam} daddr {r} tcp dport {{ 53, 853 }} '
-                      'accept comment "network dns"']
-            o += ['    udp dport 53 counter drop comment "dns: the network\'s resolvers only"',
-                  '    tcp dport { 53, 853 } counter drop comment "dns: the network\'s resolvers only"']
+        for r in dict.fromkeys(resolvers):
+            if not (ex and is_literal_ip(r)):
+                continue
+            fam = "ip6" if is_ipv6(r) else "ip"
+            o += [f'    oifname {self._set(ex)} {fam} daddr {r} udp dport 53 '
+                  'accept comment "network dns"',
+                  f'    oifname {self._set(ex)} {fam} daddr {r} tcp dport {{ 53, 853 }} '
+                  'accept comment "network dns"']
+        o += ['    udp dport 53 counter drop comment "dns: the network\'s resolvers only"',
+              '    tcp dport { 53, 853 } counter drop comment "dns: the network\'s resolvers only"']
         for sn in dict.fromkeys(n for n in map(norm_subnet, mesh) if n):
             fam = "ip6" if is_ipv6(sn) else "ip"
             via = f"oifname != {self._set(ex)} " if ex else ""
@@ -2357,29 +2358,6 @@ class Dns:
             run(["resolvectl", "flush-caches"])
             log(f"dns: {ev.dns_path} via {' '.join(servers)} on {link}")
 
-    def apply_split(self, link, servers, domains):
-        """A network's `split` mode: only its own names go to its resolvers,
-        on its tunnel's link. Every other link is NetworkManager's again —
-        including any that an earlier full mode told to stay out of DNS."""
-        for other in sorted(self.touched):
-            if other != link:
-                self._restore(other)
-                self.touched.remove(other)
-                self.cfg.save()
-        servers = [r for r in dict.fromkeys(servers) if is_literal_ip(r)]
-        doms = ["~" + d for d in domains if _HOST_RE.match(d)]
-        run(["resolvectl", "dns", link] + servers)
-        run(["resolvectl", "domain", link] + doms)
-        # routing domains only: general lookups stay where they were
-        run(["resolvectl", "default-route", link, "no"])
-        run(["resolvectl", "dnsovertls", link, "no"])
-        self._mark(link)
-        want = ("split", link, tuple(servers), tuple(doms))
-        if want != self._applied:
-            self._applied = want
-            run(["resolvectl", "flush-caches"])
-            log(f"dns: split, {' '.join(doms) or 'no names'} via {' '.join(servers)} on {link}")
-
     @staticmethod
     def _restore(link):
         run(["resolvectl", "revert", link])
@@ -2397,6 +2375,22 @@ class Dns:
         domains = Net.device_domains(link)
         if domains:
             run(["resolvectl", "domain", link] + domains)
+
+    def intact(self):
+        """Is resolved still steered the way apply() left it?
+
+        NetworkManager pushes its own view of a link to resolved when a
+        connection (re)activates, and that can land after our apply for the
+        same event — then nothing asks again until the next event, minutes
+        away. Seen on the test box: right after the network's connection was
+        re-activated, its link had lost `~.`. Lookups fail closed meanwhile
+        (the backstop drops every other resolver), but they fail. The
+        reconcile tick asks this, one resolvectl call, and re-asserts."""
+        if not self._applied:
+            return True
+        link, domains = self._applied[0], self._applied[2]
+        shown = run(["resolvectl", "domain", link]).stdout.partition(":")[2].split()
+        return domains[0] in shown
 
     def clear(self):
         self._applied = None
@@ -2418,22 +2412,26 @@ class NetConn:
     connections up and down races NetworkManager's autoconnect, and takes a
     decision away from whoever made the connection. This one is different.
     The network made it, and the network's file says how this computer uses
-    it, so for the file's `vpn` connection alone the daemon owns what decides
+    it, so for the connection the file names (`vpn`) alone the daemon owns what decides
     its routing — the default route, the DNS routing domains, the mesh routes,
     autoconnect — and brings it up or down with the mode. Every name passed to
     nmcli here comes from a validated policy; nothing else is ever touched.
 
-    | mode  | never-default | dns-search | routes | autoconnect | up/down |
-    |-------|---------------|------------|--------|-------------|---------|
-    | vpn   | no            | ~domains   | +mesh  | yes         | up      |
-    | split | yes           | ~domains   | +mesh  | yes         | up      |
-    | dns   | yes           | ~domains   | +mesh  | yes         | up      |
-    | off   | (left)        | (left)     | (left) | no          | down    |
+    | mode    | never-default | dns-search | routes | autoconnect | up/down |
+    |---------|---------------|------------|--------|-------------|---------|
+    | full    | no            | ~domains   | +mesh  | yes / no ¹  | up ¹    |
+    | network | yes           | ~domains   | +mesh  | yes / no ¹  | up ¹    |
+    | off     | (left)        | (left)     | (left) | no          | down    |
 
-    "up" is not forced on a gateway's LAN: the gateway stands in, the tunnel
-    may stay down. The mesh routes are needed because a full-tunnel peer
+    ¹ On a gateway's LAN the gateway stands in, so the tunnel is not brought
+    up and autoconnect is off. Not bringing it up is not enough: NetworkManager
+    starts an autoconnect profile the moment that flag is set, which is how a
+    tunnel came up next to the gateway on the test box. One that is already
+    up is left alone. The mesh routes are needed because a full-tunnel peer
     (AllowedIPs 0.0.0.0/0) with never-default set gets NO peer route from
-    NetworkManager at all, so split mode would route nothing through it.
+    NetworkManager at all, so network mode would route nothing through it.
+    (Where lookups go is not left to dns-search: the daemon steers resolved
+    itself, every name to the network's resolvers in both modes.)
     """
 
     FIELDS = ("connection.autoconnect", "ipv4.never-default", "ipv4.dns-search",
@@ -2441,10 +2439,18 @@ class NetConn:
     UP_EVERY = 30           # seconds between two "up" requests for a dead link
     SAME_CHANGE_SEC = 120   # a change NM does not keep is not retried in a loop
 
-    def __init__(self, cfg):
+    def __init__(self, cfg, on_retry=None):
         self.cfg = cfg
+        self.on_retry = on_retry    # re-evaluate, when a deferred "up" is due
+        self._retry = 0
         self._asked_up = 0.0
         self._last_change = (None, 0.0)
+
+    def _retry_up(self):
+        self._retry = 0
+        if self.on_retry:
+            self.on_retry()
+        return False
 
     @property
     def record(self):
@@ -2489,9 +2495,10 @@ class NetConn:
             if have.get("connection.autoconnect") != "no":
                 changes += ["connection.autoconnect", "no"]
         else:
-            nd = "no" if mode == "vpn" else "yes"
-            if have.get("connection.autoconnect") != "yes":
-                changes += ["connection.autoconnect", "yes"]
+            nd = "no" if mode == "full" else "yes"
+            auto = "no" if on_gateway else "yes"
+            if have.get("connection.autoconnect") != auto:
+                changes += ["connection.autoconnect", auto]
             if have.get("ipv4.never-default") != nd:
                 changes += ["ipv4.never-default", nd]
             search = sorted("~" + d for d in pol.domains)
@@ -2549,10 +2556,17 @@ class NetConn:
             run(["nmcli", "-w", "0", "connection", "up", "id", name])
             log(f"network: {name} re-activated for {mode}")
         elif not active and not on_gateway:
-            if time.monotonic() - self._asked_up >= self.UP_EVERY:
+            wait = self.UP_EVERY - (time.monotonic() - self._asked_up)
+            if wait <= 0:
                 self._asked_up = time.monotonic()
                 run(["nmcli", "-w", "0", "connection", "up", "id", name])
                 log(f"network: asked NetworkManager to bring {name} up")
+            elif self.on_retry and not self._retry:
+                # Too soon to ask again — but nothing else may come along to
+                # ask later: the event that brought us here is already
+                # handled, and the next unprompted re-evaluation is minutes
+                # away. So come back by ourselves when the wait is over.
+                self._retry = GLib.timeout_add_seconds(int(wait) + 1, self._retry_up)
         new = {"name": name, "mode": mode, "routes": sorted(routes)}
         if new != rec:
             self.cfg["runtime"]["network_conn"] = new
@@ -2593,7 +2607,7 @@ class KillSwitch:
         self.policy_error = ""
         self.policy_digest = ""
         self._policy_sig = ()       # never equal to a real signature: first load reads
-        self.conn = NetConn(cfg)
+        self.conn = NetConn(cfg, on_retry=self.sync)
         self.status.update(self._net_fields())
 
     # ---- a Kiwi network's policy ----
@@ -2632,8 +2646,10 @@ class KillSwitch:
         self.policy, self.policy_error, self.policy_digest = pol, err, digest
         cfg = self.cfg
         if sig is None:
-            if cfg["network"] or cfg["network_aside"]:
-                cfg["network"], cfg["network_aside"] = {}, ""
+            # the pick goes too: a network this computer joins later starts
+            # at its own default, not at a mode picked for one that let go
+            if cfg["network"] or cfg["network_aside"] or cfg["network_mode"]:
+                cfg["network"], cfg["network_aside"], cfg["network_mode"] = {}, "", ""
                 cfg.save()
                 log("network: network.json is gone — this computer is no longer "
                     "on a Kiwi network; its own settings apply again")
@@ -3049,10 +3065,10 @@ class KillSwitch:
             pol = self.policy if mode else None
             sit = Situation(self.cfg, self.resolver, pol)
             ev = sit.evaluate()
-            if pol is not None and mode in ("split", "dns"):
-                self._apply_open(sit.p, ev, pol, mode)
+            if pol is not None and mode == "network":
+                self._apply_open(sit.p, ev, pol)
             elif pol is not None:
-                # vpn — and `off`, which never gets here armed (follow_policy
+                # full — and `off`, which never gets here armed (follow_policy
                 # disarms for it); if it ever did, the kill switch is the
                 # answer that cannot leak
                 self._apply_full(sit.p, ev, pol)
@@ -3078,19 +3094,20 @@ class KillSwitch:
                 out.append(sn)
         return out
 
-    def _apply_open(self, p, ev, pol, mode):
-        """A network's split and dns modes: not a kill switch — the Internet
-        leaves directly. The network's own addresses (and in dns mode every
-        lookup) go only through the network: its tunnel, or a gateway of its
-        own on this LAN. See Firewall.network_open."""
+    def _apply_open(self, p, ev, pol):
+        """A network's `network` mode: not a kill switch — the Internet leaves
+        directly. The network's own addresses, and every lookup, go only
+        through the network: its tunnel, or a gateway of its own on this LAN.
+        Lookups go to its resolvers because they carry its blocklist; with no
+        path to them, lookups are blocked. See Firewall.network_open."""
+        mode = "network"
         exits = [e for e in (ev.vpn_iface, ev.gw_dev if ev.gw_node else "") if e]
         via_name = (pol.vpn if ev.vpn_iface else
                     (ev.gw_node or {}).get("name", "") if ev.gw_node else "")
         resolvers = list(pol.dns)
         if not resolvers and ev.vpn_iface:
             resolvers = [r for r in Net.conn_dns(pol.vpn) if is_literal_ip(r)]
-        ok = self._load(self.fw.network_open(
-            exits, self._mesh_to_block(pol), resolvers if mode == "dns" else None))
+        ok = self._load(self.fw.network_open(exits, self._mesh_to_block(pol), resolvers))
         if not ok:
             # the same answer as node mode: a ruleset that will not load ends
             # in a block, even for a mode that is meant to be open
@@ -3101,14 +3118,11 @@ class KillSwitch:
         ev.resolver, ev.resolvers, ev.dns_link = "", [], ""
         if exits and resolvers:
             ev.resolver, ev.resolvers, ev.dns_link = resolvers[0], resolvers, exits[0]
-        if mode == "dns" and ev.dns_link:
+        if ev.dns_link:
             ev.dns_path = "network"
             self._aux("dns", self.dns.apply, ev, p)
-        elif mode == "split" and ev.dns_link == ev.vpn_iface and ev.dns_link:
-            ev.dns_path = "split"
-            self._aux("dns", self.dns.apply_split, ev.dns_link, resolvers, pol.domains)
         else:
-            ev.dns_path = "blocked" if mode == "dns" else "system"
+            ev.dns_path = "blocked"
             self._aux("dns", self.dns.clear)
         self._cancel_watchdog()
         self._aux("network connection", self.conn.ensure, pol, mode, bool(ev.gw_node))
@@ -3118,19 +3132,14 @@ class KillSwitch:
         elif not ok:
             state, detail = "blocking", "blocking (firewall error — check the journal)"
         else:
-            # "dns-only" on purpose, for both: it is the word every front-end,
-            # old ones included, shows as "not protected" — a toggle from
-            # before network modes must not draw split as a closed padlock
+            # "dns-only" on purpose: it is the word every front-end, old ones
+            # included, shows as "not protected" — a toggle from before
+            # network modes must not draw this as a closed padlock
             state = "dns-only"
-            if mode == "split":
-                detail = (f"split: {pol.network} through {via_name}, internet open"
-                          if exits else
-                          f"split: waiting for {pol.vpn} — {pol.network} unreachable, "
-                          "internet open")
-            else:
-                detail = (f"DNS from {pol.network} through {via_name}, internet open"
-                          if ev.dns_link else
-                          f"DNS blocked until {pol.vpn} is up — internet open")
+            detail = (f"only {pol.network} through {via_name}, its DNS for every name, "
+                      "internet open" if ev.dns_link else
+                      f"waiting for {pol.vpn} — {pol.network} unreachable, lookups "
+                      "blocked, internet open")
         # no "conflicts" here: the front-ends read that as "cannot reach its
         # server while armed", and with the Internet open another VPN can
         self.status.update(armed=True, enforcing=enforcing, state=state, mode=mode,
@@ -3164,7 +3173,7 @@ class KillSwitch:
         if pol is not None:
             # after the ruleset, like every step that sits on top of it: the
             # kill switch is already closed while the connection is changed
-            self._aux("network connection", self.conn.ensure, pol, "vpn", bool(ev.gw_node))
+            self._aux("network connection", self.conn.ensure, pol, "full", bool(ev.gw_node))
 
         if not enforcing:
             state = "unprotected"
@@ -3200,12 +3209,12 @@ class KillSwitch:
             detail += f" — conflicting tunnel: {', '.join(ev.conflicts)}"
 
         self.status.update(armed=True, enforcing=enforcing, state=state,
-                           mode="vpn" if pol is not None else "full",
+                           mode="full",
                            exit_iface=ev.exit_iface, vpn=p["vpn"],
                            dns_path=ev.dns_path, hardening=p["hardening"],
                            node=(ev.node or {}).get("name", ""),
                            conflicts=" ".join(ev.conflicts), detail=detail)
-        line = (f"applied {pol.network + ' vpn' if pol is not None else 'full'}: "
+        line = (f"applied {pol.network + ' full' if pol is not None else 'full'}: "
                 f"vpn={p['vpn'] or '(none)'} "
                 f"exit={ev.exit_iface or 'blocked'} dns={ev.dns_path} "
                 f"hardening={p['hardening']} enforcing={enforcing}")
@@ -3544,6 +3553,10 @@ class Service:
                 self._on_event()
             elif Net.fingerprint() != self._fp:
                 log("reconcile: network drifted without an event — re-syncing")
+                self._on_event()
+            elif not self.ks.dns.intact():
+                log("reconcile: resolved lost our DNS settings (NetworkManager pushed "
+                    "its own) — re-asserting")
                 self._on_event()
             elif time.monotonic() - self._last_sync >= RESYNC_SEC:
                 self._on_event()

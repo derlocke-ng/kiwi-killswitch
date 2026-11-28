@@ -55,8 +55,8 @@ async function main() {
     check('a network: the menu is headed with its name', toggle.menu.header?.subtitle === 'home',
         JSON.stringify(toggle.menu.header));
     check('...and offers exactly the modes it allows',
-        labels() === JSON.stringify(['Everything through the network', 'Only the network', 'Off',
-            'Set by your network']), labels());
+        labels() === JSON.stringify(['Everything through the VPN', 'Only the network (and its DNS)',
+            'Off', 'Set by your network']), labels());
     check('locked: none of them can be picked', items().every(i => !i.sensitive));
     check('...the one in force is marked', items()[0].ornament === Stubs.Ornament.DOT);
     check('...the toggle is on, and says who decides', toggle.checked &&
@@ -81,11 +81,11 @@ async function main() {
 
     items()[1].activate();
     await until(() => toggle.subtitle === 'Only home — internet direct');
-    check('split: the subtitle says the Internet goes direct',
+    check('network: the subtitle says the Internet goes direct',
         toggle.subtitle === 'Only home — internet direct', toggle.subtitle);
     check('...with the open padlock, never the closed one',
         toggle.iconName === 'changes-allow-symbolic', toggle.iconName);
-    check('...and split is the one marked', items()[1].ornament === Stubs.Ornament.DOT &&
+    check('...and network is the one marked', items()[1].ornament === Stubs.Ornament.DOT &&
         items()[0].ornament === Stubs.Ornament.NONE);
 
     items()[2].activate();

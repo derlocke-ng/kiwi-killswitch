@@ -21,8 +21,8 @@ by a rename, never edited in place. The kill switch only reads it.
   "version": 1,
   "network": "home",
   "vpn": "kiwi-home",
-  "modes": ["vpn", "split", "dns", "off"],
-  "default": "vpn",
+  "modes": ["full", "network", "off"],
+  "default": "full",
   "locked": false,
   "gateways": [{"name": "home gateway", "ip": "192.168.2.69",
                 "macs": ["aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:02"]}],
@@ -37,7 +37,7 @@ by a rename, never edited in place. The kill switch only reads it.
 | `version` | The format. This kill switch reads version `1`. |
 | `network` | The network's short name, shown in Quick Settings, the app and the status. |
 | `vpn` | The network's own NetworkManager connection (WireGuard). It is the protected connection. |
-| `modes` | The modes this computer may use, at least one. |
+| `modes` | The modes this computer may use, at least one: `full`, `network`, `off`. |
 | `default` | The mode the computer starts in. It must be one of `modes`. |
 | `locked` | `true` makes this a managed computer: the network's file decides the mode, and the person cannot change it. |
 | `gateways` | Machines that already tunnel for the network. On their LAN they stand in for the VPN. Each has a `name`, an `ip` and one or more `macs`. |
@@ -53,20 +53,23 @@ floating address) lists the MAC of every machine it can be on.
 
 ## The modes
 
+There are three modes. Where names are looked up follows the mode.
+
 | mode | what the kill switch does | what it does with the network's connection |
 |---|---|---|
-| `vpn` | It is fail-closed: traffic leaves only through the network's connection, and DNS goes to the network's resolvers inside it. If the connection is down, everything is blocked. On the LAN of one of the network's gateways, recognised by its IP address and one of its MAC addresses, that gateway stands in for the connection. | It becomes the default route, the network's domains are routed to it, the mesh subnets are routed through it, and it connects by itself. |
-| `split` | It is not a kill switch. Only the mesh subnets and the network's domains go through the connection; everything else uses the local network as usual. The mesh subnets are blocked on every other interface, so they cannot leak onto a foreign LAN while the connection is down. | It is never the default route, the network's domains are routed to it, the mesh subnets are routed through it, and it connects by itself. |
-| `dns` | It is not a kill switch. Every DNS query goes to the network's resolvers through the connection, or through a gateway on its LAN. Other resolvers cannot be reached. Everything else uses the local network as usual. | The same as `split`. |
+| `full` | Everything goes through the VPN. The kill switch is fail-closed: traffic leaves only through the network's connection, and every name is looked up at the network's resolvers inside it. If the connection is down, everything is blocked. On the LAN of one of the network's gateways, recognised by its IP address and one of its MAC addresses, that gateway stands in for the connection. | It becomes the default route, the mesh subnets are routed through it, and it connects by itself. |
+| `network` | Only the network goes through the VPN. The mesh subnets go through the connection, or through a gateway on its LAN, and are blocked on every other interface, so they cannot leak onto a foreign LAN while the connection is down. Every name is still looked up at the network's resolvers (they carry the network's blocklist), and other resolvers cannot be reached. Everything else uses the local network as usual. | It is never the default route, the mesh subnets are routed through it, and it connects by itself. |
 | `off` | The kill switch is off and changes nothing. | It is brought down once, and it no longer connects by itself. |
 
-In `vpn`, `split` and `dns` the kill switch also brings the connection up when
-it is down, at most every 30 seconds. On the LAN of one of the network's
-gateways it does not: the gateway stands in, and the connection may stay down.
+In `full` and `network` the kill switch also brings the connection up when it
+is down, at most every 30 seconds. On the LAN of one of the network's gateways
+it does not: the gateway stands in, so the connection is not brought up and
+does not connect by itself either (one that is already up stays up). In
+`network` mode, lookups are blocked until the connection (or a gateway) is
+there.
 
-**`split` and `dns` are not leak protection.** Traffic outside the network
-leaves with your real address. Quick Settings and the app never show them as
-protected.
+**`network` is not leak protection.** Traffic outside the network leaves with
+your real address. Quick Settings and the app never show it as protected.
 
 A mesh subnet that overlaps a network the computer is already on, for example
 a gateway's LAN inside the mesh, is not blocked on the other interfaces: that
@@ -79,7 +82,7 @@ connections, and the modes it allows are offered there. From a terminal:
 
 ```bash
 kiwi-killswitch mode            # the network, this computer's mode, the modes it may use
-kiwi-killswitch mode split      # switch to split
+kiwi-killswitch mode network    # switch to network
 kiwi-killswitch status          # everything, the network's policy included
 ```
 
@@ -128,26 +131,31 @@ file, the kill switch behaves as if there were no file.
 
 When the network removes the file, the computer is no longer on a Kiwi
 network. Your own settings apply again, and the kill switch stays armed or
-disarmed as it was, so a computer that was in `vpn` mode keeps blocking until
+disarmed as it was, so a computer that was in `full` mode keeps blocking until
 you pick a connection or turn it off. The network's connection is left as it
-is.
+is. Your pick of a mode is forgotten with the file, so a network the computer
+joins later starts at its own default.
 
 ## What the network's connection needs
 
 The kill switch changes only the connection named in `vpn`, never another
-one. For `vpn` mode to carry all traffic, the WireGuard peer of that connection
-has to allow every address (`AllowedIPs = 0.0.0.0/0`); with only the mesh
-allowed, WireGuard drops everything else and `vpn` mode blocks it. The kill
-switch does not change a peer's allowed addresses.
+one. For `full` mode to carry all traffic, the WireGuard peer of that
+connection has to allow every address (`AllowedIPs = 0.0.0.0/0`); with only the
+mesh allowed, WireGuard drops everything else and `full` mode blocks it. The
+kill switch does not change a peer's allowed addresses.
 
 If the connection has IPv6 switched off, which is how kiwi-server creates it,
 IPv6 mesh subnets get no route. The journal says so.
 
 ## Known gaps
 
-- The modes are tested in network namespaces with real nftables and routing
-  (`tests/run.sh`), but not yet against a real NetworkManager and a real
-  network on hardware. The sequence for that is in
-  [RUNBOOK.md](RUNBOOK.md#20-a-kiwi-networks-modes).
-- `split` and `dns` steer only this computer. Containers and virtual machines
+- `network` mode steers only this computer. Containers and virtual machines
   that route through it are not forced to the network's resolvers.
+- The modes are tested on real hardware with `tests/hw-network.sh` (see
+  [RUNBOOK.md](RUNBOOK.md#20-a-kiwi-networks-modes)), but `full` mode carrying
+  the Internet through the tunnel has not been seen there yet: the test
+  network's master did not forward the test machine's traffic, so that check
+  passed on its other allowed outcome, everything blocked.
+- The Quick Settings toggle and the app are tested against the real daemon
+  (`tests/run.sh ext` and `gui`), but not by eye in a GNOME session on real
+  hardware.
