@@ -156,6 +156,10 @@ cleanup() {
     if [[ "$("$CLI" config | sed -n 's/^vpn = //p')" != "$own_vpn_before" ]]; then
         "$CLI" vpn "$own_vpn_before" >/dev/null 2>&1 && "$CLI" apply >/dev/null 2>&1
     fi
+    if [[ -n $own_vpn_before ]]; then
+        check "the status names your own connection ($own_vpn_before) again, at once" \
+              is vpn "$own_vpn_before"
+    fi
     nmcli connection delete "$CONN" >/dev/null 2>&1
     nmcli connection delete "$OWN" >/dev/null 2>&1
     systemctl stop "$NET_UNIT.timer" >/dev/null 2>&1
@@ -165,6 +169,7 @@ cleanup() {
     echo "  the switch is $(field state), as found ($( [[ $was_armed == true ]] && echo armed || echo disarmed)); your vpn setting is $("$CLI" config | sed -n 's/^vpn = //p')"
     echo
     echo "passed $pass, failed $fail"
+    (( fail == 0 )) || exit 1
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM

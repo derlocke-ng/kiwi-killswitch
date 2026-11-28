@@ -973,6 +973,10 @@ def t_netown():
         check("the file goes while off: the status names the person's connection at once",
               ks.status["vpn"] == "other-vpn" and ks.status["network"] == ""
               and ks.status["mode"] == "full", str(ks.status))
+        svc._dispatch("SetPending", V("(ss)", ("vpn", "own-wg")))
+        svc._dispatch("Apply", None)
+        check("...and so does a connection applied while disarmed (seen on the test box)",
+              ks.status["vpn"] == "own-wg" and not cfg["armed"], str(ks.status))
     finally:
         peer.close()
 

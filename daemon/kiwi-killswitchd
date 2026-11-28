@@ -3633,6 +3633,15 @@ class Service:
             log(f"{method} failed: {e}")
             invocation.return_dbus_error(f"{IFACE}.Error", str(e))
 
+    def _promoted(self):
+        """Applied settings take effect — and disarmed, the status still has
+        to show them: it named the previous connection until the next arm
+        (seen on the test box after `vpn <name>` + `apply` while disarmed)."""
+        if self.cfg["armed"]:
+            self.ks.sync()
+        else:
+            self.ks._status_disarmed()
+
     def _dispatch(self, method, params):
         cfg = self.cfg
         if method == "Arm":
@@ -3654,8 +3663,8 @@ class Service:
             self.ks.request_mode(str(params.unpack()[0]).strip())
             return None
         if method == "Apply":
-            if cfg.promote(self.ks.refuse_setting) and cfg["armed"]:
-                self.ks.sync()
+            if cfg.promote(self.ks.refuse_setting):
+                self._promoted()
             self._emit_changed()
             return None
         if method == "Revert":
@@ -3697,8 +3706,8 @@ class Service:
                 raise ValueError(why)
             cfg.set_pending(key, val)
             if truthy(cfg["instant_apply"]):
-                if cfg.promote(self.ks.refuse_setting) and cfg["armed"]:
-                    self.ks.sync()
+                if cfg.promote(self.ks.refuse_setting):
+                    self._promoted()
             self._emit_changed()
             return None
         if method == "ListVpns":
