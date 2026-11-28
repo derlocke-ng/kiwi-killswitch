@@ -215,17 +215,14 @@ def network_target(st: dict) -> str:
     return next((m for m in ("full", "network") if m in modes), "")
 
 
-def only_network(st: dict) -> tuple[bool, bool, str]:
-    """The switch under the network's entry: (on, can change, why not)."""
-    net, modes = net_of(st), net_modes(st)
+def only_network(st: dict) -> tuple[bool, bool, bool]:
+    """The switch under the network's entry: (shown, on, can change). As in
+    Quick Settings it is there only when the network offers both of its
+    modes; with one, the entry's own line says which it is. Locked, it shows
+    what the file says and cannot be changed (the list says why, once)."""
+    modes = net_modes(st)
     on = str(st.get("network_mode") or network_target(st)) == "network"
-    if is_locked(st):
-        return on, False, LOCKED.rstrip(".")
-    if "network" not in modes:
-        return on, False, f"{net} does not offer it on this computer"
-    if "full" not in modes:
-        return on, False, f"{net} offers only this on this computer"
-    return on, True, ""
+    return "full" in modes and "network" in modes, on, not is_locked(st)
 
 
 # What a setting does in each case, by the table "Which setting applies where"

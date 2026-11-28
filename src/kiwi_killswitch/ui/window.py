@@ -335,10 +335,13 @@ class Window(Pages, Adw.ApplicationWindow):
             row.add_css_class("accent")
         else:
             row.remove_css_class("accent")
-        extra = [w for w in (lock and view.LOCKED.rstrip("."), staged and view.STAGED) if w]
+        # "Set by your network" is said once, by the group's note; the row is
+        # greyed (and an entry shows a lock)
+        extra = [view.STAGED] if staged else []
         if s.kind == "entry":
             # an entry row has no subtitle: the marks go to its tooltip
-            row.set_tooltip_text("\n".join([s.subtitle, *extra]).strip() or None)
+            tip = [s.subtitle, *([lock] if lock else []), *extra]
+            row.set_tooltip_text("\n".join(tip).strip() or None)
             if lock and not s.lock:
                 s.lock = Gtk.Image(icon_name="changes-prevent-symbolic", tooltip_text=lock)
                 row.add_suffix(s.lock)
@@ -433,13 +436,13 @@ class Window(Pages, Adw.ApplicationWindow):
         """Under the network's entry: "Only the network" while it is ticked,
         and what the network decides, always."""
         net = item["name"]
-        if item["ticked"]:
-            on, can, why = only
+        shown, on, can = only
+        if item["ticked"] and shown:
             vpn = str(self._st.get("network_vpn") or "")
             sub = f"on: {net} through {vpn}, every name asked of {net}, the Internet direct"
             row = Adw.SwitchRow(
                 title="Only the network",
-                subtitle=GLib.markup_escape_text(sub + (f"  •  {why}" if why else "")),
+                subtitle=GLib.markup_escape_text(sub),
                 active=on,
                 sensitive=can,
             )

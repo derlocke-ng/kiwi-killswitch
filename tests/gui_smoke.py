@@ -163,11 +163,11 @@ def states(app):
               entries[0][0]["kind"] == "net" and entries[0][1].get_title() == "home (Kiwi network)"
               and ticked(win) == [want], str(ticked(win)))
         mode = status["network_mode"]
-        if want == "net":
+        if want == "net" and status["network_modes"] == "full network off":
             check(f"{name}: “Only the network” under it, {'on' if mode == 'network' else 'off'}",
                   win.only_net is not None and win.only_net.get_title() == "Only the network"
                   and win.only_net.get_active() == (mode == "network"))
-        else:
+        elif want != "net":
             check(f"{name}: no “Only the network” while the network is not ticked",
                   win.only_net is None)
         if locked:
@@ -203,11 +203,19 @@ def states(app):
             check(f"{name}: every entry can be ticked, and the switch on the card works",
                   all(c.get_sensitive() for _i, _r, c in entries if c)
                   and win.arm_switch.get_sensitive())
-        if name.startswith("network that offers only full"):
-            check(f"{name}: “Only the network” is greyed and says why",
-                  not win.only_net.get_sensitive()
-                  and "does not offer it" in win.only_net.get_subtitle(), win.only_net.get_subtitle())
+        if "offers only full" in name or status["network_modes"] == "full off":
+            check(f"{name}: one mode on offer — no “Only the network”, as in Quick Settings; "
+                  "the entry says which mode it is",
+                  win.only_net is None
+                  and entries[0][1].get_subtitle().startswith("Everything through the VPN."),
+                  entries[0][1].get_subtitle())
         win.destroy()
+
+    win = window(FakeDaemon(dict(NET_CASES[0][1], network_locked=True, network_mode="network")), app)
+    check("locked, both modes on offer: “Only the network” shows the file's mode, greyed",
+          win.only_net is not None and win.only_net.get_active()
+          and not win.only_net.get_sensitive())
+    win.destroy()
 
     win = window(FakeDaemon(dict(NET_CASES[0][1], network_vpn="work-ovpn")), app)
     check("the network's own connection is not in your list",

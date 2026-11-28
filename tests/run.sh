@@ -60,7 +60,8 @@ EOF
             "$here" "$state/bus.conf" 2>/dev/null)"
         # whatever is left of it: only what runs with this throwaway folder
         for p in /proc/[0-9]*; do
-            tr '\0' '\n' < "$p/environ" 2>/dev/null | grep -qx "XDG_RUNTIME_DIR=$rt" && kill "${p#/proc/}" 2>/dev/null
+            { tr '\0' '\n' < "$p/environ"; } 2>/dev/null | grep -qx "XDG_RUNTIME_DIR=$rt" \
+                && kill "${p#/proc/}" 2>/dev/null
         done
         rm -rf "$rt"
         grep -E '^(== |  )' <<<"$out"
