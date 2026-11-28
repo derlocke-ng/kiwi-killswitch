@@ -14,10 +14,13 @@ network's policy"). Without the file nothing changes: the 195 checks from
 before pass unchanged, and `netabsent` checks that no NetworkManager connection
 is touched and no setting refused.
 
-- Modes `vpn` (the full kill switch, the network's gateways standing in on
-  their LAN, matched on IP and any of several MACs), `split` and `dns` (open,
-  the mesh only through the network, in `dns` every lookup to its resolvers),
-  `off`. The person's pick is kept across reboots, among the file's modes.
+- Three modes, DNS following them: `full` (the kill switch, the network's
+  gateways standing in on their LAN, matched on IP and any of several MACs),
+  `network` (open; the mesh only through the network; every name to its
+  resolvers, which carry its blocklist), `off`. The person's pick is kept
+  across reboots, among the file's modes. The first draft (PR #6) had `vpn`,
+  `split` and `dns`; the owner found two "network-ish" modes that differed only
+  in DNS unreadable, so they became one, and the draft's words are refused.
 - `locked`: SetMode, Disarm, Arm with another connection and the hole-opening
   settings are refused with a reason; the deadman does not disarm. `--panic`
   sets the policy aside by its hash until the network sends a new one.
@@ -436,7 +439,7 @@ means what it says and the settings app greys out the picker while it is on.
 
 - [ ] Run RUNBOOK §20 on the test box: every network mode against a real
       NetworkManager, resolved and gateway; locked; a refused file.
-- [ ] kiwi-server's agent: for `vpn` mode the network's connection needs a peer
+- [ ] kiwi-server's agent: for `full` mode the network's connection needs a peer
       with `AllowedIPs 0.0.0.0/0` (the kill switch does not change peers), and
       IPv6 mesh subnets need IPv6 enabled on the profile.
 - [ ] Confirm the repo/org name and D-Bus name before first publish. Currently
@@ -478,8 +481,8 @@ means what it says and the settings app greys out the picker while it is on.
 - Any `wheel` process can disarm without a password. That is what "no prompt,
   ever" means; the bus policy is the boundary.
 - Node mode (`mode=node`) is not leak protection and the UI says so. Neither
-  are a Kiwi network's `split` and `dns`.
-- A network's `split` and `dns` modes steer this computer only: forwarded
+  is a Kiwi network's `network` mode.
+- A network's `network` mode steers this computer only: forwarded
   traffic (containers, VMs) is not forced to the network's resolvers.
 - `install.sh uninstall` on a locked computer goes through `--panic`, which sets
   the network's policy aside; a reinstall stays off until the network sends a

@@ -50,7 +50,7 @@ usage: kiwi-killswitch <command>
 
   mode                   on a Kiwi network: its name, this computer's mode, the
                          modes it allows
-  mode <vpn|split|dns|off>
+  mode <full|network|off>
                          pick one of them (refused when the network locks it)
 
   config                 the settings currently in effect

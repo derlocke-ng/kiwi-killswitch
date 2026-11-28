@@ -111,26 +111,28 @@ CASES = [
 ]
 
 # A Kiwi network: (name, status, hero title, hero tone, rows offered, locked)
-NET = {"network": "home", "vpn": "kiwi-home", "network_modes": "vpn split dns off",
+NET = {"network": "home", "vpn": "kiwi-home", "network_modes": "full network off",
        "network_locked": False, "network_gateways": "home gateway 10.9.0.2",
        "network_error": ""}
 NET_CASES = [
-    ("network, vpn through the tunnel",
-     dict(NET, state="protected", mode="vpn", network_mode="vpn", exit_iface="kiwi-home",
-          detail="protected via kiwi-home"), "Protected", "ok", 4, False),
-    ("network, vpn through its gateway",
-     dict(NET, state="trusted-node", mode="vpn", network_mode="vpn", exit_iface="lan0",
-          node="home gateway", detail="protected by home gateway"), "Protected", "ok", 4, False),
-    ("network, split", dict(NET, state="dns-only", mode="split", network_mode="split",
-                            exit_iface="kiwi-home", detail="split: home through kiwi-home"),
-     "Split", "off", 4, False),
-    ("network, dns, tunnel not up yet",
-     dict(NET, state="dns-only", mode="dns", network_mode="dns", exit_iface="",
-          detail="DNS blocked until kiwi-home is up — internet open"), "Network DNS", "off", 4, False),
+    ("network, full, through the tunnel",
+     dict(NET, state="protected", mode="full", network_mode="full", exit_iface="kiwi-home",
+          dns_path="network", detail="protected via kiwi-home"), "Protected", "ok", 3, False),
+    ("network, full, through its gateway",
+     dict(NET, state="trusted-node", mode="full", network_mode="full", exit_iface="lan0",
+          node="home gateway", detail="protected by home gateway"), "Protected", "ok", 3, False),
+    ("network, only the network",
+     dict(NET, state="dns-only", mode="network", network_mode="network", exit_iface="kiwi-home",
+          detail="only home through kiwi-home, its DNS for every name, internet open"),
+     "Only the network", "off", 3, False),
+    ("network, only the network, tunnel not up yet",
+     dict(NET, state="dns-only", mode="network", network_mode="network", exit_iface="",
+          detail="waiting for kiwi-home — home unreachable, lookups blocked, internet open"),
+     "Only the network", "off", 3, False),
     ("network, off", dict(NET, armed=False, enforcing=False, state="off", mode="off",
-                          network_mode="off", detail="disarmed"), "Not protecting", "off", 4, False),
-    ("network, locked to vpn, blocking",
-     dict(NET, state="blocking", mode="vpn", network_mode="vpn", network_modes="vpn off",
+                          network_mode="off", detail="disarmed"), "Not protecting", "off", 3, False),
+    ("network, locked to full, blocking",
+     dict(NET, state="blocking", mode="full", network_mode="full", network_modes="full off",
           network_locked=True, detail="blocking — waiting for kiwi-home"),
      "Blocking everything", "warn", 2, True),
 ]
@@ -201,7 +203,7 @@ def run(app):
     d = FakeDaemon(NET_CASES[0][1])
     win = gui.Window(app, d)
     widgets(win.net_group, Gtk.CheckButton)[1].set_active(True)
-    check("picking a mode asks the daemon for it, at once (not staged)", d.modes_set == ["split"],
+    check("picking a mode asks the daemon for it, at once (not staged)", d.modes_set == ["network"],
           str(d.modes_set))
     win.destroy()
     win = gui.Window(app, FakeDaemon({"state": "off", "armed": False, "network": "",

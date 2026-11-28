@@ -50,9 +50,8 @@ function reason(e) {
 // table: gettext must not run before GNOME has registered the extension.
 function modeLabel(mode) {
     switch (mode) {
-    case 'vpn': return _('Everything through the network');
-    case 'split': return _('Only the network');
-    case 'dns': return _('Only the network’s DNS');
+    case 'full': return _('Everything through the VPN');
+    case 'network': return _('Only the network (and its DNS)');
     case 'off': return _('Off');
     default: return mode;
     }
@@ -196,7 +195,7 @@ class KillSwitchToggle extends QuickSettings.QuickMenuToggle {
         } catch (e) {
             if (cancelled(e))
                 return;
-            // e.g. "set by your network home: this computer stays on vpn"
+            // e.g. "set by your network home: this computer stays on full"
             Main.notify(_('Kiwi Kill Switch'), reason(e));
         }
         if (this._gone)
@@ -274,14 +273,12 @@ class KillSwitchToggle extends QuickSettings.QuickMenuToggle {
             sub = _('Blocking everything');
             break;
         case 'dns-only':
-            // Node mode, and a network's split and dns modes, leave the
-            // internet open: never the closed padlock, never a word that
-            // reads as "safe".
+            // Node mode, and a network's `network` mode, leave the internet
+            // open: never the closed padlock, never a word that reads as
+            // "safe".
             this.iconName = 'changes-allow-symbolic';
-            if (st.network_mode === 'split')
+            if (st.network_mode === 'network')
                 sub = _('Only %s — internet direct').replace('%s', st.network);
-            else if (st.network_mode === 'dns')
-                sub = _('%s DNS — internet direct').replace('%s', st.network);
             else
                 sub = _('DNS only — not protected');
             break;

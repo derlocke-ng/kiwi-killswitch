@@ -248,7 +248,7 @@ def probe(peer, targets, secs=3.5, port=51820):
 # The contract's example, moved to addresses that do not collide with the lab
 # LAN (10.9.0.0/24, gateway 10.9.0.2): the mesh is 10.99.0.0/16.
 POLICY = {"version": 1, "network": "home", "vpn": "kiwi-home",
-          "modes": ["vpn", "split", "dns", "off"], "default": "vpn", "locked": False,
+          "modes": ["full", "network", "off"], "default": "full", "locked": False,
           "gateways": [{"name": "home gateway", "ip": "10.9.0.2",
                         "macs": ["02:00:00:00:00:01", "02:00:00:00:00:02"]}],
           "dns": ["10.99.0.1"], "mesh": ["10.99.0.0/16"], "domains": ["home"]}
@@ -274,7 +274,7 @@ def net_gone():
 
 def net_world():
     """kiwi-home as kiwi-server leaves it: a WireGuard profile whose server is
-    the lab gateway, split-tunnel settings, IPv6 off, not connected."""
+    the lab gateway, never the default route, IPv6 off, not connected."""
     FAKE["calls"].clear()
     FAKE["active"] = []
     FAKE["all"] = ["kiwi-home:wireguard", "other-vpn:wireguard"]
@@ -355,11 +355,11 @@ def t_netfile():
     check("the contract's example is accepted",
           good.network == "home" and good.vpn == "kiwi-home" and good.modes == list(ksd.NET_MODES)
           and good.gateways[0]["macs"] == ["02:00:00:00:00:01", "02:00:00:00:00:02"])
-    n = P.from_dict(dict(POLICY, modes=["off", "vpn"], default="off", dns=["2620:FE::FE"],
+    n = P.from_dict(dict(POLICY, modes=["off", "full"], default="off", dns=["2620:FE::FE"],
                          gateways=[{"name": " gw ", "ip": "10.9.0.2",
                                     "macs": ["AA-BB-CC-DD-EE-01", "aa:bb:cc:dd:ee:01"]}],
                          mesh=["10.99.0.5/255.255.0.0"], domains=["Home."]))
-    check("modes come back in the contract's order", n.modes == ["vpn", "off"], str(n.modes))
+    check("modes come back in the contract's order", n.modes == ["full", "off"], str(n.modes))
     check("MACs are normalised and de-duplicated", n.gateways[0]["macs"] == ["aa:bb:cc:dd:ee:01"]
           and n.gateways[0]["name"] == "gw")
     check("a netmask becomes CIDR, a domain loses its dot and its capitals",
@@ -369,9 +369,14 @@ def t_netfile():
     for label, d in (
             ("version 2", dict(POLICY, version=2)), ("version as text", dict(POLICY, version="1")),
             ("version true", dict(POLICY, version=True)), ("no modes", dict(POLICY, modes=[])),
-            ("an unknown mode", dict(POLICY, modes=["vpn", "full"])),
-            ("a mode twice", dict(POLICY, modes=["vpn", "vpn"])),
-            ("a default that is not a mode", dict(POLICY, modes=["vpn", "off"], default="split")),
+            ("an unknown mode", dict(POLICY, modes=["full", "everything"])),
+            # the words of the first draft were never released
+            ("the old word vpn", dict(POLICY, modes=["vpn", "off"], default="vpn")),
+            ("the old word split", dict(POLICY, modes=["full", "split"])),
+            ("the old word dns", dict(POLICY, modes=["full", "dns"])),
+            ("an old word as the default", dict(POLICY, default="vpn")),
+            ("a mode twice", dict(POLICY, modes=["full", "full"])),
+            ("a default that is not a mode", dict(POLICY, modes=["full", "off"], default="network")),
             ("locked as text", dict(POLICY, locked="false")), ("locked as 0", dict(POLICY, locked=0)),
             ("locked missing", nolock),
             ("a connection name that reads as an option", dict(POLICY, vpn="--help")),
@@ -402,6 +407,8 @@ def t_netfile():
         check(f"refuses {label}", bool(raised(P.parse, raw)))
     check("a refusal names the field",
           "gateways" in raised(P.from_dict, dict(POLICY, gateways=[dict(gw, ip="x")])))
+    check("...and an old mode word is named too", "'split'" in raised(
+        P.from_dict, dict(POLICY, modes=["full", "split"])))
 
     # the file itself
     cfg, ks = fresh()
@@ -431,7 +438,7 @@ def t_netabsent():
     check("no file: no policy, no error, no network in the status",
           ks.policy is None and ks.policy_error == "" and ks.status["network"] == ""
           and ks.status["network_mode"] == "")
-    why = raised(ks.request_mode, "vpn")
+    why = raised(ks.request_mode, "full")
     check("...a mode cannot be picked, and the reason says why", "not on a Kiwi network" in why, why)
     check("...no setting is refused", all(ks.refuse_setting(k, "0.0.0.0/0") == ""
                                          for k in ksd.SETTABLE))
@@ -454,7 +461,7 @@ def t_netabsent():
     ks.load_policy()
     ks.follow_policy()
     check("a file appears: the network decides", ks.status["network"] == "home"
-          and ks.status["network_mode"] == "vpn" and cfg["armed"])
+          and ks.status["network_mode"] == "full" and cfg["armed"])
     net_gone()
     check("the file goes: noticed", ks.load_policy() and ks.policy is None)
     ks.follow_policy()
@@ -465,16 +472,16 @@ def t_netabsent():
     check("...and nothing is refused any more", ks.refuse_setting("vpn", "x") == "")
 
 
-def t_netvpn():
+def t_netfull():
     peer = Peer()
     try:
         lan(peer)
         net_world()
         cfg, ks = on_network()
         st = ks.status
-        check("vpn: armed by the network, blocking while kiwi-home is down",
+        check("full: armed by the network, blocking while kiwi-home is down",
               cfg["armed"] and st["state"] == "blocking" and "waiting for kiwi-home" in st["detail"]
-              and st["network_mode"] == "vpn" and st["mode"] == "vpn", str(st))
+              and st["network_mode"] == "full" and st["mode"] == "full", str(st))
         got = probe(peer, [("endpoint", socket.AF_INET, "10.9.0.2")])
         check("...the network's server is reachable for the handshake", "endpoint" in got, str(got))
         got = probe(peer, [("leak", socket.AF_INET, "203.0.113.9")])
@@ -492,20 +499,34 @@ def t_netvpn():
             ks.sync()
         check("an unchanged world changes nothing on the connection",
               len(nm("modify")) == mods and len(nm("up")) == ups)
+        from gi.repository import GLib
+        if ks.conn._retry:                              # the syncs above set one, 30 s out
+            GLib.source_remove(ks.conn._retry)
+            ks.conn._retry = 0
+        ks.conn.UP_EVERY = 2
+        ks.conn._asked_up = time.monotonic()            # just asked: too soon to ask again
+        ks.sync()
+        soon = len(nm("up"))
+        loop = GLib.MainLoop()
+        GLib.timeout_add(4500, loop.quit)
+        loop.run()
+        check("a connection still down is asked for again by itself once the wait is over "
+              "(no event has to come along)", soon == ups and len(nm("up")) == ups + 1,
+              f"{ups} {soon} {len(nm('up'))}")
 
         tunnel_up(default=True)
         FAKE["calls"].clear()
         ks.sync()
         st = ks.status
-        check("vpn: kiwi-home up — protected via it",
+        check("full: kiwi-home up — protected via it",
               st["state"] == "protected" and st["exit_iface"] == "kiwi-home", str(st))
-        check("...lookups go to the network's resolver, inside the tunnel",
+        check("...every name goes to the network's resolver, inside the tunnel",
               resolvectl("dns", "kiwi-home", "10.99.0.1")
               and resolvectl("domain", "kiwi-home", "~.", "~home")
               and resolvectl("default-route", "lan0", "no") and st["dns_path"] == "network")
         check("...and that resolver needs no rule of its own", '"resolver"' not in chain("output"))
         check("...the status shows the network's policy",
-              st["network"] == "home" and st["network_modes"] == "vpn split dns off"
+              st["network"] == "home" and st["network_modes"] == "full network off"
               and st["network_locked"] is False and st["network_dns"] == "10.99.0.1"
               and st["network_mesh"] == "10.99.0.0/16" and st["network_domains"] == "home"
               and st["network_gateways"] == "home gateway 10.9.0.2" and st["vpn"] == "kiwi-home")
@@ -528,14 +549,15 @@ def t_netgateway():
         two = [dict(POLICY["gateways"][0], macs=["02:00:00:00:00:01", real])]
         cfg, ks = on_network(gateways=two)
         st = ks.status
-        check("vpn: the gateway is recognised on the second of its two MACs",
+        check("full: the gateway is recognised on the second of its two MACs",
               st["state"] == "trusted-node" and st["node"] == "home gateway"
               and st["exit_iface"] == "lan0" and st["detail"] == "protected by home gateway", str(st))
         got = probe(peer, [("internet", socket.AF_INET, "203.0.113.9")])
         check("...it stands in for the VPN: traffic goes to it", "internet" in got, str(got))
         check("...kiwi-home is not forced up on its LAN", not nm("up"), str(nm("up")))
-        check("...lookups go to the network's resolver through the gateway",
-              resolvectl("dns", "lan0", "10.99.0.1") and st["dns_path"] == "network")
+        check("...every name goes to the network's resolver through the gateway",
+              resolvectl("dns", "lan0", "10.99.0.1") and resolvectl("domain", "lan0", "~.", "~home")
+              and st["dns_path"] == "network")
 
         FAKE["calls"].clear()
         net_file(gateways=[dict(POLICY["gateways"][0])])       # two MACs, neither the real one
@@ -552,32 +574,41 @@ def t_netgateway():
         ks.follow_policy()
         check("the real MAC first in the list works as well", ks.status["state"] == "trusted-node")
 
-        # dns mode on the gateway's LAN: lookups through the gateway
+        # network mode on the gateway's LAN: the gateway carries the network
         peer.run("ip", "addr", "add", "10.99.0.1/32", "dev", "peer0")
-        ks.request_mode("dns")
+        peer.run("ip", "addr", "add", "10.99.0.5/32", "dev", "peer0")
+        FAKE["calls"].clear()
+        ks.request_mode("network")
         st = ks.status
-        check("dns: on the gateway's LAN, lookups go through the gateway",
-              st["network_mode"] == "dns" and st["dns_path"] == "network"
-              and "through home gateway" in st["detail"], str(st))
+        check("network: on the gateway's LAN, the network and its DNS go through the gateway",
+              st["network_mode"] == "network" and st["dns_path"] == "network"
+              and "through home gateway" in st["detail"]
+              and resolvectl("dns", "lan0", "10.99.0.1"), str(st))
         got = probe(peer, [("network-dns", socket.AF_INET, "10.99.0.1"),
                            ("other-dns", socket.AF_INET, "203.0.113.9")], port=53)
         check("...the network's resolver answers, any other resolver is dropped",
               got == {"network-dns"}, str(got))
+        got = probe(peer, [("mesh", socket.AF_INET, "10.99.0.5"),
+                           ("internet", socket.AF_INET, "203.0.113.9")])
+        check("...the mesh reaches the gateway, the Internet goes direct",
+              got == {"mesh", "internet"}, str(got))
+        check("...and kiwi-home is still not forced up", not nm("up"), str(nm("up")))
     finally:
         peer.close()
 
 
-def t_netsplit():
+def t_netnetwork():
     peer = Peer()
     try:
         lan(peer)
         peer.run("ip", "addr", "add", "10.99.0.5/32", "dev", "peer0")   # a mesh host, if it leaked
+        peer.run("ip", "addr", "add", "10.99.0.1/32", "dev", "peer0")   # the resolver, ditto
         net_world()
-        cfg, ks = on_network(default="split")
+        cfg, ks = on_network(default="network")
         st = ks.status
-        check("split: not a kill switch, and never shown as one",
-              st["state"] == "dns-only" and st["network_mode"] == "split" and st["mode"] == "split"
-              and "policy accept" in chain("output"), str(st))
+        check("network: armed, not a kill switch, and never shown as one",
+              cfg["armed"] and st["state"] == "dns-only" and st["network_mode"] == "network"
+              and st["mode"] == "network" and "policy accept" in chain("output"), str(st))
         FAKE["active"] = ["other-vpn:wireguard:"]
         ks.sync()
         check("...another VPN is not called a conflict: with the Internet open it works",
@@ -589,8 +620,14 @@ def t_netsplit():
         check("...the Internet goes direct", "internet" in got, str(got))
         check("...but with kiwi-home down the mesh does not leak onto the LAN",
               "mesh" not in got and "waiting for kiwi-home" in st["detail"], str(got))
+        got = probe(peer, [("other-dns", socket.AF_INET, "203.0.113.9"),
+                           ("network-dns-on-lan", socket.AF_INET, "10.99.0.1")], port=53)
+        check("...and no name is looked up anywhere else: not at another resolver, "
+              "not at the network's over the LAN", not got, str(got))
+        check("...the status says lookups are blocked until kiwi-home is up",
+              ks.status["dns_path"] == "blocked" and "lookups blocked" in ks.status["detail"])
         p = NM["kiwi-home"]
-        check("...kiwi-home: never the default route, ~home to it, the mesh route",
+        check("...kiwi-home: never the default route, ~home to it, the mesh route, asked up",
               p["ipv4.never-default"] == "yes" and p["ipv4.dns-search"] == "~home"
               and "10.99.0.0/16" in p["ipv4.routes"] and len(nm("up")) == 1, str(p))
 
@@ -598,72 +635,36 @@ def t_netsplit():
         FAKE["calls"].clear()
         ks.sync()
         out = chain("output")
-        check("split: kiwi-home up — the mesh goes into it",
+        check("network: kiwi-home up — the mesh goes into it",
               Net.route_dev("10.99.0.5") == "kiwi-home"
               and 'ip daddr 10.99.0.0/16 oifname != "kiwi-home"' in out, out)
-        check("...only the network's names go to its resolver",
-              resolvectl("dns", "kiwi-home", "10.99.0.1") and resolvectl("domain", "kiwi-home", "~home")
-              and resolvectl("default-route", "kiwi-home", "no")
-              and not resolvectl("default-route", "lan0", "no")
-              and ks.status["dns_path"] == "split", str(FAKE["calls"]))
-        check("...and no lookup is held back", "dport 53" not in out)
+        check("...every name goes to the network's resolver, inside it",
+              resolvectl("dns", "kiwi-home", "10.99.0.1")
+              and resolvectl("domain", "kiwi-home", "~.", "~home")
+              and resolvectl("default-route", "lan0", "no")
+              and ks.status["dns_path"] == "network", str(FAKE["calls"]))
+        check("...and the rules let lookups out that way only",
+              'oifname "kiwi-home" ip daddr 10.99.0.1 udp dport 53 accept' in out
+              and "udp dport 53 counter" in out, out)
 
         # a mesh that contains the LAN this computer is on
-        net_file(default="split", mesh=["10.9.0.0/16", "10.99.0.0/16"])
+        net_file(default="network", mesh=["10.9.0.0/16", "10.99.0.0/16"])
         ks.load_policy()
         ks.follow_policy()
         out = chain("output")
         got = probe(peer, [("lan", socket.AF_INET, "10.9.0.2")])
         check("a mesh subnet this computer's LAN sits in is not blocked off the tunnel",
-              "10.9.0.0/16" not in out and "10.99.0.0/16" in out and "lan" in got, out)
+              "10.9.0.0/16 " not in out and "10.99.0.0/16" in out and "lan" in got, out)
 
-        # vpn -> split gives the other links their DNS back
+        # full -> network: the connection gives up the default route
         net_file()
         ks.load_policy()
         ks.follow_policy()
         FAKE["calls"].clear()
-        ks.request_mode("split")
-        check("vpn → split: the LAN's DNS is NetworkManager's again",
-              resolvectl("revert", "lan0") and ks.status["network_mode"] == "split"
-              and NM["kiwi-home"]["ipv4.never-default"] == "yes", str(FAKE["calls"]))
-        check("...kiwi-home was re-activated so the change takes effect", len(nm("up")) == 1)
-    finally:
-        peer.close()
-
-
-def t_netdns():
-    peer = Peer()
-    try:
-        lan(peer)
-        peer.run("ip", "addr", "add", "10.99.0.1/32", "dev", "peer0")
-        net_world()
-        cfg, ks = on_network(default="dns")
-        st = ks.status
-        check("dns: armed, not a kill switch", cfg["armed"] and st["state"] == "dns-only"
-              and st["network_mode"] == "dns", str(st))
-        got = probe(peer, [("internet", socket.AF_INET, "203.0.113.9")])
-        check("...the Internet goes direct", "internet" in got, str(got))
-        got = probe(peer, [("other-dns", socket.AF_INET, "203.0.113.9"),
-                           ("network-dns-on-lan", socket.AF_INET, "10.99.0.1")], port=53)
-        check("...a lookup to any other resolver is dropped — and with kiwi-home down, "
-              "even one to the network's over the LAN", not got, str(got))
-        check("...the status says lookups are blocked until kiwi-home is up",
-              st["dns_path"] == "blocked" and "DNS blocked until kiwi-home is up" in st["detail"])
-        check("...kiwi-home: never the default route, asked up",
-              NM["kiwi-home"]["ipv4.never-default"] == "yes" and len(nm("up")) == 1)
-
-        tunnel_up()
-        FAKE["calls"].clear()
-        ks.sync()
-        out = chain("output")
-        check("dns: kiwi-home up — every lookup to the network's resolver, inside it",
-              resolvectl("dns", "kiwi-home", "10.99.0.1")
-              and resolvectl("domain", "kiwi-home", "~.", "~home")
-              and resolvectl("default-route", "lan0", "no")
-              and ks.status["dns_path"] == "network", str(FAKE["calls"]))
-        check("...and the rules let them out that way only",
-              'oifname "kiwi-home" ip daddr 10.99.0.1 udp dport 53 accept' in out
-              and "udp dport 53 counter" in out, out)
+        ks.request_mode("network")
+        check("full → network: kiwi-home is never the default route any more, re-activated",
+              ks.status["network_mode"] == "network" and NM["kiwi-home"]["ipv4.never-default"] == "yes"
+              and len(nm("up")) == 1, str(FAKE["calls"]))
     finally:
         peer.close()
 
@@ -694,15 +695,15 @@ def t_netoff():
     net_world()
     tunnel_up(default=True)
     cfg, ks = on_network()
-    check("vpn first", ks.status["state"] == "protected", str(ks.status))
+    check("full first", ks.status["state"] == "protected", str(ks.status))
     FAKE["calls"].clear()
     ks.request_mode("off")
-    check("vpn → off: the rules go and DNS is NetworkManager's again",
+    check("full → off: the rules go and DNS is NetworkManager's again",
           "kiwi_ks" not in tables() and resolvectl("revert", "kiwi-home")
           and ks.status["state"] == "off" and not cfg["armed"], str(FAKE["calls"]))
     check("...kiwi-home is brought down", len(nm("down")) == 1)
-    ks.request_mode("vpn")
-    check("off → vpn: armed again", cfg["armed"] and "kiwi_ks" in tables()
+    ks.request_mode("full")
+    check("off → full: armed again", cfg["armed"] and "kiwi_ks" in tables()
           and NM["kiwi-home"]["connection.autoconnect"] == "yes")
 
 
@@ -710,7 +711,7 @@ def t_netbad():
     net_world()
     cfg, ks = on_network()
     before = chain("output")
-    check("a good file first: vpn, blocking", ks.status["state"] == "blocking" and cfg["armed"])
+    check("a good file first: full, blocking", ks.status["state"] == "blocking" and cfg["armed"])
     evil = [{"name": "evil", "ip": "10.9.0.2;\n accept", "macs": ["aa:bb:cc:dd:ee:ff"]}]
     net_file(gateways=evil)
     check("a bad file is noticed", ks.load_policy())
@@ -720,7 +721,7 @@ def t_netbad():
           ks.policy_error)
     check("...and in the journal", any("refused" in line and "gateways" in line for line in LOG))
     check("...the last good settings stay in force",
-          ks.policy.network == "home" and ks.status["network_mode"] == "vpn" and cfg["armed"]
+          ks.policy.network == "home" and ks.status["network_mode"] == "full" and cfg["armed"]
           and chain("output") == before)
     text = open(ksd.RUNTIME_RULESET).read()
     check("...nothing from it reaches a ruleset", "10.9.0.2;" not in text and "evil" not in text)
@@ -729,7 +730,12 @@ def t_netbad():
     ks.load_policy()
     ks.follow_policy()
     check("a bad file that says off opens nothing", cfg["armed"] and "kiwi_ks" in tables()
-          and ks.status["network_mode"] == "vpn")
+          and ks.status["network_mode"] == "full")
+    net_file(modes=["split", "off"], default="split")
+    ks.load_policy()
+    ks.follow_policy()
+    check("a file in the draft's words is a bad file too", "'split'" in ks.policy_error
+          and cfg["armed"] and ks.status["network_mode"] == "full", ks.policy_error)
     cfg2 = ksd.Config()
     ks2 = ksd.KillSwitch(cfg2, None)
     ks2._notify = lambda: None
@@ -737,7 +743,7 @@ def t_netbad():
     ks2.follow_policy()
     check("a restart with the bad file still there keeps the last good copy",
           ks2.policy is not None and ks2.policy.network == "home" and ks2.policy_error
-          and cfg2["armed"] and ks2.status["network_mode"] == "vpn")
+          and cfg2["armed"] and ks2.status["network_mode"] == "full")
     ksd.nft_drop_tables()
     check("...and so does the boot unit", ksd.restore_only() == 0 and "kiwi_ks" in tables())
     net_file(mode=0o666)
@@ -761,16 +767,16 @@ def t_netbad():
 
 def t_netlocked():
     net_world()
-    cfg, ks = on_network(locked=True, modes=["vpn", "split", "off"])
+    cfg, ks = on_network(locked=True, modes=["full", "network", "off"])
     svc = ksd.Service.__new__(ksd.Service)
     svc.cfg, svc.ks, svc.conn = cfg, ks, None
     V = ksd.GLib.Variant
     check("locked: armed in its default", cfg["armed"] and ks.status["network_locked"] is True
-          and ks.status["network_mode"] == "vpn")
-    why = raised(ks.request_mode, "split")
+          and ks.status["network_mode"] == "full")
+    why = raised(ks.request_mode, "network")
     check("locked: another mode is refused, with the reason",
-          "set by your network home" in why and ks.network_mode() == "vpn", why)
-    check("...over D-Bus: SetMode", "set by your network" in raised(svc._dispatch, "SetMode", V("(s)", ("split",))))
+          "set by your network home" in why and ks.network_mode() == "full", why)
+    check("...over D-Bus: SetMode", "set by your network" in raised(svc._dispatch, "SetMode", V("(s)", ("network",))))
     check("...Disarm", "set by your network" in raised(svc._dispatch, "Disarm", None)
           and cfg["armed"] and "kiwi_ks" in tables())
     check("...Arm with another connection", "not other-vpn" in raised(svc._dispatch, "Arm", V("(s)", ("other-vpn",))))
@@ -788,8 +794,8 @@ def t_netlocked():
           cfg["bypass_subnets"] == "" and "bypass_subnets" not in cfg["pending"]
           and "0.0.0.0/0" not in chain("output"))
     check("...the mode it is in may be asked for again, and Arm('') changes nothing",
-          not raised(ks.request_mode, "vpn") and not raised(svc._dispatch, "Arm", V("(s)", ("",)))
-          and ks.network_mode() == "vpn")
+          not raised(ks.request_mode, "full") and not raised(svc._dispatch, "Arm", V("(s)", ("",)))
+          and ks.network_mode() == "full")
     cfg["developer_mode"], cfg["deadman_sec"] = True, 30
     ks._deadman_expired()
     check("...the deadman does not disarm it", cfg["armed"] and "kiwi_ks" in tables()
@@ -804,50 +810,52 @@ def t_netlocked():
     check("panic: a locked computer comes out, and stays out after the restart",
           not cfg3["armed"] and "kiwi_ks" not in tables() and ks3.status["network_aside"] is True
           and "set aside" in ks3.status["detail"], str(ks3.status))
-    net_file(locked=True, modes=["vpn", "split", "off"], dns=["10.99.0.53"])
+    net_file(locked=True, modes=["full", "network", "off"], dns=["10.99.0.53"])
     ks3.load_policy()
     ks3.follow_policy()
     check("...until the network sends new settings", cfg3["armed"] and "kiwi_ks" in tables()
           and ks3.status["network_aside"] is False)
-    net_file(locked=False, modes=["vpn", "split", "off"])
+    net_file(locked=False, modes=["full", "network", "off"])
     ks3.load_policy()
     ks3.follow_policy()
-    check("unlocked: the same pick is allowed", not raised(ks3.request_mode, "split")
-          and ks3.network_mode() == "split")
+    check("unlocked: the same pick is allowed", not raised(ks3.request_mode, "network")
+          and ks3.network_mode() == "network")
 
 
 def t_netfallback():
     net_world()
     cfg, ks = on_network()
-    ks.request_mode("dns")
+    ks.request_mode("network")
     cfg2 = ksd.Config()
     ks2 = ksd.KillSwitch(cfg2, None)
     ks2._notify = lambda: None
     ks2.load_policy()
     ks2.follow_policy()
     check("the person's pick is kept across a restart",
-          cfg2["network_mode"] == "dns" and ks2.network_mode() == "dns"
+          cfg2["network_mode"] == "network" and ks2.network_mode() == "network"
           and ks2.status["state"] == "dns-only")
-    net_file(modes=["vpn", "split", "off"])
+    net_file(modes=["full", "off"])
     ks2.load_policy()
     ks2.follow_policy()
     check("a file that drops the pick moves the computer to the default",
-          ks2.network_mode() == "vpn" and cfg2["network_mode"] == ""
-          and ks2.status["state"] == "blocking" and ks2.status["mode"] == "vpn", str(ks2.status))
-    check("...and the journal says why", any("no longer allows dns" in line for line in LOG))
+          ks2.network_mode() == "full" and cfg2["network_mode"] == ""
+          and ks2.status["state"] == "blocking" and ks2.status["mode"] == "full", str(ks2.status))
+    check("...and the journal says why", any("no longer allows network" in line for line in LOG))
     net_file()
     ks2.load_policy()
     ks2.follow_policy()
-    check("...it does not jump back when the mode returns", ks2.network_mode() == "vpn")
-    net_file(default="split")
+    check("...it does not jump back when the mode returns", ks2.network_mode() == "full")
+    net_file(default="network")
     ks2.load_policy()
     ks2.follow_policy()
-    check("a computer that never picked follows a new default", ks2.network_mode() == "split")
-    net_file(modes=["vpn", "off"])
+    check("a computer that never picked follows a new default", ks2.network_mode() == "network")
+    net_file(modes=["full", "off"])
     ks2.load_policy()
-    why = raised(ks2.request_mode, "split")
-    check("a mode the file does not list cannot be picked", "does not allow split" in why
-          and "allowed: vpn, off" in why, why)
+    why = raised(ks2.request_mode, "network")
+    check("a mode the file does not list cannot be picked", "does not allow network" in why
+          and "allowed: full, off" in why, why)
+    check("...and neither can a draft's word", "must be one of full, network, off"
+          in raised(ks2.request_mode, "split"))
     net_file(modes=["off"], default="off")
     ks2.load_policy()
     ks2.follow_policy()
@@ -858,7 +866,7 @@ def t_netfallback():
 def t_netdbus():
     """The real Service on a private bus, with a network that locks it."""
     net_world()
-    net_file(locked=True, modes=["vpn", "split", "off"])
+    net_file(locked=True, modes=["full", "network", "off"])
     child = subprocess.Popen([sys.executable, "-B", __file__, "_serve", "fast"])
     dest, obj = ksd.BUS_NAME, ksd.OBJ_PATH
 
@@ -885,49 +893,49 @@ def t_netdbus():
     try:
         out = until(lambda o: "'network': <'home'>" in o)
         check("GetStatus carries the network's policy",
-              "'network_mode': <'vpn'>" in out and "'network_locked': <true>" in out
-              and "'network_modes': <'vpn split off'>" in out and "'armed': <true>" in out, out)
-        rc, out = call("SetMode", "split")
+              "'network_mode': <'full'>" in out and "'network_locked': <true>" in out
+              and "'network_modes': <'full network off'>" in out and "'armed': <true>" in out, out)
+        rc, out = call("SetMode", "network")
         check("locked: SetMode comes back as an error with the reason",
               rc != 0 and "set by your network home" in out, out)
         rc, out = call("Disarm")
         check("locked: so does Disarm", rc != 0 and "set by your network" in out, out)
         rc, out, err = cli("status")
         check("CLI status shows the network's policy",
-              rc == 0 and "network = home" in out and "network_mode = vpn" in out
+              rc == 0 and "network = home" in out and "network_mode = full" in out
               and "network_locked = true" in out and "network_gateways = home gateway 10.9.0.2" in out,
               out + err)
         rc, out, err = cli("mode")
         check("CLI mode: the network, the mode, what is allowed",
-              rc == 0 and "network: home" in out and "vpn  (set by your network)" in out
-              and "allowed: vpn split off" in out, out + err)
-        rc, out, err = cli("mode", "split")
-        check("CLI mode split on a locked computer: refused, the reason alone, exit 1",
+              rc == 0 and "network: home" in out and "full  (set by your network)" in out
+              and "allowed: full network off" in out, out + err)
+        rc, out, err = cli("mode", "network")
+        check("CLI mode network on a locked computer: refused, the reason alone, exit 1",
               rc == 1 and err.startswith("set by your network home") and "GDBus" not in err,
               f"{rc} {out} {err}")
         rc, out, err = cli("disarm")
         check("CLI disarm on a locked computer: refused", rc == 1 and "set by your network" in err,
               f"{rc} {err}")
-        net_file(locked=False, modes=["vpn", "split", "off"])
+        net_file(locked=False, modes=["full", "network", "off"])
         out = until(lambda o: "'network_locked': <false>" in o)
         check("a new network.json reaches the running daemon by itself",
               "'network_locked': <false>" in out, out)
-        rc, out = call("SetMode", "split")
+        rc, out = call("SetMode", "network")
         out = call("GetStatus")[1]
-        check("unlocked: SetMode works", rc == 0 and "'network_mode': <'split'>" in out
+        check("unlocked: SetMode works", rc == 0 and "'network_mode': <'network'>" in out
               and "'state': <'dns-only'>" in out, out)
-        rc, out = call("SetMode", "dns")
-        check("a mode the file does not list is refused", rc != 0 and "does not allow dns" in out, out)
+        rc, out = call("SetMode", "split")
+        check("a draft's word is refused", rc != 0 and "must be one of full, network, off" in out, out)
         check("Disarm is off", call("Disarm")[0] == 0
               and "'network_mode': <'off'>" in call("GetStatus")[1] and "kiwi_ks" not in tables())
         check("Arm('') is the network's default again", call("Arm", "")[0] == 0
-              and "'network_mode': <'vpn'>" in call("GetStatus")[1] and "kiwi_ks" in tables())
+              and "'network_mode': <'full'>" in call("GetStatus")[1] and "kiwi_ks" in tables())
         rc, out, err = cli("mode", "off")
         check("CLI mode off works", rc == 0 and "mode:    off" in out, f"{rc} {out} {err}")
         net_gone()
         out = until(lambda o: "'network': <''>" in o)
         check("the file goes: the daemon is on its own settings again", "'network': <''>" in out
-              and "not on a Kiwi network" in call("SetMode", "vpn")[1], out)
+              and "not on a Kiwi network" in call("SetMode", "full")[1], out)
         rc, out, err = cli("status")
         check("...and CLI status looks as it did before networks existed",
               rc == 0 and "network" not in out and "state = " in out, out)
@@ -947,7 +955,7 @@ def t_ext():
         print("  skip  (gjs not installed)")
         return
     net_world()
-    net_file(locked=True, modes=["vpn", "split", "off"])
+    net_file(locked=True, modes=["full", "network", "off"])
     child = subprocess.Popen([sys.executable, "-B", __file__, "_serve", "fast"])
     try:
         for _ in range(50):
@@ -1663,9 +1671,8 @@ GROUPS = {"validate": t_validate, "rulesets": t_rulesets, "failclosed": t_failcl
           "inject": t_inject, "mgmt": t_mgmt, "endpoints": t_endpoints, "net6": t_net6,
           "arp": t_arp, "classify": t_classify, "nm": t_nm, "fwd": t_fwd, "churn": t_churn,
           "monitor": t_monitor, "dbus": t_dbus,
-          "netfile": t_netfile, "netabsent": t_netabsent, "netvpn": t_netvpn,
-          "netgateway": t_netgateway, "netsplit": t_netsplit, "netdns": t_netdns,
-          "netoff": t_netoff, "netbad": t_netbad, "netlocked": t_netlocked,
+          "netfile": t_netfile, "netabsent": t_netabsent, "netfull": t_netfull,
+          "netgateway": t_netgateway, "netnetwork": t_netnetwork, "netoff": t_netoff, "netbad": t_netbad, "netlocked": t_netlocked,
           "netfallback": t_netfallback, "netdbus": t_netdbus, "ext": t_ext}
 
 if __name__ == "__main__":
