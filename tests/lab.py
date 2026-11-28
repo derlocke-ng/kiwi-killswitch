@@ -473,8 +473,12 @@ def t_netabsent():
     ks.follow_policy()
     check("a file appears: the network decides", ks.status["network"] == "home"
           and ks.status["network_mode"] == "full" and cfg["armed"])
+    ks.request_mode("network")
+    ks.request_mode("full")
     net_gone()
-    check("the file goes: noticed", ks.load_policy() and ks.policy is None)
+    check("the file goes: noticed, and the pick made for it forgotten "
+          "(a network joined later starts at its own default)",
+          ks.load_policy() and ks.policy is None and ksd.Config()["network_mode"] == "")
     ks.follow_policy()
     check("...the person's own settings apply again, still armed (fail-closed)",
           ks.status["network"] == "" and cfg["armed"] and ks.status["mode"] == "full"

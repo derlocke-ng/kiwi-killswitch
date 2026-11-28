@@ -133,7 +133,8 @@ When the network removes the file, the computer is no longer on a Kiwi
 network. Your own settings apply again, and the kill switch stays armed or
 disarmed as it was, so a computer that was in `full` mode keeps blocking until
 you pick a connection or turn it off. The network's connection is left as it
-is.
+is. Your pick of a mode is forgotten with the file, so a network the computer
+joins later starts at its own default.
 
 ## What the network's connection needs
 

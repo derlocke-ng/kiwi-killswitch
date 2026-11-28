@@ -2646,8 +2646,10 @@ class KillSwitch:
         self.policy, self.policy_error, self.policy_digest = pol, err, digest
         cfg = self.cfg
         if sig is None:
-            if cfg["network"] or cfg["network_aside"]:
-                cfg["network"], cfg["network_aside"] = {}, ""
+            # the pick goes too: a network this computer joins later starts
+            # at its own default, not at a mode picked for one that let go
+            if cfg["network"] or cfg["network_aside"] or cfg["network_mode"]:
+                cfg["network"], cfg["network_aside"], cfg["network_mode"] = {}, "", ""
                 cfg.save()
                 log("network: network.json is gone — this computer is no longer "
                     "on a Kiwi network; its own settings apply again")
