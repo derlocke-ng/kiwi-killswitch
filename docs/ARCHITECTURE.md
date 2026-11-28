@@ -460,8 +460,8 @@ the mode returns. A locked policy always means the default.
 
 | mode | nftables | the network's NM connection |
 |---|---|---|
-| `full` | the full fail-closed ruleset, exactly as without a network; the exit is the tunnel or a matched gateway's uplink; resolved sends every name (`~.`) to the file's resolvers on that link | `ipv4.never-default no`, `ipv4.dns-search ~<domain>…`, `+ipv4.routes <mesh>`, autoconnect yes, brought up unless a gateway matched |
-| `network` | output only, `policy accept`; mesh subnets dropped on every interface but the tunnel (or a matched gateway's uplink); DNS (udp/53, tcp/53, tcp/853) accepted only to the file's resolvers and only out the tunnel or gateway, dropped otherwise; resolved sends every name there | `never-default yes`, the same domains and routes, autoconnect yes, up |
+| `full` | the full fail-closed ruleset, exactly as without a network; the exit is the tunnel or a matched gateway's uplink; resolved sends every name (`~.`) to the file's resolvers on that link | `ipv4.never-default no`, `ipv4.dns-search ~<domain>…`, `+ipv4.routes <mesh>`; autoconnect yes and brought up, but on a matched gateway's LAN autoconnect no and not brought up |
+| `network` | output only, `policy accept`; mesh subnets dropped on every interface but the tunnel (or a matched gateway's uplink); DNS (udp/53, tcp/53, tcp/853) accepted only to the file's resolvers and only out the tunnel or gateway, dropped otherwise; resolved sends every name there | `never-default yes`, the same domains and routes, autoconnect and up as in `full` |
 | `off` | no tables | autoconnect no, brought down once on the way in |
 
 The mesh routes are there because NetworkManager adds **no** peer route for a
@@ -490,8 +490,13 @@ reads the profile first and modifies only what differs, so an idle machine
 makes no change; an identical change that NetworkManager does not keep is not
 retried for two minutes, because each re-activation triggers the events that
 would bring the daemon back to retry it. "Up" is rate-limited to once in 30
-seconds and skipped on a gateway's LAN; "down" happens once, on the way into
-`off`, so a person who brings it up by hand while off is left alone.
+seconds, and a timer comes back when the wait is over: the event that found the
+connection down is already handled, and nothing else would ask again until the
+5-minute resync. On a gateway's LAN it is skipped and autoconnect is switched
+off, because NetworkManager starts an autoconnect profile the moment the flag
+is set; the hardware test caught exactly that, a tunnel coming up next to the
+gateway. "Down" happens once, on the way into `off`, so a person who brings it
+up by hand while off is left alone.
 
 **Locked.** A locked policy refuses `SetMode` to anything but the default,
 `Disarm`, and `Arm` with another connection, all with a reason. It also refuses

@@ -2403,12 +2403,15 @@ class NetConn:
 
     | mode    | never-default | dns-search | routes | autoconnect | up/down |
     |---------|---------------|------------|--------|-------------|---------|
-    | full    | no            | ~domains   | +mesh  | yes         | up      |
-    | network | yes           | ~domains   | +mesh  | yes         | up      |
+    | full    | no            | ~domains   | +mesh  | yes / no ¹  | up ¹    |
+    | network | yes           | ~domains   | +mesh  | yes / no ¹  | up ¹    |
     | off     | (left)        | (left)     | (left) | no          | down    |
 
-    "up" is not forced on a gateway's LAN: the gateway stands in, the tunnel
-    may stay down. The mesh routes are needed because a full-tunnel peer
+    ¹ On a gateway's LAN the gateway stands in, so the tunnel is not brought
+    up and autoconnect is off. Not bringing it up is not enough: NetworkManager
+    starts an autoconnect profile the moment that flag is set, which is how a
+    tunnel came up next to the gateway on the test box. One that is already
+    up is left alone. The mesh routes are needed because a full-tunnel peer
     (AllowedIPs 0.0.0.0/0) with never-default set gets NO peer route from
     NetworkManager at all, so network mode would route nothing through it.
     (Where lookups go is not left to dns-search: the daemon steers resolved
@@ -2477,8 +2480,9 @@ class NetConn:
                 changes += ["connection.autoconnect", "no"]
         else:
             nd = "no" if mode == "full" else "yes"
-            if have.get("connection.autoconnect") != "yes":
-                changes += ["connection.autoconnect", "yes"]
+            auto = "no" if on_gateway else "yes"
+            if have.get("connection.autoconnect") != auto:
+                changes += ["connection.autoconnect", auto]
             if have.get("ipv4.never-default") != nd:
                 changes += ["ipv4.never-default", nd]
             search = sorted("~" + d for d in pol.domains)

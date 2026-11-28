@@ -555,6 +555,9 @@ def t_netgateway():
         got = probe(peer, [("internet", socket.AF_INET, "203.0.113.9")])
         check("...it stands in for the VPN: traffic goes to it", "internet" in got, str(got))
         check("...kiwi-home is not forced up on its LAN", not nm("up"), str(nm("up")))
+        check("...nor left to start by itself: autoconnect off while the gateway stands in "
+              "(on the test box NetworkManager started it the moment autoconnect was set)",
+              NM["kiwi-home"]["connection.autoconnect"] == "no", str(NM["kiwi-home"]))
         check("...every name goes to the network's resolver through the gateway",
               resolvectl("dns", "lan0", "10.99.0.1") and resolvectl("domain", "lan0", "~.", "~home")
               and st["dns_path"] == "network")
@@ -567,7 +570,8 @@ def t_netgateway():
               ks.status["state"] == "blocking" and ks.status["node"] == "", str(ks.status))
         got = probe(peer, [("internet", socket.AF_INET, "203.0.113.9")])
         check("...nothing leaves", not got, str(got))
-        check("...and now kiwi-home is asked to come up", len(nm("up")) == 1)
+        check("...and now kiwi-home is asked to come up, and may start by itself again",
+              len(nm("up")) == 1 and NM["kiwi-home"]["connection.autoconnect"] == "yes")
 
         net_file(gateways=[dict(POLICY["gateways"][0], macs=[real, "02:00:00:00:00:01"])])
         ks.load_policy()

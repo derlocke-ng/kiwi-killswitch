@@ -166,7 +166,10 @@ wait_for 20 "$CLI" status >/dev/null 2>&1 || die "the new daemon does not answer
 # ---- the test connection and the policies --------------------------------------
 say "cloning $WG to $CONN"
 nmcli connection clone id "$WG" "$CONN" >/dev/null || die "cannot clone $WG"
-nmcli connection modify id "$CONN" connection.autoconnect no >/dev/null
+# its own interface name too: a clone keeps the original's, and the checks below
+# (and anyone reading `ip link`) should see ks-net-test, not the original's device
+nmcli connection modify id "$CONN" connection.autoconnect no \
+      connection.interface-name "$CONN" >/dev/null || die "cannot set up $CONN"
 addr=$(nmcli -g ipv4.addresses connection show id "$CONN" | cut -d, -f1 | tr -d ' ')
 dns=$(nmcli -g ipv4.dns connection show id "$CONN" | tr ',' ' ')
 [[ -n $addr ]] || die "$CONN has no IPv4 address"
@@ -213,6 +216,8 @@ check "full: the gateway stands in (state trusted-node)" wait_is state trusted-n
 check "...by its name" is node "lan gateway"
 sleep 5
 check "...and $CONN is not brought up" inactive
+check "...nor left to start by itself (autoconnect no)" \
+      test "$(nmcli -g connection.autoconnect connection show id "$CONN")" == no
 
 # ---- full, the gateway not trusted ---------------------------------------------
 say "full, the gateway answering from a MAC the policy does not list"
@@ -237,11 +242,24 @@ check "the Internet goes direct: this machine's own address ($real)" test -n "$r
 check "the mesh goes into $CONN" routed_into "$meshhost" "$CONN"
 check "resolved sends every name to $CONN (~.)" every_name_to "$CONN"
 check "a lookup at another resolver (1.1.1.1) is dropped" not dns_answers 1.1.1.1
+# The mesh must never leave through the LAN. Each probe runs while the ruleset
+# stands still: a reload resets the counters, and the daemon reloads about a
+# second after $CONN goes down.
 before=$(mesh_drops)
-nmcli connection down id "$CONN" >/dev/null 2>&1
-check "with $CONN down, the mesh does not go out $landev" not ping -c1 -W2 -I "$landev" "$meshhost"
-after=$(mesh_drops)
+out=$(ping -c1 -W2 -I "$landev" "$meshhost" 2>&1)
+rc=$? after=$(mesh_drops)
+echo "   ping -I $landev $meshhost: $(tail -1 <<<"$out")"
+check "the mesh cannot be sent out $landev, even with $CONN up" test "$rc" -ne 0
 check "...the firewall dropped it (mesh off the network: $before -> $after)" test "${after:-0}" -gt "${before:-0}"
+nmcli connection down id "$CONN" >/dev/null 2>&1
+sleep 4                                       # the daemon settles; its retry comes later
+echo "   with $CONN down: $(ip route get "$meshhost" | head -1)"
+before=$(mesh_drops)
+out=$(ping -c1 -W2 "$meshhost" 2>&1)
+rc=$? after=$(mesh_drops)
+echo "   ping $meshhost: $(tail -1 <<<"$out")"
+check "with $CONN down, a ping into the mesh fails" test "$rc" -ne 0
+check "...dropped by the firewall, not sent onto the LAN ($before -> $after)" test "${after:-0}" -gt "${before:-0}"
 
 # ---- off --------------------------------------------------------------------------
 say "off"

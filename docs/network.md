@@ -63,7 +63,8 @@ There are three modes. Where names are looked up follows the mode.
 
 In `full` and `network` the kill switch also brings the connection up when it
 is down, at most every 30 seconds. On the LAN of one of the network's gateways
-it does not: the gateway stands in, and the connection may stay down. In
+it does not: the gateway stands in, so the connection is not brought up and
+does not connect by itself either (one that is already up stays up). In
 `network` mode, lookups are blocked until the connection (or a gateway) is
 there.
 
