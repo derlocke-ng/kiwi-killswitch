@@ -100,7 +100,18 @@ def guarded(cmd, **kw):
             out = FAKE["show"].get((fields, cmd[-1]), "")
     elif cmd[0] == "wg":
         rc = 1
+    elif cmd[0] == "resolvectl" and cmd[1:2] == ["domain"] and len(cmd) > 2:
+        # resolved's routing domains per link, as far as Dns.intact() asks
+        if len(cmd) > 3:
+            RESOLVED[cmd[2]] = cmd[3:]
+        else:
+            out = f"Link 9 ({cmd[2]}): " + " ".join(RESOLVED.get(cmd[2], []))
+    elif cmd[0] == "resolvectl" and cmd[1:2] == ["revert"]:
+        RESOLVED.pop(cmd[2], None)
     return subprocess.CompletedProcess(cmd, rc, out + ("\n" if out else ""), "")
+
+
+RESOLVED = {}
 
 
 ksd.run = guarded
@@ -524,6 +535,20 @@ def t_netfull():
               resolvectl("dns", "kiwi-home", "10.99.0.1")
               and resolvectl("domain", "kiwi-home", "~.", "~home")
               and resolvectl("default-route", "lan0", "no") and st["dns_path"] == "network")
+        svc = ksd.Service.__new__(ksd.Service)
+        svc.cfg, svc.ks, svc.conn = cfg, ks, None
+        svc._fp, svc._last_sync = Net.fingerprint(), time.monotonic()
+        RESOLVED["kiwi-home"] = ["~home"]           # NetworkManager pushed its own view
+        FAKE["calls"].clear()
+        svc._reconcile()
+        check("NetworkManager pushing its own DNS over ours is noticed on the next tick "
+              "and undone (seen on the test box after a re-activation)",
+              resolvectl("domain", "kiwi-home", "~.", "~home")
+              and any("lost our DNS" in line for line in LOG), str(FAKE["calls"]))
+        FAKE["calls"].clear()
+        svc._reconcile()
+        check("...and an intact one costs one question and changes nothing",
+              FAKE["calls"] == [["resolvectl", "domain", "kiwi-home"]], str(FAKE["calls"]))
         check("...and that resolver needs no rule of its own", '"resolver"' not in chain("output"))
         check("...the status shows the network's policy",
               st["network"] == "home" and st["network_modes"] == "full network off"

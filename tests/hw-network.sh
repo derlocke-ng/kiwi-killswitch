@@ -240,7 +240,10 @@ check "...names go to the network (dns_path network)" wait_is dns_path network 3
 seen=$(ip_seen)
 check "the Internet goes direct: this machine's own address ($real)" test -n "$real" -a "$seen" == "$real"
 check "the mesh goes into $CONN" routed_into "$meshhost" "$CONN"
-check "resolved sends every name to $CONN (~.)" every_name_to "$CONN"
+# NetworkManager pushes its own view to resolved after a (re)activation; the
+# daemon's reconcile tick notices and puts ~. back within 15 seconds
+check "resolved sends every name to $CONN (~.), within 20 seconds" wait_for 20 every_name_to "$CONN"
+echo "   resolvectl: $(resolvectl domain "$CONN" 2>&1)"
 check "a lookup at another resolver (1.1.1.1) is dropped" not dns_answers 1.1.1.1
 # The mesh must never leave through the LAN. Each probe runs while the ruleset
 # stands still: a reload resets the counters, and the daemon reloads about a

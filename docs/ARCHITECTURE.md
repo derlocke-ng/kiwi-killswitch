@@ -234,7 +234,11 @@ Three independent sources, because each one misses something:
   `NOT PROTECTED` instantly (it is recomputed from the kernel on every read) and
   it was restored within one tick. Every five minutes it re-evaluates
   regardless, for what no snapshot shows: an endpoint edited in NetworkManager,
-  a gateway whose MAC changed, a resolver setting NM pushed back.
+  a gateway whose MAC changed, a resolver setting NM pushed back. Each tick also
+  asks resolved whether the steered link still has `~.` (one `resolvectl`
+  call): NetworkManager pushes its own view when a connection (re)activates,
+  and on the test box that landed after the daemon's apply for the same event,
+  leaving lookups blocked until the next resync.
 
 ### Idle has to be idle
 

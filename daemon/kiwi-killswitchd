@@ -2376,6 +2376,22 @@ class Dns:
         if domains:
             run(["resolvectl", "domain", link] + domains)
 
+    def intact(self):
+        """Is resolved still steered the way apply() left it?
+
+        NetworkManager pushes its own view of a link to resolved when a
+        connection (re)activates, and that can land after our apply for the
+        same event — then nothing asks again until the next event, minutes
+        away. Seen on the test box: right after the network's connection was
+        re-activated, its link had lost `~.`. Lookups fail closed meanwhile
+        (the backstop drops every other resolver), but they fail. The
+        reconcile tick asks this, one resolvectl call, and re-asserts."""
+        if not self._applied:
+            return True
+        link, domains = self._applied[0], self._applied[2]
+        shown = run(["resolvectl", "domain", link]).stdout.partition(":")[2].split()
+        return domains[0] in shown
+
     def clear(self):
         self._applied = None
         if not self.touched:
@@ -3535,6 +3551,10 @@ class Service:
                 self._on_event()
             elif Net.fingerprint() != self._fp:
                 log("reconcile: network drifted without an event — re-syncing")
+                self._on_event()
+            elif not self.ks.dns.intact():
+                log("reconcile: resolved lost our DNS settings (NetworkManager pushed "
+                    "its own) — re-asserting")
                 self._on_event()
             elif time.monotonic() - self._last_sync >= RESYNC_SEC:
                 self._on_event()
