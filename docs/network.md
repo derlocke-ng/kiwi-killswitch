@@ -151,6 +151,11 @@ IPv6 mesh subnets get no route. The journal says so.
 
 - `network` mode steers only this computer. Containers and virtual machines
   that route through it are not forced to the network's resolvers.
+- The modes are tested on real hardware with `tests/hw-network.sh` (see
+  [RUNBOOK.md](RUNBOOK.md#20-a-kiwi-networks-modes)), but `full` mode carrying
+  the Internet through the tunnel has not been seen there yet: the test
+  network's master did not forward the test machine's traffic, so that check
+  passed on its other allowed outcome, everything blocked.
 - The Quick Settings toggle and the app are tested against the real daemon
   (`tests/run.sh ext` and `gui`), but not by eye in a GNOME session on real
   hardware.
