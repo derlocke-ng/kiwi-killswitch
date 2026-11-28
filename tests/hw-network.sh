@@ -5,8 +5,8 @@
 #
 # For a TEST machine only. It installs this checkout's daemon and clones two
 # WireGuard connections (the originals are never changed): NETWORK_CONNECTION
-# to ks-net-test, the network's connection in the policies it writes to
-# /etc/kiwi-killswitch/network.json, and OWN_CONNECTION to ks-own-test, the
+# to ks-hw-net, the network's connection in the policies it writes to
+# /etc/kiwi-killswitch/network.json, and OWN_CONNECTION to ks-hw-own, the
 # person's own VPN for the `own` mode. Then it checks what each mode really
 # does: firewall, routes, resolved, NetworkManager. Every check prints PASS or
 # FAIL; the exit status is 1 if one failed.
@@ -18,7 +18,7 @@
 # installed daemon stays the checkout's; without network.json it behaves as
 # before.
 #
-# It refuses to run when a WireGuard connection is up (ks-net-test would clash
+# It refuses to run when a WireGuard connection is up (ks-hw-net would clash
 # on the listen port), when the machine is already on a Kiwi network, and over
 # SSH unless mgmt_subnets covers the session and allow_in_ports opens its port
 # — arming would cut the session otherwise.
@@ -29,8 +29,8 @@ DAEMON=/usr/local/sbin/kiwi-killswitchd
 NET_JSON=/etc/kiwi-killswitch/network.json
 PREV=/usr/local/sbin/kiwi-killswitchd.hwprev
 NET_UNIT=ks-hw-panic
-CONN=ks-net-test
-OWN=ks-own-test
+CONN=ks-hw-net
+OWN=ks-hw-own
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 die()  { printf 'hw-network: %s\n' "$*" >&2; exit 2; }
@@ -190,7 +190,7 @@ wait_for 20 "$CLI" status >/dev/null 2>&1 || die "the new daemon does not answer
 say "cloning $WG to $CONN"
 nmcli connection clone id "$WG" "$CONN" >/dev/null || die "cannot clone $WG"
 # its own interface name too: a clone keeps the original's, and the checks below
-# (and anyone reading `ip link`) should see ks-net-test, not the original's device
+# (and anyone reading `ip link`) should see ks-hw-net, not the original's device
 nmcli connection modify id "$CONN" connection.autoconnect no \
       connection.interface-name "$CONN" >/dev/null || die "cannot set up $CONN"
 say "cloning $OWN_WG to $OWN (the person's own VPN)"
@@ -292,6 +292,18 @@ check "the mesh goes into $CONN" routed_into "$meshhost" "$CONN"
 # NetworkManager pushes its own view to resolved after a (re)activation; the
 # daemon's reconcile tick notices and puts ~. back within 15 seconds
 check "resolved sends every name to $CONN (~.), within 20 seconds" wait_for 20 every_name_to "$CONN"
+# the person's own settings apply in network mode too (they did not before 0.3.0's
+# settings audit): the management network, and hardening's forward chain
+mgmt=$("$CLI" config | sed -n 's/^mgmt_subnets = //p')
+if [[ -n $mgmt ]]; then
+    first=${mgmt%% *}
+    check "your management network $first applies here too (accepted, kept off the tunnel)" \
+          sh -c "nft list chain inet kiwi_ks output | grep -q 'daddr $first accept comment \"mgmt\"' && ip rule | grep -q 'to $first lookup main'"
+fi
+if [[ "$("$CLI" config | sed -n 's/^hardening = //p')" != standard ]]; then
+    check "hardening: forwarded traffic (containers, VMs) gets the same DNS and mesh rules" \
+          sh -c "nft list chain inet kiwi_ks forward | grep -q 'mesh off the network'"
+fi
 echo "   resolvectl: $(resolvectl domain "$CONN" 2>&1)"
 check "a lookup at another resolver (1.1.1.1) is dropped" not dns_answers 1.1.1.1
 # The mesh must never leave through the LAN. Each probe runs while the ruleset

@@ -85,17 +85,19 @@ would block the LAN itself. The journal says so.
 
 ## Picking a mode
 
-Quick Settings shows the network's name and its modes, then your own VPN
-connections as without a network, then Off. Picking one of your own
-connections protects it with your own settings: that is `own`. The app shows
-the same choice on its front page, with your connection list and all its
-settings pages below. From a terminal:
+Quick Settings shows one list of things to protect, as without a network:
+the network itself first ("home (Kiwi network)"), then your own VPN
+connections, then Off. When the network is the pick, one switch under it,
+"Only the network", chooses between its two modes: off is `full`, on is
+`network`. Picking one of your own connections protects it with your own
+settings: that is `own`. From a terminal:
 
 ```bash
-kiwi-killswitch mode            # the network, this computer's mode, the modes it may use
-kiwi-killswitch mode network    # switch to the network's network mode
-kiwi-killswitch arm my-vpn      # protect your own connection my-vpn: mode own
-kiwi-killswitch mode own        # back to your own VPN and settings
+kiwi-killswitch mode            # what is protected now, and every choice
+kiwi-killswitch mode full       # the network, everything through it
+kiwi-killswitch mode network    # the network, only the network
+kiwi-killswitch arm my-vpn      # your own connection my-vpn: mode own
+kiwi-killswitch mode off        # off
 kiwi-killswitch status          # everything, the network's policy included
 ```
 
@@ -112,6 +114,30 @@ that is always possible, whether the file lists `off` or not.
 Your pick is kept across reboots. If the network's file no longer offers a
 network mode you picked, the computer moves to the file's `default`, and the
 journal says why. `own` and `off` are never taken away that way.
+
+## Which setting applies where
+
+Every setting of the kill switch, in each case: without a network's file (as
+before 0.3.0), in `own`, in the network's `full` and `network` modes, and on a
+locked computer (which is in `full` or `network`). "Stored" means the value is
+kept and used in `own` and without a network, while the network's own
+connection, gateways and resolvers are used in its modes. `tests/run.sh
+netsettings` checks every cell of this table.
+
+| setting | without a file, and in `own` | `full` | `network` | locked |
+|---|---|---|---|---|
+| `vpn` | the connection this kill switch protects | stored; the network's connection is protected | stored; the network's connection carries the network | refused |
+| `mode` | `full` (kill switch) or `node` (DNS only) | stored; the network's mode | stored; the network's mode | refused |
+| `trusted_node`, `auto_node` | your trusted nodes may stand in for your VPN | stored; the network's gateways stand in | stored; the network's gateways carry the network | refused |
+| `dns_mode`, `dns_custom`, `dns_dot`, `dns_search` | where your lookups go | stored; every name goes to the network's resolvers | stored; every name goes to the network's resolvers | refused |
+| `bypass_subnets`, `allow_lan` | reachable around the tunnel, outbound | applies | applies: reachable around the mesh block, never for DNS | refused (a value already set stays) |
+| `mgmt_subnets` | reachable both ways, kept off the tunnel | applies | applies: outbound around the mesh block, and the routing rule | refused (a value already set stays) |
+| `allow_in_ports`, `strict_input` | what may come in | applies | nothing inbound is filtered in this mode | applies |
+| `hardening` | standard, strict (forwarded traffic), paranoid (the network card) | applies | `strict` gives forwarded traffic the same DNS and mesh rules; `paranoid` acts as `strict` | `strict` and `paranoid` apply; `standard` is refused |
+| `hardening_confirmed`, `hardening_confirm_sec` | confirming paranoid, and its deadline | applies | nothing to confirm: no paranoid layer | applies |
+| `instant_apply` | changes apply at once | applies | applies | applies |
+| `developer_mode`, `deadman_sec` | the auto-disarm after arming | applies, also when you pick a mode from Off | applies, also when you pick a mode from Off | refused, and the timer never turns a locked computer off |
+| `doh_servers`, `doh_path` | looking up a VPN server's name while everything is blocked | applies, for the network's server | nothing is blocked in this mode | applies |
 
 ## A locked computer
 

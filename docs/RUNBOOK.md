@@ -346,30 +346,31 @@ Then, in this order:
    `network.json` is removed. The old daemon's `--panic` does not know about the
    policy, and the new daemon would arm again from the file on restart.
 2. This checkout's daemon is installed (system scope only).
-3. The two connections are cloned to `ks-net-test` (the network's) and
-   `ks-own-test` (the person's own), each with its own interface name; the
+3. The two connections are cloned to `ks-hw-net` (the network's) and
+   `ks-hw-own` (the person's own), each with its own interface name; the
    originals are never changed.
    The policies are made from the clone: its DNS server, a `/16` of its address
    as the mesh, the default route's gateway with its real MAC second of two,
    plus a wrong-MAC, a locked and a broken variant.
 4. Each check prints PASS or FAIL:
    - `off`: nothing loaded; the address the Internet sees is noted.
-   - `full` on the gateway's LAN: state `trusted-node`, `ks-net-test` not up
+   - `full` on the gateway's LAN: state `trusted-node`, `ks-hw-net` not up
      and not set to connect by itself.
    - `own`: the person's `vpn` can still be set and applied; the switch
-     protects `ks-own-test`, not the network's connection; the network's
-     gateway does not count; with `ks-own-test` up it is the exit and the
-     Internet never sees this machine's address; `ks-net-test` stays down.
-   - `full` with a wrong MAC: `ks-net-test` comes up; the Internet sees the
+     protects `ks-hw-own`, not the network's connection; the network's
+     gateway does not count; with `ks-hw-own` up it is the exit and the
+     Internet never sees this machine's address; `ks-hw-net` stays down.
+   - `full` with a wrong MAC: `ks-hw-net` comes up; the Internet sees the
      tunnel's address or nothing, never this machine's; nothing leaves through
      the LAN interface itself.
    - `network`: state `dns-only`; the Internet sees this machine's own address;
-     the mesh routes into `ks-net-test`; resolved sends every name there (`~.`);
+     the mesh routes into `ks-hw-net`; resolved sends every name there (`~.`);
+     your management network and your hardening's forward chain apply;
      a lookup at 1.1.1.1 is dropped; a ping into the mesh out of the LAN
-     interface is dropped and counted, and with `ks-net-test` down a ping into
+     interface is dropped and counted, and with `ks-hw-net` down a ping into
      the mesh is dropped and counted too.
-   - `off` again: nothing loaded, `ks-net-test` down, autoconnect off.
-   - locked to `full`: `mode network`, `mode own`, `vpn ks-own-test` and
+   - `off` again: nothing loaded, `ks-hw-net` down, autoconnect off.
+   - locked to `full`: `mode network`, `mode own`, `vpn ks-hw-own` and
      `disarm` are refused.
    - a broken file: refused with the reason in the status, `full` stays.
    - `--panic`: the policy is set aside, the switch off, nothing loaded.

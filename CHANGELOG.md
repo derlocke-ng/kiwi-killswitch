@@ -21,9 +21,9 @@ version in kiwi.manifest.
   only the network's subnets through it and leaves the Internet open; it is
   never shown as protected. In both, every name is looked up at the network's
   resolvers and no other resolver can be reached. `off` turns the switch off
-  and brings the connection down. Quick Settings and the app show the
-  network's modes, then your own connections, then Off. Your pick is kept
-  across reboots.
+  and brings the connection down. Quick Settings keeps one list: the network
+  ("home (Kiwi network)", with an "Only the network" switch for `network`),
+  your own connections, Off. Your pick is kept across reboots.
 - **Locked computers.** A network can lock a computer to one mode. Quick
   Settings and the app show only its modes, as "Set by your network";
   changing the mode, using your own VPN, turning the switch off and opening
@@ -35,6 +35,10 @@ version in kiwi.manifest.
 - **`kiwi-killswitch mode full|network|own|off`** shows the network and
   switches modes; `status` shows the network's policy. `vpn`, `set` and
   `apply` work as before.
+- **Your settings apply in the network's modes too**: always-allowed and
+  management networks, LAN access and hardening also in `network` mode, and
+  the deadman also when you pick a mode from Off. `docs/network.md` has the
+  table of which setting applies where.
 - `uninstall --purge` keeps `network.json`: it belongs to the network.
 - `tests/hw-network.sh` checks every mode on a real test machine by itself,
   with a safety net and a clean-up.
