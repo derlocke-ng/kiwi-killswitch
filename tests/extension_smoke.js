@@ -75,9 +75,13 @@ async function main() {
     rewritePolicy(p => {
         p.locked = false;
     });
-    await until(() => items().length === 3 && items().every(i => i.sensitive));
-    check('unlocked: the modes can be picked, no note', items().length === 3 &&
-        items().every(i => i.sensitive), labels());
+    const unlocked = JSON.stringify(['Everything through the VPN', 'Only the network (and its DNS)',
+        '— Your own VPN', 'own-wg', 'Off']);
+    await until(() => labels() === unlocked && items().every(i => i.sensitive));
+    check('unlocked: the network\'s modes, then your own VPN as without a network, then Off',
+        labels() === unlocked, labels());
+    check('...all of them can be picked, and the network\'s own connection is not in your list',
+        items().every(i => i.sensitive) && !labels().includes('kiwi-home'));
 
     items()[1].activate();
     await until(() => toggle.subtitle === 'Only home — internet direct');
@@ -88,7 +92,13 @@ async function main() {
     check('...and network is the one marked', items()[1].ornament === Stubs.Ornament.DOT &&
         items()[0].ornament === Stubs.Ornament.NONE);
 
-    items()[2].activate();
+    items()[3].activate();
+    await until(() => items()[3]?.ornament === Stubs.Ornament.DOT);
+    check('your own VPN: picking it protects it with your own settings, as without a network',
+        items()[3].ornament === Stubs.Ornament.DOT && items()[1].ornament === Stubs.Ornament.NONE
+        && toggle.checked, labels());
+
+    items()[4].activate();
     await until(() => toggle.subtitle === 'Off' && !toggle.checked);
     check('off: the toggle is off', !toggle.checked && toggle.subtitle === 'Off', toggle.subtitle);
 
@@ -99,9 +109,10 @@ async function main() {
         items()[0].ornament === Stubs.Ornament.DOT && toggle.checked);
 
     GLib.unlink(policyPath);
-    await until(() => toggle.menu.header?.subtitle === '' && items()[0]?.label === 'No VPN connections');
-    check('the network goes: the connection list is back, the name gone',
-        toggle.menu.header?.subtitle === '' && items()[0]?.label === 'No VPN connections', labels());
+    await until(() => toggle.menu.header?.subtitle === '' && !labels().includes('Everything'));
+    check('the network goes: your connection list as without a network, the name gone',
+        toggle.menu.header?.subtitle === '' && labels().includes('own-wg')
+        && labels().includes('kiwi-home') && !labels().includes('Everything'), labels());
 
     ext.disable();
 }

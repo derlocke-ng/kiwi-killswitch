@@ -51,8 +51,8 @@ class Item {
 export class PopupMenuItem extends Item {}
 
 export class PopupSeparatorMenuItem extends Item {
-    constructor() {
-        super('—');
+    constructor(text = '') {
+        super(text ? `— ${text}` : '—');
     }
 }
 

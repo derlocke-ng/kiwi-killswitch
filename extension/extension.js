@@ -119,26 +119,40 @@ class KillSwitchToggle extends QuickSettings.QuickMenuToggle {
         return false;
     }
 
-    // On a Kiwi network the menu offers the network's modes — exactly the
-    // ones its file allows this computer — instead of a VPN picker: the
-    // network names the protected connection itself.
-    _buildModeList(st) {
+    // On a Kiwi network the menu offers the network's modes. Unless the
+    // network locks this computer, it ADDS them: below come your own VPN
+    // connections exactly as without a network (picking one protects it with
+    // your own settings, the `own` mode), and Off. Locked, only the file's
+    // modes are shown, and none can be picked.
+    _buildModeList(st, vpns) {
         const modes = String(st.network_modes || '').split(' ').filter(m => m);
         const locked = Boolean(st.network_locked);
-        if (this._same(['net', st.network, modes, st.network_mode, locked]))
+        const own = locked ? [] : vpns.filter(([name]) => name !== st.network_vpn);
+        if (this._same(['net', st.network, modes, st.network_mode, locked, own, st.vpn]))
             return;
         this.menu.setHeader('network-vpn-symbolic', _('Kiwi Kill Switch'), st.network);
         this._vpns.removeAll();
-        for (const mode of modes) {
-            const item = new PopupMenu.PopupMenuItem(modeLabel(mode));
-            item.connect('activate', () => this._act('SetMode',
-                new GLib.Variant('(s)', [mode])));
-            item.setOrnament(mode === st.network_mode
-                ? PopupMenu.Ornament.DOT : PopupMenu.Ornament.NONE);
+        const add = (label, mode, method, arg, on) => {
+            const item = new PopupMenu.PopupMenuItem(label);
+            item.connect('activate', () => this._act(method,
+                new GLib.Variant('(s)', [arg])));
+            item.setOrnament(on ? PopupMenu.Ornament.DOT : PopupMenu.Ornament.NONE);
             item.setSensitive(!locked);
             this._vpns.addMenuItem(item);
+        };
+        for (const mode of modes) {
+            if (mode !== 'off' || locked)
+                add(modeLabel(mode), mode, 'SetMode', mode, mode === st.network_mode);
         }
-        if (locked) {
+        if (!locked) {
+            if (own.length > 0)
+                this._vpns.addMenuItem(new PopupMenu.PopupSeparatorMenuItem(_('Your own VPN')));
+            for (const [name, _type, active] of own) {
+                add(active === 'yes' ? `${name}  ✓` : name, 'own', 'Arm', name,
+                    st.network_mode === 'own' && st.vpn === name);
+            }
+            add(modeLabel('off'), 'off', 'SetMode', 'off', st.network_mode === 'off');
+        } else {
             const note = new PopupMenu.PopupMenuItem(_('Set by your network'));
             note.setSensitive(false);
             this._vpns.addMenuItem(note);
@@ -218,8 +232,8 @@ class KillSwitchToggle extends QuickSettings.QuickMenuToggle {
             st = {};
             for (const k in dict)
                 st[k] = dict[k].deepUnpack();
-            // on a Kiwi network the menu lists modes, not connections
-            if (!st.network) {
+            // your own connections, unless a network locks this computer
+            if (!st.network || !st.network_locked) {
                 const v = await call('ListVpns', null,
                     new GLib.VariantType('(a(sss))'), this._cancellable);
                 vpns = v.deepUnpack()[0];
@@ -244,7 +258,7 @@ class KillSwitchToggle extends QuickSettings.QuickMenuToggle {
         if (!this._busy)
             this.checked = state !== 'off';
         if (st.network)
-            this._buildModeList(st);
+            this._buildModeList(st, vpns);
         else
             this._buildVpnList(vpns, st.vpn || '');
 

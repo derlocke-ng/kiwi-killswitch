@@ -1,19 +1,22 @@
 #!/usr/bin/env bash
 # A Kiwi network's modes on real hardware: docs/RUNBOOK.md §20, by itself.
 #
-#   sudo tests/hw-network.sh WG_CONNECTION [DOMAIN]
+#   sudo tests/hw-network.sh NETWORK_CONNECTION OWN_CONNECTION [DOMAIN]
 #
-# For a TEST machine only. It installs this checkout's daemon, clones the
-# WireGuard connection WG_CONNECTION to ks-net-test (the original is never
-# changed), writes policies to /etc/kiwi-killswitch/network.json and checks
-# what each mode really does: firewall, routes, resolved, NetworkManager.
-# Every check prints PASS or FAIL; the exit status is 1 if one failed.
+# For a TEST machine only. It installs this checkout's daemon and clones two
+# WireGuard connections (the originals are never changed): NETWORK_CONNECTION
+# to ks-net-test, the network's connection in the policies it writes to
+# /etc/kiwi-killswitch/network.json, and OWN_CONNECTION to ks-own-test, the
+# person's own VPN for the `own` mode. Then it checks what each mode really
+# does: firewall, routes, resolved, NetworkManager. Every check prints PASS or
+# FAIL; the exit status is 1 if one failed.
 #
 # Before anything it sets a 30-minute safety net (the old daemon's --panic,
-# and the policy removed), and on every exit it cleans up: the policy and
-# ks-net-test go, the safety net is stopped, and the switch is left armed or
-# disarmed as it was found. The installed daemon stays the checkout's; without
-# network.json it behaves as before.
+# and the policy removed), and on every exit it cleans up: the policy and both
+# clones go, the person's `vpn` setting is put back, the safety net is
+# stopped, and the switch is left armed or disarmed as it was found. The
+# installed daemon stays the checkout's; without network.json it behaves as
+# before.
 #
 # It refuses to run when a WireGuard connection is up (ks-net-test would clash
 # on the listen port), when the machine is already on a Kiwi network, and over
@@ -27,6 +30,7 @@ NET_JSON=/etc/kiwi-killswitch/network.json
 PREV=/usr/local/sbin/kiwi-killswitchd.hwprev
 NET_UNIT=ks-hw-panic
 CONN=ks-net-test
+OWN=ks-own-test
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 die()  { printf 'hw-network: %s\n' "$*" >&2; exit 2; }
@@ -85,21 +89,28 @@ mesh_drops() { nft list chain inet kiwi_ks output 2>/dev/null \
 # ---- refuse what this must not run on -----------------------------------------
 (( EUID == 0 )) || die "run it as root: sudo $0 WG_CONNECTION [DOMAIN]"
 WG="${1:-}"
-DOMAIN="${2:-}"
-[[ -n $WG ]] || die "usage: sudo $0 WG_CONNECTION [DOMAIN]"
+OWN_WG="${2:-}"
+DOMAIN="${3:-}"
+[[ -n $WG && -n $OWN_WG ]] || die "usage: sudo $0 NETWORK_CONNECTION OWN_CONNECTION [DOMAIN]"
+[[ $WG != "$OWN_WG" ]] || die "the network's and your own connection must be two different ones"
 for t in nmcli nft ip curl python3 resolvectl systemd-run; do
     command -v "$t" >/dev/null || die "missing: $t"
 done
 [[ -x $CLI && -x $DAEMON ]] || die "kiwi-killswitch is not installed — install it first"
 "$CLI" status >/dev/null 2>&1 || die "the daemon does not answer — check: journalctl -u kiwi-killswitchd"
-[[ "$(nmcli -g connection.type connection show id "$WG" 2>/dev/null)" == wireguard ]] \
-    || die "$WG is not a WireGuard connection in NetworkManager"
+for c in "$WG" "$OWN_WG"; do
+    [[ "$(nmcli -g connection.type connection show id "$c" 2>/dev/null)" == wireguard ]] \
+        || die "$c is not a WireGuard connection in NetworkManager"
+done
 if nmcli -t -f TYPE connection show --active | grep -qx wireguard; then
     die "a WireGuard connection is up; bring it down first ($CONN would clash on the listen port)"
 fi
 [[ -e $NET_JSON ]] && die "$NET_JSON exists: this machine is on a Kiwi network — not a test machine"
-nmcli -t -f NAME connection show | grep -qxF "$CONN" \
-    && die "$CONN exists from an earlier run — delete it first: nmcli connection delete $CONN"
+for c in "$CONN" "$OWN"; do
+    nmcli -t -f NAME connection show | grep -qxF "$c" \
+        && die "$c exists from an earlier run — delete it first: nmcli connection delete $c"
+done
+"$CLI" status | grep -qx 'pending = 0' || die "there are staged changes; apply or revert them first"
 # sudo resets the environment, so SSH_CONNECTION is looked for in the
 # processes above this one too: sudo itself still has it
 ssh_conn=${SSH_CONNECTION:-} pid=$$
@@ -126,6 +137,7 @@ if [[ -z $mac ]]; then
 fi
 [[ -n $mac ]] || die "cannot learn the MAC of the gateway $gw"
 was_armed=$(field armed)
+own_vpn_before=$("$CLI" config | sed -n 's/^vpn = //p')
 
 # ---- clean up on every way out -------------------------------------------------
 work=$(mktemp -d)
@@ -139,12 +151,18 @@ cleanup() {
     elif [[ "$(field armed)" != true ]]; then
         "$CLI" arm >/dev/null 2>&1
     fi
+    # the person's own `vpn` setting, as it was found
+    "$CLI" revert >/dev/null 2>&1
+    if [[ "$("$CLI" config | sed -n 's/^vpn = //p')" != "$own_vpn_before" ]]; then
+        "$CLI" vpn "$own_vpn_before" >/dev/null 2>&1 && "$CLI" apply >/dev/null 2>&1
+    fi
     nmcli connection delete "$CONN" >/dev/null 2>&1
+    nmcli connection delete "$OWN" >/dev/null 2>&1
     systemctl stop "$NET_UNIT.timer" >/dev/null 2>&1
     systemctl reset-failed "$NET_UNIT.service" >/dev/null 2>&1
     rm -f "$PREV"
     rm -rf "$work"
-    echo "  the switch is $(field state), as found ($( [[ $was_armed == true ]] && echo armed || echo disarmed))"
+    echo "  the switch is $(field state), as found ($( [[ $was_armed == true ]] && echo armed || echo disarmed)); your vpn setting is $("$CLI" config | sed -n 's/^vpn = //p')"
     echo
     echo "passed $pass, failed $fail"
 }
@@ -170,6 +188,10 @@ nmcli connection clone id "$WG" "$CONN" >/dev/null || die "cannot clone $WG"
 # (and anyone reading `ip link`) should see ks-net-test, not the original's device
 nmcli connection modify id "$CONN" connection.autoconnect no \
       connection.interface-name "$CONN" >/dev/null || die "cannot set up $CONN"
+say "cloning $OWN_WG to $OWN (the person's own VPN)"
+nmcli connection clone id "$OWN_WG" "$OWN" >/dev/null || die "cannot clone $OWN_WG"
+nmcli connection modify id "$OWN" connection.autoconnect no \
+      connection.interface-name "$OWN" >/dev/null || die "cannot set up $OWN"
 addr=$(nmcli -g ipv4.addresses connection show id "$CONN" | cut -d, -f1 | tr -d ' ')
 dns=$(nmcli -g ipv4.dns connection show id "$CONN" | tr ',' ' ')
 [[ -n $addr ]] || die "$CONN has no IPv4 address"
@@ -218,6 +240,28 @@ sleep 5
 check "...and $CONN is not brought up" inactive
 check "...nor left to start by itself (autoconnect no)" \
       test "$(nmcli -g connection.autoconnect connection show id "$CONN")" == no
+
+# ---- own: the person's own VPN beside the network ------------------------------
+say "own: your own VPN ($OWN) beside the network, as without one"
+check "your own settings can still be changed (vpn $OWN staged)" "$CLI" vpn "$OWN"
+check "...and applied" "$CLI" apply
+"$CLI" mode own >/dev/null
+check "own: picked" wait_is network_mode own 10
+check "...protecting your connection, not the network's" is vpn "$OWN"
+sleep 3
+check "...the network's gateway does not count in own (blocking until $OWN is up)" is state blocking
+check "...and the network's $CONN stays down" inactive
+nmcli connection up id "$OWN" >/dev/null 2>&1      # you connect your own VPN yourself
+check "with $OWN up: protected through it" wait_is state protected 30
+check "...exit $OWN" is exit_iface "$OWN"
+seen=$(ip_seen)
+echo "   the Internet now sees ${seen:-(nothing: blocked)}"
+check "the Internet through $OWN or not at all, never this machine's address" \
+      test -z "$seen" -o "$seen" != "$real"
+check "...$CONN still down (own does not touch it but to keep it down)" inactive
+nmcli connection down id "$OWN" >/dev/null 2>&1
+"$CLI" mode full >/dev/null
+check "back to full: the network's gateway again" wait_is state trusted-node 20
 
 # ---- full, the gateway not trusted ---------------------------------------------
 say "full, the gateway answering from a MAC the policy does not list"
@@ -279,6 +323,8 @@ put "$work/locked.json"
 check "locked: full, set by the network" wait_is network_locked true 10
 check "...armed in full" wait_is network_mode full 10
 check "kiwi-killswitch mode network is refused" not "$CLI" mode network
+check "kiwi-killswitch mode own is refused: no own VPN on a managed computer" not "$CLI" mode own
+check "kiwi-killswitch vpn $OWN is refused" not "$CLI" vpn "$OWN"
 check "kiwi-killswitch disarm is refused" not "$CLI" disarm
 check "...and it is still armed in full" status_has "network_mode = full"
 

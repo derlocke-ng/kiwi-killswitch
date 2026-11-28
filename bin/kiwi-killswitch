@@ -50,8 +50,10 @@ usage: kiwi-killswitch <command>
 
   mode                   on a Kiwi network: its name, this computer's mode, the
                          modes it allows
-  mode <full|network|off>
-                         pick one of them (refused when the network locks it)
+  mode <full|network|own|off>
+                         full and network are the network's modes; own is your
+                         own VPN and settings, as without a network; refused
+                         only when the network locks this computer
 
   config                 the settings currently in effect
   pending                staged changes, not applied yet
@@ -69,9 +71,9 @@ strict_input, hardening, hardening_confirm_sec, instant_apply, doh_servers,
 doh_path, developer_mode, deadman_sec
 
 A value the daemon cannot use is refused when you set it, with the reason.
-On a Kiwi network (/etc/kiwi-killswitch/network.json) the network sets vpn,
-mode, the trusted nodes and DNS; a locked network also the subnets that would
-open the switch.
+On a Kiwi network (/etc/kiwi-killswitch/network.json) your settings stay yours
+and are used in `mode own`; only a network that locks this computer sets vpn,
+mode, the trusted nodes, DNS and the subnets that would open the switch.
 
 Recovery, if the daemon is gone and you are locked out:
   sudo nft delete table inet kiwi_ks
@@ -93,7 +95,14 @@ case "${1:-status}" in
               fi
               echo "network: $net"
               echo "mode:    $(sed -n 's/^network_mode = //p' <<<"$st")$(grep -qx 'network_locked = true' <<<"$st" && echo '  (set by your network)')"
-              echo "allowed: $(sed -n 's/^network_modes = //p' <<<"$st")"
+              modes="$(sed -n 's/^network_modes = //p' <<<"$st")"
+              if grep -qx 'network_locked = true' <<<"$st"; then
+                  echo "allowed: $modes"
+              else
+                  # the network adds its modes; your own and off stay yours
+                  m=""; for x in $modes; do [[ $x == off ]] || m+="$x "; done
+                  echo "allowed: ${m}own off"
+              fi
               echo "now:     $(sed -n 's/^detail = //p' <<<"$st")" ;;
     list)     call ListVpns | sed -E "s/^\(\[?//; s/\]?,?\)$//; s/\), \(/\n/g; s/[()']//g" ;;
     vpn)      call SetPending vpn "${2?connection name (empty for none)}" >/dev/null

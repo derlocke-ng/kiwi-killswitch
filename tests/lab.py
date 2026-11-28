@@ -409,7 +409,9 @@ def t_netfile():
             ("a scoped mesh", dict(POLICY, mesh=["fe80::/64%eth0"])),
             ("a domain with a tilde", dict(POLICY, domains=["~home"])),
             ("the root domain", dict(POLICY, domains=["."])),
-            ("a domain with a space", dict(POLICY, domains=["ho me"]))):
+            ("a domain with a space", dict(POLICY, domains=["ho me"])),
+            ("own in a file: it is the person's, not the network's", dict(POLICY, modes=["full", "own"])),
+            ("own as the default", dict(POLICY, default="own"))):
         why = raised(P.from_dict, d)
         check(f"refuses {label}", bool(why), "accepted")
     for label, raw in (("an array", b"[]"), ("broken JSON", b'{"version": 1,'),
@@ -559,9 +561,8 @@ def t_netfull():
               and st["network_locked"] is False and st["network_dns"] == "10.99.0.1"
               and st["network_mesh"] == "10.99.0.0/16" and st["network_domains"] == "home"
               and st["network_gateways"] == "home gateway 10.9.0.2" and st["vpn"] == "kiwi-home")
-        check("...and the protected connection is the network's",
-              ks.refuse_setting("vpn", "other-vpn") != ""
-              and "not other-vpn" in raised(ks.arm_network, "other-vpn"))
+        check("...and the person's own settings are not refused: they are `own`'s",
+              all(ks.refuse_setting(k, "x") == "" for k in ksd.NET_DECIDES))
         ksd.nft_drop_tables()
         ks.sync()
         check("a ruleset removed behind its back is put back", "kiwi_ks" in tables()
@@ -831,6 +832,8 @@ def t_netlocked():
           and ks.network_mode() == "full")
     cfg["developer_mode"], cfg["deadman_sec"] = True, 30
     ks._deadman_expired()
+    check("...and the person's own VPN is not on offer", "set by your network" in
+          raised(ks.request_mode, "own") and ks.network_mode() == "full")
     check("...the deadman does not disarm it", cfg["armed"] and "kiwi_ks" in tables()
           and any("not disarming" in line for line in LOG))
 
@@ -853,6 +856,125 @@ def t_netlocked():
     ks3.follow_policy()
     check("unlocked: the same pick is allowed", not raised(ks3.request_mode, "network")
           and ks3.network_mode() == "network")
+
+
+def t_netown():
+    """A network's file adds its modes; unless it locks the computer, the
+    person's own VPN, nodes and DNS stay, as `own`."""
+    peer = Peer()
+    try:
+        real = lan(peer)
+        net_world()
+        FAKE["all"].append("own-wg:wireguard")
+        FAKE["show"][("wireguard.peers", "own-wg")] = \
+            "wireguard.peers:KEY= allowed-ips=0.0.0.0/0 endpoint=198.51.100.7:51820"
+        mine = {"name": "m1", "ip": "10.9.0.2", "mac": real, "dns": "10.9.0.2"}
+        cfg, ks = fresh(vpn="own-wg", trusted_node="m1")
+        cfg["nodes"] = [mine]
+        cfg.save()
+        net_file()                         # the file's gateway: same address, MACs it does not have
+        ks.load_policy()
+        ks.follow_policy()
+        svc = ksd.Service.__new__(ksd.Service)
+        svc.cfg, svc.ks, svc.conn = cfg, ks, None
+        V = ksd.GLib.Variant
+        check("full: the network's gateways, not the person's node "
+              "(m1 answers on this LAN, the file lists other MACs)",
+              ks.status["state"] == "blocking" and ks.status["node"] == "", str(ks.status))
+        refused = [k for k, v in (("vpn", "own-wg"), ("mode", "full"), ("trusted_node", "m1"),
+                                  ("auto_node", "0"), ("dns_mode", "tunnel"), ("dns_custom", "9.9.9.9"),
+                                  ("dns_dot", "0"), ("dns_search", "~lan"))
+                   if raised(svc._dispatch, "SetPending", V("(ss)", (k, v)))]
+        check("unlocked: every one of the person's own settings can be staged", not refused, str(refused))
+        svc._dispatch("Revert", None)
+
+        FAKE["active"] = ["kiwi-home:wireguard:"]      # the network's connection is up
+        FAKE["calls"].clear()
+        ks.request_mode("own")
+        st = ks.status
+        check("own: the kill switch as without a network — the person's VPN and node",
+              st["network_mode"] == "own" and st["mode"] == "full" and st["vpn"] == "own-wg"
+              and st["state"] == "trusted-node" and st["node"] == "m1"
+              and st["detail"].startswith("trusted node m1") and st["network"] == "home", str(st))
+        check("...the network's connection is brought down once, and does not start by itself",
+              len(nm("down")) == 1 and NM["kiwi-home"]["connection.autoconnect"] == "no"
+              and named_only())
+        got = probe(peer, [("internet", socket.AF_INET, "203.0.113.9")])
+        check("...traffic goes to the person's node", "internet" in got, str(got))
+
+        FAKE["active"] = []
+        for k, v in (("trusted_node", ""), ("dns_mode", "custom"), ("dns_custom", "9.9.9.9")):
+            svc._dispatch("SetPending", V("(ss)", (k, v)))
+        FAKE["calls"].clear()
+        svc._dispatch("Apply", None)
+        out = chain("output")
+        check("own: the person's own VPN's server is the one permitted, the network's is not",
+              "198.51.100.7 udp dport 51820" in out and "10.9.0.2 udp dport 51820" not in out, out)
+        check("...the person's own DNS choice is used (a resolver they chose)",
+              'ip daddr 9.9.9.9 udp dport 53 accept comment "resolver"' in out
+              and ks.status["dns_path"] == "custom" and resolvectl("dns", "lan0", "9.9.9.9"),
+              f"{ks.status['dns_path']} {out}")
+        got = probe(peer, [("network-endpoint", socket.AF_INET, "10.9.0.2")])
+        check("...and nothing reaches the network's server in own", not got, str(got))
+        check("...blocking until own-wg is up, as without a network",
+              ks.status["state"] == "blocking" and ks.status["vpn"] == "own-wg", str(ks.status))
+
+        FAKE["calls"].clear()
+        ks.conn._asked_up = 0.0     # the first full, a second ago, asked already: rate limit
+        ks.request_mode("full")
+        out = chain("output")
+        check("own → full: the network's server again, not the person's",
+              "10.9.0.2 udp dport 51820" in out and "198.51.100.7" not in out
+              and ks.status["vpn"] == "kiwi-home" and ks.status["network_mode"] == "full", out)
+        check("...the network's connection may start by itself again and is asked up",
+              NM["kiwi-home"]["connection.autoconnect"] == "yes" and len(nm("up")) == 1)
+        check("...and the person's settings are still theirs, for the next own",
+              cfg["dns_mode"] == "custom" and cfg["dns_custom"] == "9.9.9.9" and cfg["vpn"] == "own-wg")
+
+        net_file(gateways=[dict(POLICY["gateways"][0], macs=[real])])
+        ks.load_policy()
+        ks.follow_policy()
+        check("full with the file's gateway on this LAN: it stands in", ks.status["state"] == "trusted-node"
+              and ks.status["node"] == "home gateway", str(ks.status))
+        ks.request_mode("own")
+        check("...but not in own: there only the person's nodes count (none now)",
+              ks.status["state"] == "blocking" and ks.status["node"] == "", str(ks.status))
+        ks.request_mode("network")
+        check("own → network → own round trip: network is the network's",
+              ks.status["network_mode"] == "network" and ks.status["state"] == "dns-only")
+        svc._dispatch("Arm", V("(s)", ("other-vpn",)))
+        check("Arm(<a connection of yours>) is what it always was: own, protecting it",
+              ks.network_mode() == "own" and cfg["vpn"] == "other-vpn"
+              and ks.status["vpn"] == "other-vpn", str(ks.status))
+
+        net_file(modes=["full", "network"])           # the file offers no off
+        ks.load_policy()
+        ks.follow_policy()
+        check("off stays the person's even when the file does not list it",
+              not raised(ks.request_mode, "off") and ks.network_mode() == "off"
+              and not cfg["armed"] and "kiwi_ks" not in tables())
+        svc._dispatch("Arm", V("(s)", ("",)))
+        check("...and Arm('') from off is the network's default", ks.network_mode() == "full")
+        ks.request_mode("own")
+        cfg2 = ksd.Config()
+        ks2 = ksd.KillSwitch(cfg2, None)
+        ks2._notify = lambda: None
+        ks2.load_policy()
+        ks2.follow_policy()
+        check("own is kept across a restart", ks2.network_mode() == "own" and cfg2["armed"]
+              and ks2.status["vpn"] == "other-vpn")
+
+        # bug seen on the test box: disarmed, file removed, status kept the network's vpn
+        ks.request_mode("off")
+        check("off: the status names the network's connection", ks.status["vpn"] == "kiwi-home")
+        net_gone()
+        ks.load_policy()
+        ks.follow_policy()
+        check("the file goes while off: the status names the person's connection at once",
+              ks.status["vpn"] == "other-vpn" and ks.status["network"] == ""
+              and ks.status["mode"] == "full", str(ks.status))
+    finally:
+        peer.close()
 
 
 def t_netfallback():
@@ -887,13 +1009,14 @@ def t_netfallback():
     why = raised(ks2.request_mode, "network")
     check("a mode the file does not list cannot be picked", "does not allow network" in why
           and "allowed: full, off" in why, why)
-    check("...and neither can a draft's word", "must be one of full, network, off"
+    check("...and neither can a draft's word", "must be one of full, network, own, off"
           in raised(ks2.request_mode, "split"))
     net_file(modes=["off"], default="off")
     ks2.load_policy()
     ks2.follow_policy()
-    check("Arm on a network that allows only off says so",
-          "only off" in raised(ks2.arm_network, ""))
+    ks2.arm_network("")
+    check("Arm on a network that offers no mode of its own: your own VPN, as without one",
+          ks2.network_mode() == "own" and cfg2["armed"])
 
 
 def t_netdbus():
@@ -958,7 +1081,7 @@ def t_netdbus():
         check("unlocked: SetMode works", rc == 0 and "'network_mode': <'network'>" in out
               and "'state': <'dns-only'>" in out, out)
         rc, out = call("SetMode", "split")
-        check("a draft's word is refused", rc != 0 and "must be one of full, network, off" in out, out)
+        check("a draft's word is refused", rc != 0 and "must be one of full, network, own, off" in out, out)
         check("Disarm is off", call("Disarm")[0] == 0
               and "'network_mode': <'off'>" in call("GetStatus")[1] and "kiwi_ks" not in tables())
         check("Arm('') is the network's default again", call("Arm", "")[0] == 0
@@ -989,7 +1112,8 @@ def t_ext():
         return
     net_world()
     net_file(locked=True, modes=["full", "network", "off"])
-    child = subprocess.Popen([sys.executable, "-B", __file__, "_serve", "fast"])
+    child = subprocess.Popen([sys.executable, "-B", __file__, "_serve", "fast"],
+                             env=dict(os.environ, LAB_VPNS="own-wg:wireguard,kiwi-home:wireguard"))
     try:
         for _ in range(50):
             if subprocess.run(["gdbus", "call", "--session", "-d", ksd.BUS_NAME, "-o", ksd.OBJ_PATH,
@@ -1691,6 +1815,8 @@ def serve(fast=False):
     from gi.repository import GLib, Gio
     ksd.BUS_TYPE = Gio.BusType.SESSION
     ksd.log = lambda m: None
+    if os.environ.get("LAB_VPNS"):            # the person's own connections
+        FAKE["all"] = os.environ["LAB_VPNS"].split(",")
     if fast:
         # a file change has to reach the daemon even where inotify does not
         # work (a user namespace may have none to spare): tick every second
@@ -1706,7 +1832,7 @@ GROUPS = {"validate": t_validate, "rulesets": t_rulesets, "failclosed": t_failcl
           "monitor": t_monitor, "dbus": t_dbus,
           "netfile": t_netfile, "netabsent": t_netabsent, "netfull": t_netfull,
           "netgateway": t_netgateway, "netnetwork": t_netnetwork, "netoff": t_netoff, "netbad": t_netbad, "netlocked": t_netlocked,
-          "netfallback": t_netfallback, "netdbus": t_netdbus, "ext": t_ext}
+          "netown": t_netown, "netfallback": t_netfallback, "netdbus": t_netdbus, "ext": t_ext}
 
 if __name__ == "__main__":
     which = sys.argv[1] if len(sys.argv) > 1 else ""

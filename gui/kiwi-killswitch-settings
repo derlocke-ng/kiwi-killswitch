@@ -103,8 +103,17 @@ NET_MODES = {
              "Nothing leaves outside {vpn}{gw}. Every name is asked of {net}."),
     "network": ("Only the network (and its DNS)",
                 "{net} through {vpn}, every name asked of {net}, the Internet direct."),
+    "own": ("Your own VPN",
+            "The connection you tick below, with your own settings, as without a network."),
     "off": ("Off", "Normal networking, {vpn} down."),
 }
+
+# The connection list's explanation, without a network and beside one.
+VPN_ALONE = ("Tick the connection this kill switch protects. One at a time — any "
+             "other tunnel you start cannot reach its server while armed. You "
+             "connect and disconnect them yourself in GNOME Settings.")
+VPN_BESIDE = ("Your own connections, used in “Your own VPN” with your own "
+              "settings. Ticking one stages it; Apply, or pick “Your own VPN” above.")
 
 HARDENING_DETAIL = [
     ("standard", "Standard", "security-medium-symbolic",
@@ -365,13 +374,10 @@ class Window(Adw.ApplicationWindow):
         # The connection list is the point of the application, so it is here on
         # the front page rather than behind a navigation row.
         self.vpn_group = Adw.PreferencesGroup(
-            title="Protected connection",
-            description="Tick the connection this kill switch protects. One at "
-                        "a time — any other tunnel you start cannot reach its "
-                        "server while armed. You connect and disconnect them "
-                        "yourself in GNOME Settings.")
-        # On a Kiwi network this takes the connection list's place: the
-        # network names the connection, the person picks among its modes.
+            title="Protected connection", description=VPN_ALONE)
+        # On a Kiwi network this comes first: the network's modes, and the
+        # person's own setup beside them (unless the network locks the
+        # computer, then only the network's).
         self.net_group = Adw.PreferencesGroup(visible=False)
 
         nav = Adw.PreferencesGroup(title="Settings")
@@ -432,7 +438,8 @@ class Window(Adw.ApplicationWindow):
         current = self._val("vpn")
         # only while the TUNNEL is the exit — on a trusted node the selected
         # connection is not what is protecting anything
-        protecting = self._state(self._status) == "protected"
+        protecting = (self._state(self._status) == "protected"
+                      and str(self._status.get("network_mode") or "own") == "own")
 
         if not vpns:
             row = Adw.ActionRow(
@@ -498,10 +505,11 @@ class Window(Adw.ApplicationWindow):
 
     # ---------------- a Kiwi network ----------------
     def _rebuild_net_group(self, st):
-        """One row per mode the network allows this computer, the one in
-        force ticked. A radio group this time: on a network there is always
-        exactly one mode, "off" included. Locked, the rows are shown and
-        cannot be changed — the network's file decides."""
+        """One row per mode, the one in force ticked: the network's modes and,
+        unless the network locks this computer, "Your own VPN" and "Off" — a
+        network adds its modes, it takes none away. A radio group this time:
+        there is always exactly one mode. Locked, only the file's modes are
+        shown and none can be changed."""
         for row in self._net_rows:
             self.net_group.remove(row)
         self._net_rows = []
@@ -515,8 +523,14 @@ class Window(Adw.ApplicationWindow):
         self.net_group.set_description(
             "Set by your network." if locked else "How this computer uses this network.")
         first = None
-        for mode in str(st.get("network_modes") or "").split():
+        modes = str(st.get("network_modes") or "").split()
+        if not locked:
+            modes = [m for m in modes if m != "off"] + ["own", "off"]
+        own_vpn = str(self._cfg.get("vpn") or "")
+        for mode in modes:
             title, what = NET_MODES.get(mode, (mode, ""))
+            if mode == "own" and own_vpn:
+                what = f"{own_vpn}, with your own settings, as without a network."
             row = Adw.ActionRow(title=esc(title),
                                 subtitle=esc(what.format(net=net, vpn=vpn, gw=gw)))
             chk = Gtk.CheckButton(valign=Gtk.Align.CENTER)
@@ -627,16 +641,17 @@ class Window(Adw.ApplicationWindow):
                            f"{core}  ·  DNS {dns}"
                            f"  ·  {st.get('hardening', '?')} hardening")
 
-        # On a network: its modes instead of the connection list, and no pages
-        # for what the network decides (the protected connection, trusted
-        # nodes, DNS).
-        self.vpn_group.set_visible(not net)
+        # On a network: its modes on top. Your own connections and the pages
+        # for your own setup stay, unless the network locks this computer —
+        # then the network decides the connection, the nodes and DNS.
+        self.vpn_group.set_visible(not locked)
+        self.vpn_group.set_description(VPN_BESIDE if net else VPN_ALONE)
         self.net_group.set_visible(bool(net))
         for title in ("DNS", "Mode and trusted node", "kiwi-nodes"):
-            self._nav_rows[title].set_visible(not net)
+            self._nav_rows[title].set_visible(not locked)
         if net:
             self._rebuild_net_group(st)
-        else:
+        if not locked:
             self._rebuild_vpn_list()
 
         conflicts = str(st.get("conflicts") or "")
