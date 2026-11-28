@@ -98,6 +98,19 @@ kiwi-killswitch disarm
 Settings are **staged** until you apply. `kiwi-killswitch pending` shows what is queued,
 `revert` discards it. Turn staging off with `set instant_apply 1` if you prefer.
 
+### A VPN that carries only some networks
+
+A work VPN often carries only the company's networks and names, and the rest of your
+traffic should go out directly. For such a connection turn on **Only its networks**
+(the switch under it in Quick Settings, or `kiwi-killswitch split on <name>`). Then the
+kill switch sends its networks only through it (they are blocked, not sent onto the
+LAN, while it is down), sends only its DNS domains to its resolver, and leaves
+everything else as it is. This is not a kill switch, and it is never shown as one.
+The kill switch reads which networks and domains the connection carries; it never
+changes the connection. You can name them yourself with `kiwi-killswitch split subnets`
+and `split domains`. Without the switch, such a VPN is protected as a full kill switch:
+everything else is blocked, and the status says so.
+
 ### Before you arm on a machine you reach over SSH
 
 Arming pins the established-connections rule to the exit interface, so a session from a

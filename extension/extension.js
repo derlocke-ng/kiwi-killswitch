@@ -120,7 +120,7 @@ class KillSwitchToggle extends QuickSettings.QuickMenuToggle {
         const locked = Boolean(st.network_locked);
         const mode = String(st.network_mode || '');
         const own = locked ? [] : vpns.filter(([name]) => name !== st.network_vpn);
-        if (this._same(['net', st.network, modes, mode, locked, own, st.vpn]))
+        if (this._same(['net', st.network, modes, mode, locked, own, st.vpn, st.split]))
             return;
         this.menu.setHeader('network-vpn-symbolic', _('Kiwi Kill Switch'), '');
         this._vpns.removeAll();
@@ -159,14 +159,26 @@ class KillSwitchToggle extends QuickSettings.QuickMenuToggle {
             return;
         }
         for (const [name, _type, active] of own) {
-            pick(active === 'yes' ? `${name}  ✓` : name, 'Arm', name,
-                mode === 'own' && st.vpn === name);
+            const on = mode === 'own' && st.vpn === name;
+            pick(active === 'yes' ? `${name}  ✓` : name, 'Arm', name, on);
+            if (on)
+                this._addSplitSwitch(name, Boolean(st.split));
         }
         pick(_('Off'), 'SetMode', 'off', mode === 'off');
     }
 
-    _buildVpnList(vpns, current) {
-        if (this._same([vpns, current]))
+    // "Only its networks" under the connection you picked: its networks
+    // through it, the Internet direct, its domains to its resolver. Your
+    // connection itself is not changed; the daemon only reads what it routes.
+    _addSplitSwitch(name, on) {
+        const only = new PopupMenu.PopupSwitchMenuItem(_('Only its networks'), on);
+        only.connect('toggled', (_item, state) => this._act('WriteSplit',
+            new GLib.Variant('(a{ss})', [{vpn: name, split: state ? '1' : '0'}])));
+        this._vpns.addMenuItem(only);
+    }
+
+    _buildVpnList(vpns, current, split = false) {
+        if (this._same([vpns, current, split]))
             return;
         this.menu.setHeader('network-vpn-symbolic', _('Kiwi Kill Switch'), '');
         this._vpns.removeAll();
@@ -187,6 +199,8 @@ class KillSwitchToggle extends QuickSettings.QuickMenuToggle {
             item.setOrnament(name === current
                 ? PopupMenu.Ornament.DOT : PopupMenu.Ornament.NONE);
             this._vpns.addMenuItem(item);
+            if (name === current)
+                this._addSplitSwitch(name, split);
         }
     }
 
@@ -209,7 +223,7 @@ class KillSwitchToggle extends QuickSettings.QuickMenuToggle {
         this._busy = true;
         this.reactive = false;
         this.subtitle = method === 'Disarm' ? _('Turning off…')
-            : method === 'SetMode' ? _('Switching…') : _('Arming…');
+            : method === 'Arm' ? _('Arming…') : _('Switching…');
         try {
             await call(method, params, null, this._cancellable);
         } catch (e) {
@@ -266,7 +280,7 @@ class KillSwitchToggle extends QuickSettings.QuickMenuToggle {
         if (st.network)
             this._buildModeList(st, vpns);
         else
-            this._buildVpnList(vpns, st.vpn || '');
+            this._buildVpnList(vpns, st.vpn || '', Boolean(st.split));
 
         let sub;
         switch (state) {
@@ -299,6 +313,8 @@ class KillSwitchToggle extends QuickSettings.QuickMenuToggle {
             this.iconName = 'changes-allow-symbolic';
             if (st.network_mode === 'network')
                 sub = _('Only %s — internet direct').replace('%s', st.network);
+            else if (st.mode === 'split')
+                sub = _('Only %s’s networks — internet direct').replace('%s', st.vpn);
             else
                 sub = _('DNS only — not protected');
             break;

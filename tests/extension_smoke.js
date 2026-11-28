@@ -103,8 +103,21 @@ async function main() {
     await until(() => idle() && item('own-wg')?.ornament === DOT);
     check('your own connection: picking it protects it with your own settings, as before',
         item('own-wg').ornament === DOT && items()[0].ornament !== DOT && toggle.checked, labels());
-    check('...and the network\'s switch goes, it is not the pick',
-        labels() === JSON.stringify(['home (Kiwi network)', 'own-wg', 'Off']), labels());
+    check('...the network\'s switch goes, and your connection gets its own: Only its networks',
+        labels() === JSON.stringify(['home (Kiwi network)', 'own-wg', 'Only its networks', 'Off'])
+        && item('Only its networks').state === false, labels());
+
+    item('Only its networks').toggle();
+    await until(() => idle() && item('Only its networks')?.state === true
+        && toggle.subtitle === 'Only own-wg’s networks — internet direct');
+    check('Only its networks on: the Internet direct, said so, open padlock',
+        toggle.subtitle === 'Only own-wg’s networks — internet direct'
+        && toggle.iconName === 'changes-allow-symbolic', toggle.subtitle);
+    item('Only its networks').toggle();
+    await until(() => idle() && item('Only its networks')?.state === false
+        && toggle.subtitle !== 'Switching…');
+    check('...and off again: the kill switch for own-wg', toggle.iconName !== 'changes-allow-symbolic',
+        toggle.subtitle);
 
     item('Off').activate();
     await until(() => idle() && toggle.subtitle === 'Off' && !toggle.checked);

@@ -305,7 +305,12 @@ def tunnel_up(default=False):
     sh("ip", "addr", "add", "10.99.0.7/16", "dev", "kiwi-home")
     sh("ip", "link", "set", "kiwi-home", "up")
     if default:
-        sh("ip", "route", "add", "default", "dev", "kiwi-home", "metric", "5")
+        # a full tunnel's way of taking everything (OpenVPN's def1): two /1
+        # routes beat the LAN's default. A second default at a worse metric
+        # does not — the kernel would still use the LAN, which the status
+        # now (rightly) reports as "does not carry everything"
+        sh("ip", "route", "add", "0.0.0.0/1", "dev", "kiwi-home")
+        sh("ip", "route", "add", "128.0.0.0/1", "dev", "kiwi-home")
     FAKE["active"] = ["kiwi-home:wireguard:kiwi-home"]
     FAKE["show"][("IP4.ADDRESS,IP6.ADDRESS,IP4.GATEWAY", "kiwi-home")] = \
         "IP4.ADDRESS[1]:10.99.0.7/16"
@@ -1187,6 +1192,151 @@ def t_netsettings():
         peer.close()
 
 
+def t_ownsplit():
+    """The person's own VPN with "Only its networks": its networks through it,
+    the Internet direct, its domains to its resolver — the connection itself
+    never changed. Without a network, in `own`, and refused when locked."""
+    peer = Peer()
+    V = ksd.GLib.Variant
+
+    def corp_world():
+        FAKE["active"] = ["corp:wireguard:corp"]
+        for name in ("corp:wireguard", "privacy:wireguard"):
+            if name not in FAKE["all"]:
+                FAKE["all"].append(name)
+        FAKE["show"].update({
+            ("IP4.ADDRESS,IP6.ADDRESS,IP4.GATEWAY", "corp"): "IP4.ADDRESS[1]:10.50.0.2/16",
+            ("wireguard.peers", "corp"):
+                "wireguard.peers:K= allowed-ips=10.50.0.0/16;10.51.0.0/16 endpoint=10.9.0.2:51820",
+            ("IP4.DNS,IP6.DNS", "corp"): "IP4.DNS[1]:10.50.0.53",
+            ("ipv4.dns-search,ipv6.dns-search,IP4.DOMAIN,IP6.DOMAIN", "corp"):
+                "ipv4.dns-search:~corp\nipv6.dns-search:\nIP4.DOMAIN[1]:corp.example"})
+
+    def corp_up():
+        sh("ip", "link", "set", "corp", "up")
+        sh("ip", "route", "add", "10.51.0.0/16", "dev", "corp")
+        FAKE["active"] = ["corp:wireguard:corp"]
+
+    def corp_down():
+        sh("ip", "link", "set", "corp", "down")
+        FAKE["active"] = []
+
+    try:
+        lan(peer)
+        peer.run("ip", "addr", "add", "10.51.0.9/32", "dev", "peer0")    # corp's, if it leaked
+        sh("ip", "link", "add", "corp", "type", "wireguard")
+        sh("ip", "addr", "add", "10.50.0.2/16", "dev", "corp")
+        corp_up()
+        FAKE["all"], FAKE["show"] = [], {}
+        corp_world()
+        cfg, ks = fresh(vpn="corp")
+        svc = ksd.Service.__new__(ksd.Service)
+        svc.cfg, svc.ks, svc.conn = cfg, ks, None
+        ks.arm()
+        st = ks.status
+        check("the kill switch with a VPN that carries only its networks says so, not 'protected'",
+              st["state"] == "blocking" and "carries only its own networks" in st["detail"]
+              and "Only its networks" in st["detail"] and not st["split"], str(st))
+        got = probe(peer, [("internet", socket.AF_INET, "203.0.113.9")])
+        check("...and the Internet is blocked, as it says", not got, str(got))
+
+        FAKE["calls"].clear()
+        svc._dispatch("WriteSplit", V("(a{ss})", ({"vpn": "corp", "split": "1"},)))
+        st = ks.status
+        check("Only its networks: not a kill switch, and not shown as one",
+              st["state"] == "dns-only" and st["mode"] == "split" and st["split"] is True
+              and "only corp's networks through it" in st["detail"], str(st))
+        check("...its networks from the connection: its peer's allowed-ips and its routes",
+              st["split_subnets"].split() == ["10.50.0.0/16", "10.51.0.0/16"], st["split_subnets"])
+        check("...its domains from the connection: saved and handed out",
+              st["split_domains"].split() == ["corp", "corp.example"], st["split_domains"])
+        got = probe(peer, [("internet", socket.AF_INET, "203.0.113.9")])
+        check("...the Internet goes direct", "internet" in got, str(got))
+        check("...only its domains to its resolver, on its link; the LAN's DNS untouched",
+              resolvectl("dns", "corp", "10.50.0.53") and resolvectl("domain", "corp", "~corp", "~corp.example")
+              and resolvectl("default-route", "corp", "no")
+              and not any(c[:2] == ["resolvectl", "default-route"] and c[2] != "corp"
+                          for c in FAKE["calls"]), str(FAKE["calls"]))
+        out = chain("output")
+        check("...its networks may leave only through it, and no lookup is held back",
+              'ip daddr 10.51.0.0/16 oifname != "corp"' in out and "dport 53 counter drop" not in out, out)
+        check("...the connection itself is never changed", not nm("modify") and not nm("up")
+              and not nm("down"))
+
+        corp_down()
+        ks.sync()
+        got = probe(peer, [("leak", socket.AF_INET, "10.51.0.9"), ("internet", socket.AF_INET, "203.0.113.9")])
+        check("corp down: its networks are blocked, not sent onto the LAN; the Internet still direct",
+              got == {"internet"} and "waiting for corp" in ks.status["detail"], str(got))
+        check("...its networks are still known from the saved connection",
+              ks.status["split_subnets"].split() == ["10.50.0.0/16", "10.51.0.0/16"])
+        corp_up()
+        ks.sync()
+
+        svc._dispatch("WriteSplit", V("(a{ss})", ({"vpn": "corp", "subnets": "10.52.0.0/16",
+                                                   "domains": "~Internal.Example."},)))
+        st, out = ks.status, chain("output")
+        check("networks and domains named by hand are used instead",
+              st["split_subnets"] == "10.52.0.0/16" and st["split_domains"] == "internal.example"
+              and "10.52.0.0/16" in out and "10.51.0.0/16" not in out, f"{st['split_subnets']} {out}")
+        svc._dispatch("WriteSplit", V("(a{ss})", ({"vpn": "corp", "subnets": "", "domains": ""},)))
+        check("...and emptied, the connection's own again",
+              ks.status["split_subnets"].split() == ["10.50.0.0/16", "10.51.0.0/16"])
+        rows = svc._dispatch("ListSplit", None).unpack()[0]
+        check("ListSplit names what is remembered",
+              rows == [{"vpn": "corp", "split": "1", "subnets": "", "domains": ""}], str(rows))
+
+        svc._dispatch("SetPending", V("(ss)", ("vpn", "privacy")))
+        svc._dispatch("Apply", None)
+        check("per connection: another of your connections is still a full kill switch",
+              ks.status["mode"] == "full" and ks.status["split"] is False
+              and ks.status["split_subnets"] == "", str(ks.status))
+        svc._dispatch("SetPending", V("(ss)", ("vpn", "corp")))
+        svc._dispatch("Apply", None)
+        check("...and back to corp, its choice is remembered", ks.status["mode"] == "split")
+
+        sh("ip", "route", "add", "0.0.0.0/1", "dev", "corp")
+        sh("ip", "route", "add", "128.0.0.0/1", "dev", "corp")
+        ks.sync()
+        check("a VPN that carries everything with “Only its networks” on: said plainly",
+              ks.status["state"] == "dns-only" and "carries everything" in ks.status["detail"],
+              ks.status["detail"])
+        sh("ip", "route", "del", "0.0.0.0/1", "dev", "corp")
+        sh("ip", "route", "del", "128.0.0.0/1", "dev", "corp")
+
+        for bad in ({"vpn": "corp", "subnets": "0.0.0.0/0"}, {"vpn": "corp", "domains": "bad domain;"},
+                    {"vpn": "--help", "split": "1"}, {"split": "1"}, {"vpn": "corp", "split": "maybe"}):
+            check(f"WriteSplit refuses {bad}", bool(raised(svc._dispatch, "WriteSplit", V("(a{ss})", (bad,)))))
+
+        # beside a Kiwi network: `own` is the person's setup, split included
+        net_world()
+        corp_world()
+        net_file()
+        ks.load_policy()
+        ks.request_mode("own")
+        check("own on a network: corp with only its networks, as without the network",
+              ks.status["network_mode"] == "own" and ks.status["mode"] == "split"
+              and ks.status["vpn"] == "corp", str(ks.status))
+        ks.request_mode("full")
+        check("...the network's full mode is the network's: corp's choice is kept, not used",
+              ks.status["mode"] == "full" and ks.status["split"] is True
+              and ks.status["split_subnets"] == "")
+        net_file(locked=True)
+        ks.load_policy()
+        ks.follow_policy()
+        why = raised(svc._dispatch, "WriteSplit", V("(a{ss})", ({"vpn": "corp", "split": "0"},)))
+        check("locked: refused — no own VPN on a managed computer", "set by your network" in why, why)
+        net_gone()
+        ks.load_policy()
+        ks.follow_policy()
+        ks.disarm()
+        check("disarmed: the choice is still shown for your connection, nothing in effect",
+              ks.status["split"] is True and ks.status["split_subnets"] == "",
+              f"{ks.status['split']} {ks.status['split_subnets']!r} vpn={cfg['vpn']} {cfg['split']}")
+    finally:
+        peer.close()
+
+
 def t_netfallback():
     net_world()
     cfg, ks = on_network()
@@ -1282,6 +1432,9 @@ def t_netdbus():
         rc, out, err = cli("disarm")
         check("CLI disarm on a locked computer: refused", rc == 1 and "set by your network" in err,
               f"{rc} {err}")
+        rc, out, err = cli("split", "on", "corp")
+        check("CLI split on a locked computer: refused (no own VPN there)",
+              rc == 1 and "set by your network" in err, f"{rc} {err}")
         net_file(locked=False, modes=["full", "network", "off"])
         out = until(lambda o: "'network_locked': <false>" in o)
         check("a new network.json reaches the running daemon by itself",
@@ -1304,6 +1457,20 @@ def t_netdbus():
               and "kiwi-killswitch arm <name>" in out and "kiwi-killswitch mode off" in out, out + err)
         rc, out, err = cli("mode", "off")
         check("CLI mode off works", rc == 0 and "now:     off" in out, f"{rc} {out} {err}")
+        rc, out, err = cli("split", "on", "it's corp")
+        check("CLI split on <connection>: stored, a name with a quote included",
+              rc == 0 and "it's corp: only its networks on" in out, f"{rc} {out} {err}")
+        cli("split", "domains", "~corp.example", "it's corp")
+        rc, out, err = cli("split")
+        check("CLI split lists it",
+              rc == 0 and "vpn=it's corp  only its networks" in out and "domains=corp.example" in out,
+              out + err)
+        rc, out, err = cli("split", "subnets", "0.0.0.0/0", "it's corp")
+        check("CLI split refuses the whole Internet as its networks", rc == 1 and "whole Internet" in err,
+              err)
+        cli("split", "forget", "it's corp")
+        rc, out, err = cli("split")
+        check("CLI split forget: nothing left", "none of your connections" in out, out)
         net_gone()
         out = until(lambda o: "'network': <''>" in o)
         check("the file goes: the daemon is on its own settings again", "'network': <''>" in out
@@ -1314,8 +1481,8 @@ def t_netdbus():
         rc, out, err = cli("mode")
         check("...CLI mode says so", rc == 1 and "not on a Kiwi network" in err, err)
         rc, out = subprocess.getstatusoutput(
-            f"gdbus introspect --session -d {dest} -o {obj} | grep -c 'SetMode('")
-        check("introspection lists SetMode", out.strip() == "1", out)
+            f"gdbus introspect --session -d {dest} -o {obj} | grep -cE '(SetMode|WriteSplit|ListSplit)\\('")
+        check("introspection lists SetMode, WriteSplit, ListSplit", out.strip() == "3", out)
     finally:
         child.kill()
 
@@ -2048,7 +2215,8 @@ GROUPS = {"validate": t_validate, "rulesets": t_rulesets, "failclosed": t_failcl
           "monitor": t_monitor, "dbus": t_dbus,
           "netfile": t_netfile, "netabsent": t_netabsent, "netfull": t_netfull,
           "netgateway": t_netgateway, "netnetwork": t_netnetwork, "netoff": t_netoff, "netbad": t_netbad, "netlocked": t_netlocked,
-          "netown": t_netown, "netsettings": t_netsettings, "netfallback": t_netfallback, "netdbus": t_netdbus, "ext": t_ext}
+          "netown": t_netown, "netsettings": t_netsettings, "ownsplit": t_ownsplit,
+          "netfallback": t_netfallback, "netdbus": t_netdbus, "ext": t_ext}
 
 if __name__ == "__main__":
     which = sys.argv[1] if len(sys.argv) > 1 else ""

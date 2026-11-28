@@ -139,6 +139,12 @@ netsettings` checks every cell of this table.
 | `developer_mode`, `deadman_sec` | the auto-disarm after arming | applies, also when you pick a mode from Off | applies, also when you pick a mode from Off | refused, and the timer never turns a locked computer off |
 | `doh_servers`, `doh_path` | looking up a VPN server's name while everything is blocked | applies, for the network's server | nothing is blocked in this mode | applies |
 
+**Only its networks**, for one of your own connections, is not one of the
+settings above but a choice per connection (`kiwi-killswitch split on <name>`,
+or the switch under the connection in Quick Settings). It applies without a
+file and in `own`; in `full` and `network` it is kept but not used, because the
+network's own connection is in use; on a locked computer it is refused.
+
 ## A locked computer
 
 With `"locked": true` the computer always uses the file's `default`. In Quick

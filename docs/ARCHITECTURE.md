@@ -216,6 +216,36 @@ NetworkManager reporting it active while **no `tun0` was ever created** — its
 handshake to `204.13.164.252` was dropped. The exit never moved, and status
 reported `conflicts = riseup-ovpn`.
 
+### A VPN that carries only some networks
+
+A connection set up to carry only its own networks (never-default, with routes
+or narrow AllowedIPs) was protected like a full tunnel: the exit was its
+tunnel, but the kernel sent everything else to the LAN, where the drop policy
+took it. So the Internet was blocked — fail-closed, but reported as "protected
+via corp". The status now compares the exit with where the kernel really sends
+general traffic (`ip route get`, the same question the exit choice asks) and
+says "blocking — corp carries only its own networks".
+
+For such a connection the person can turn on **Only its networks**, a choice
+stored per connection (`split` in `config.json`, `WriteSplit`/`ListSplit` on
+the bus). It uses the shape of a network's `network` mode: `policy accept`, its
+networks dropped on every interface but its tunnel (so they are blocked, not
+sent onto a foreign LAN, while it is down), the person's bypass and management
+networks accepted first, the same rules for forwarded traffic with `strict`.
+Unlike `network` mode it does not force DNS: only its domains go to its
+resolver, on its link, as routing domains; every other name is looked up as
+before.
+
+Its networks and domains are **read** from the connection, never written to it
+— the one-VPN rule above stands. The networks are its saved routes and its
+WireGuard peers' allowed-ips (known while it is down), plus whatever the
+kernel routes into its tunnel now (routes OpenVPN pushes). Default routes are
+not "its networks"; a peer allowing everything carries only what is routed to
+it. The domains are its saved and handed-out search and routing domains. The
+person can name either by hand. If the connection does carry everything after
+all, the status says that the Internet goes through it — and directly if it
+drops.
+
 ## Knowing what is actually alive
 
 Three independent sources, because each one misses something:

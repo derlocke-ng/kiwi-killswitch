@@ -39,6 +39,13 @@ version in kiwi.manifest.
   management networks, LAN access and hardening also in `network` mode, and
   the deadman also when you pick a mode from Off. `docs/network.md` has the
   table of which setting applies where.
+- **Only its networks.** For your own VPN that carries only some networks (a
+  work VPN), a switch per connection: its networks only through it, its DNS
+  domains to its resolver, everything else direct. The kill switch reads what
+  the connection carries and never changes it. `kiwi-killswitch split`.
+- **The status tells the truth about such a VPN without the switch**: it
+  used to say "protected via …" while everything but the VPN's networks was
+  blocked; it now says "blocking" and why.
 - `uninstall --purge` keeps `network.json`: it belongs to the network.
 - `tests/hw-network.sh` checks every mode on a real test machine by itself,
   with a safety net and a clean-up.
