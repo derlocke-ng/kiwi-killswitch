@@ -15,7 +15,7 @@ CONFIG = {"vpn": "wg-home", "mode": "full", "trusted_node": "", "auto_node": "0"
 
 
 class FakeDaemon:
-    def __init__(self, status, config=None, pending=None, vpns=None, nodes=None):
+    def __init__(self, status, config=None, pending=None, vpns=None, nodes=None, splits=None):
         self._status = dict({"armed": True, "enforcing": True, "mode": "full",
                              "exit_iface": "", "vpn": "wg-home", "dns_path": "tunnel",
                              "hardening": "strict", "node": "", "conflicts": "",
@@ -26,6 +26,7 @@ class FakeDaemon:
                                                     ("work-ovpn", "vpn", "no")]
         self._nodes = nodes if nodes is not None else [
             {"name": "m1", "ip": "192.168.50.1", "mac": "", "dns": "192.168.50.1"}]
+        self._splits = splits or []         # ListSplit: [{vpn, split, subnets, domains}]
         self.calls = []                     # (method, args) of every action asked for
 
     def status(self):
@@ -42,6 +43,9 @@ class FakeDaemon:
 
     def list_nodes(self):
         return list(self._nodes)
+
+    def list_split(self):
+        return [dict(e) for e in self._splits]
 
     def watch(self, cb):
         return None

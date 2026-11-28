@@ -50,9 +50,10 @@ version in kiwi.manifest.
   header bar with Refresh, Preferences (the app's icon, the window size) and
   the menu (Help, About); the window remembers its size. The front page has
   the same one list as Quick Settings: the network with its "Only the
-  network" switch and its settings (read only), your own connections, "No
-  VPN (a trusted node only)" when a trusted node can stand in, and Off. A
-  tick acts at once. The settings pages are grouped by where they apply, and
+  network" switch and its settings (read only), your own connections (each
+  opens to "Only its networks", with its networks and domains), "No VPN (a
+  trusted node only)" when a trusted node can stand in, and Off. A tick acts
+  at once. The settings pages are grouped by where they apply, and
   a line on top of a group says what does not apply with the entry ticked
   now, by the table in `docs/network.md`. Every setting the daemon has is in
   the app; the Paranoid deadline (`hardening_confirm_sec`) is new there.

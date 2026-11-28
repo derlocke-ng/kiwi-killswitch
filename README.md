@@ -103,7 +103,7 @@ Settings are **staged** until you apply. `kiwi-killswitch pending` shows what is
 
 A work VPN often carries only the company's networks and names, and the rest of your
 traffic should go out directly. For such a connection turn on **Only its networks**
-(the switch under it in Quick Settings, or `kiwi-killswitch split on <name>`). Then the
+(the switch under it in Quick Settings and in the app, or `kiwi-killswitch split on <name>`). Then the
 kill switch sends its networks only through it (they are blocked, not sent onto the
 LAN, while it is down), sends only its DNS domains to its resolver, and leaves
 everything else as it is. This is not a kill switch, and it is never shown as one.

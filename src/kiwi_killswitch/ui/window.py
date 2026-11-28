@@ -95,6 +95,8 @@ class Window(Pages, Adw.ApplicationWindow):
         self._pend: dict = {}
         self._vpns: list = []
         self._nodes: list = []
+        self._splits: dict = {}  # "Only its networks", per own connection
+        self._expanded: dict = {}  # which own connections are open in the list
         self._settings: dict[str, Setting] = {}
         self._notes: list = []  # (note row, keys) — what a group's settings do now
         self._list_rows: list = []
@@ -102,6 +104,7 @@ class Window(Pages, Adw.ApplicationWindow):
         self._entry_rows: list = []  # (entry, row, check) of the connection list
         self._nav_rows: dict = {}
         self.only_net = None  # the switch under a Kiwi network's entry
+        self._split_widgets: dict = {}
 
         _add_css(self.get_display())
 
@@ -382,7 +385,7 @@ class Window(Pages, Adw.ApplicationWindow):
         only when what it shows changed, so hover and focus survive the
         daemon's frequent Changed signals."""
         st = self._st
-        items = view.entries(st, self._cfg, self._pend, self._vpns, self._nodes)
+        items = view.entries(st, self._cfg, self._pend, self._vpns, self._nodes, self._splits)
         only = view.only_network(st) if view.net_of(st) else None
         key = repr((items, only))
         if key == self._list_key:
@@ -391,6 +394,7 @@ class Window(Pages, Adw.ApplicationWindow):
         for row in self._list_rows:
             self.list_group.remove(row)
         self._list_rows, self._entry_rows = [], []
+        self._split_widgets = {}  # own connection: (switch, networks, domains)
         self.only_net = None
         net = view.net_of(st)
         if view.is_locked(st):
@@ -406,7 +410,11 @@ class Window(Pages, Adw.ApplicationWindow):
         leader = self._radio_leader = Gtk.CheckButton()  # kept: a group needs it alive
         for item in items:
             sub = item["subtitle"] + (f"  •  {view.STAGED}" if item["staged"] else "")
-            row = Adw.ActionRow(title=esc(item["title"]), subtitle=esc(sub))
+            own = item["kind"] == "vpn"
+            # your own connection opens to show "Only its networks"
+            row = (Adw.ExpanderRow if own else Adw.ActionRow)(
+                title=esc(item["title"]), subtitle=esc(sub)
+            )
             check = None
             if item["kind"] == "empty":
                 row.add_prefix(Gtk.Image(icon_name="dialog-information-symbolic"))
@@ -416,7 +424,7 @@ class Window(Pages, Adw.ApplicationWindow):
                 check.set_sensitive(item["can"])
                 check.connect("toggled", self._on_pick, item)
                 row.add_prefix(check)
-                if item["can"]:
+                if item["can"] and not own:
                     row.set_activatable_widget(check)
             if item["pill"]:
                 word, colour = item["pill"]
@@ -431,6 +439,70 @@ class Window(Pages, Adw.ApplicationWindow):
             self._entry_rows.append((item, row, check))
             if item["kind"] == "net":
                 self._network_rows(item, only)
+            if own:
+                self._split_rows(item, row)
+
+    def _split_rows(self, item, row) -> None:
+        """Inside your own connection: "Only its networks" — its networks
+        through it, its domains to its resolver, everything else direct — and
+        the networks and domains, the connection's own unless named here. In
+        effect at once, like a tick (WriteSplit), never staged."""
+        name, split = item["name"], item["split"]
+        esc = GLib.markup_escape_text
+        row.set_expanded(self._expanded.get(name, item["ticked"]))
+        row.connect(
+            "notify::expanded", lambda r, _p: self._expanded.__setitem__(name, r.get_expanded())
+        )
+        sub = "its networks through it, its domains to its resolver, everything else direct"
+        switch = Adw.SwitchRow(
+            title="Only its networks",
+            subtitle=esc(sub + (f"  •  {split['note']}" if split["note"] else "")),
+            active=split["on"],
+        )
+        switch.connect(
+            "notify::active",
+            lambda r, _p: self._write_split(name, split="1" if r.get_active() else "0"),
+        )
+        row.add_row(switch)
+        if split["now"] is not None:
+            nets, doms = split["now"]
+            now = Adw.ActionRow(
+                title="In Effect Now",
+                subtitle=esc(f"networks {nets or 'none known'} · domains {doms or 'none'}"),
+            )
+            now.add_css_class("property")
+            row.add_row(now)
+        entries = {}
+        for key, title, tip in (
+            (
+                "subnets",
+                "Its Networks",
+                "Space separated CIDR, e.g. 10.20.0.0/16. Empty: the networks the "
+                "connection routes",
+            ),
+            (
+                "domains",
+                "Its Domains",
+                "Space separated, e.g. corp.example. Empty: the connection's own search "
+                "and routing domains",
+            ),
+        ):
+            entry = Adw.EntryRow(title=title, text=split[key], show_apply_button=True)
+            entry.set_tooltip_text(tip)
+            entry.connect(
+                "apply", lambda w, k=key: self._write_split(name, **{k: w.get_text().strip()})
+            )
+            row.add_row(entry)
+            entries[key] = entry
+        self._split_widgets[name] = (switch, entries["subnets"], entries["domains"])
+
+    def _write_split(self, name, **change) -> None:
+        if self._loading:
+            return
+        # rebuilt afterwards in any case: a refused value goes back to what
+        # the daemon keeps
+        self._list_key = None
+        self._do(lambda: self.d.write_split({"vpn": name, **change}), failed="Failed: ")
 
     def _network_rows(self, item, only) -> None:
         """Under the network's entry: "Only the network" while it is ticked,
@@ -481,7 +553,11 @@ class Window(Pages, Adw.ApplicationWindow):
             nodes = list(self.d.list_nodes())
         except GLib.Error:
             nodes = []
-        return st, cfg, pend, vpns, nodes
+        try:  # a daemon from before "Only its networks" has no ListSplit
+            splits = {e.get("vpn", ""): dict(e) for e in self.d.list_split()}
+        except GLib.Error:
+            splits = {}
+        return st, cfg, pend, vpns, nodes, splits
 
     def _done(self) -> None:
         self._busy = False
@@ -511,7 +587,7 @@ class Window(Pages, Adw.ApplicationWindow):
         return GLib.SOURCE_REMOVE
 
     def _show(self, got) -> None:
-        self._st, self._cfg, self._pend, self._vpns, self._nodes = got
+        self._st, self._cfg, self._pend, self._vpns, self._nodes, self._splits = got
         st = self._st
         self._loading = True
         try:
@@ -555,6 +631,8 @@ class Window(Pages, Adw.ApplicationWindow):
             bool(st.get("armed"))
             and str(st.get("hardening")) == "paranoid"
             and cfg.get("hardening_confirmed") != "1"
+            # only the full kill switch has a Paranoid layer to confirm
+            and str(st.get("mode") or "full") == "full"
         )
         if provisional:
             self.banner.set_title(

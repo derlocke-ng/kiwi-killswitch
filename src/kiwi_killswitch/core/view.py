@@ -119,6 +119,7 @@ DNS_PATH = {
     "unmanaged": "left to the system (confined to the VPN)",
     "network": "to your network's resolvers",
     "blocked": "blocked",
+    "split": "only its domains, to its resolver",
 }
 
 # A Kiwi network's modes: (title, what it means). {net} is the network's name,
@@ -249,6 +250,15 @@ OPEN = {  # the network's `network` mode: the Internet stays open
     "doh_servers": "not used: in “Only the network” nothing is blocked",
     "doh_path": "not used: in “Only the network” nothing is blocked",
 }
+SPLIT = {  # your own connection with "Only its networks" (docs/ARCHITECTURE.md)
+    "dns_mode": "not used: with “Only its networks” only its domains go to its resolver",
+    "dns_custom": "not used: with “Only its networks” only its domains go to its resolver",
+    "dns_dot": "not used: with “Only its networks” only its domains go to its resolver",
+    "dns_search": "not used: with “Only its networks” only its domains go to its resolver",
+    "trusted_node": "not used with “Only its networks”",
+    "auto_node": "not used with “Only its networks”",
+    "nodes": "not used with “Only its networks”",
+}
 NODE = "not used: with node access the Internet stays open"
 NODE_DNS = "not used: with node access every lookup goes to the trusted node"
 LOCK_WORDS = {  # refused on a locked computer
@@ -284,7 +294,17 @@ def unused(key: str, st: dict, cfg: dict) -> str:
             return NODE
         if key in ("dns_mode", "dns_custom"):
             return NODE_DNS
+    if kind == "own" and in_split(st):
+        if key in OPEN:
+            return OPEN[key].replace("“Only the network”", "“Only its networks”")
+        if key in SPLIT:
+            return SPLIT[key]
     return ""
+
+
+def in_split(st: dict) -> bool:
+    """Your own connection with "Only its networks", in effect now."""
+    return bool(st.get("armed")) and st.get("mode") == "split"
 
 
 def root_note(which: str, st: dict, cfg: dict) -> str:
@@ -300,6 +320,11 @@ def root_note(which: str, st: dict, cfg: dict) -> str:
                 f"Stored: {net} decides these while its entry is ticked. They apply "
                 "again when you tick one of your own connections."
             )
+        if kind == "own" and in_split(st):
+            return (
+                "With “Only its networks”, DNS and trusted nodes are not used: only "
+                "its domains go to its resolver."
+            )
         return ""
     if kind == "net" and st.get("network_mode") == "network":
         return (
@@ -308,6 +333,11 @@ def root_note(which: str, st: dict, cfg: dict) -> str:
         )
     if kind == "own" and str(cfg.get("mode") or "full") == "node":
         return "With node access the Internet stays open: these do nothing now."
+    if kind == "own" and in_split(st):
+        return (
+            "With “Only its networks”, incoming ports, inbound replies, endpoint lookup "
+            "and confirming Paranoid do nothing; the rest applies."
+        )
     if is_locked(st):
         return "Some of these are set by your network; their pages say which."
     return ""
@@ -374,6 +404,15 @@ def hero(st: dict) -> tuple[str, str, str, str]:
             f"Only {net} goes through {vpn}, and every name is asked of {net}. "
             f"The Internet goes direct.{waiting}",
         )
+    if now == "dns-only" and st.get("mode") == "split":
+        # your own VPN with "Only its networks": not a kill switch either, and
+        # chosen on purpose — grey, like the network's open mode
+        return (
+            "off",
+            "network-workgroup-symbolic",
+            "Only its networks",
+            f"{detail[:1].upper() + detail[1:]}.\nNot a kill switch: everything else goes direct.",
+        )
     if now == "dns-only":
         # Node mode leaves the internet open. It must never be shown in the
         # colour, or with the word, that means traffic cannot leak.
@@ -397,10 +436,13 @@ def vpn_type(typ: str) -> str:
     return typ.replace("wireguard", "WireGuard").replace("vpn", "OpenVPN / plugin")
 
 
-def entries(st: dict, cfg: dict, pend: dict, vpns: list, nodes: list) -> list[dict]:
+def entries(
+    st: dict, cfg: dict, pend: dict, vpns: list, nodes: list, splits: dict | None = None
+) -> list[dict]:
     """The connection list, top to bottom. Each entry: kind (net, vpn, none,
     off, empty), name, title, subtitle, pill (word, colour) or None, ticked,
-    can (may be picked), staged.
+    can (may be picked), staged; your own connections also `split` (see
+    split_of).
 
     On a Kiwi network its entry comes first, then your own connections, then
     Off; a network adds itself, it takes nothing away. A computer the network
@@ -453,6 +495,9 @@ def entries(st: dict, cfg: dict, pend: dict, vpns: list, nodes: list) -> list[di
             sub = vpn_type(typ)
             if net:
                 sub += " · your own VPN, with your own settings"
+            split = split_of(name, st, cfg, (splits or {}).get(name))
+            if split["on"]:
+                sub += " · only its networks"
             out.append(
                 {
                     "kind": "vpn",
@@ -463,6 +508,7 @@ def entries(st: dict, cfg: dict, pend: dict, vpns: list, nodes: list) -> list[di
                     "ticked": kind == "own" and name == picked_vpn,
                     "can": True,
                     "staged": staged_vpn is not None and staged_vpn == name != picked_vpn,
+                    "split": split,
                 }
             )
         if not vpns and not net:
@@ -515,6 +561,33 @@ def entries(st: dict, cfg: dict, pend: dict, vpns: list, nodes: list) -> list[di
             }
         )
     return out
+
+
+def split_of(name: str, st: dict, cfg: dict, stored: dict | None) -> dict:
+    """ "Only its networks" for one of your own connections: on, the networks
+    and domains named by hand ("" = the connection's own), what is in effect
+    now (only while it is), and a note when the switch does nothing now."""
+    stored = stored or {}
+    kind, vpn = pick(st, cfg)
+    on = str(stored.get("split", "0")) == "1"
+    here = kind == "own" and vpn == name
+    now = (
+        (str(st.get("split_subnets") or ""), str(st.get("split_domains") or ""))
+        if here and in_split(st)
+        else None
+    )
+    note = ""
+    if kind == "net":
+        note = f"kept, not used now: {net_of(st)}'s own connection is in use"
+    elif here and on and str(cfg.get("mode") or "full") == "node":
+        note = "not used now: node access comes first (Mode and Trusted Node)"
+    return {
+        "on": on,
+        "subnets": str(stored.get("subnets", "")),
+        "domains": str(stored.get("domains", "")),
+        "now": now,
+        "note": note,
+    }
 
 
 def network_facts(st: dict) -> list[tuple[str, str]]:

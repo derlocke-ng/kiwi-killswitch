@@ -141,7 +141,7 @@ netsettings` checks every cell of this table.
 
 **Only its networks**, for one of your own connections, is not one of the
 settings above but a choice per connection (`kiwi-killswitch split on <name>`,
-or the switch under the connection in Quick Settings). It applies without a
+or the switch under the connection in Quick Settings and in the app). It applies without a
 file and in `own`; in `full` and `network` it is kept but not used, because the
 network's own connection is in use; on a locked computer it is refused.
 

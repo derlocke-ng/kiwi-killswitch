@@ -79,6 +79,17 @@ class Daemon:
     def delete_node(self, name: str) -> None:
         self._call("DeleteNode", GLib.Variant("(s)", (name,)))
 
+    def list_split(self) -> list:
+        """ "Only its networks" per remembered connection: [{vpn, split "1"|"0",
+        subnets, domains}]; subnets and domains are the ones named by hand."""
+        return self._call("ListSplit", None, GLib.VariantType("(aa{ss})")).unpack()[0]
+
+    def write_split(self, entry: dict) -> None:
+        """One connection's "Only its networks": vpn (required), split "1"/"0",
+        subnets, domains ("" = the connection's own). Keys left out keep their
+        value. In effect at once, not staged; refused on a locked computer."""
+        self._call("WriteSplit", GLib.Variant("(a{ss})", ({k: str(v) for k, v in entry.items()},)))
+
     def arm(self, vpn: str = "") -> None:
         """Arm("") turns the switch on as it is set up. Arm(<connection>) picks
         that connection and turns it on: a complete action, not a staged one.

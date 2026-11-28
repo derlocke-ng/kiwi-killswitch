@@ -29,7 +29,7 @@ Settings:
 | Entry | What ticking it does |
 |---|---|
 | "home (Kiwi network)" | Only on a computer in a Kiwi network: the network's connection with the network's settings, mode `full`. Under it, the switch "Only the network" chooses mode `network` (when the network offers both modes), and "Settings from home" shows what the network's file decides (read only). |
-| one of your VPN connections | Protects that connection with your own settings (mode `own` on a Kiwi network). The label on the right says PROTECTING, CONNECTED or OFF. |
+| one of your VPN connections | Protects that connection with your own settings (mode `own` on a Kiwi network). The label on the right says PROTECTING, CONNECTED or OFF. The row opens to "Only its networks" (see below). |
 | "No VPN (a trusted node only)" | Shown when you have a trusted kiwi-node. Only the node protects you, on its network; anywhere else everything is blocked. |
 | Off | Turns the kill switch off. |
 
@@ -37,6 +37,16 @@ You connect and disconnect your own VPN connections in GNOME Settings; the
 kill switch never does. On a computer the network locks, the list shows only
 the network's entry, marked "Set by your network", and nothing can be changed.
 See [A Kiwi network's policy](network.md) for the modes.
+
+Each of your own connections opens to the switch **Only its networks**, for a
+VPN that carries only some networks, such as a work VPN. With it on, that
+connection's networks go only through it, its DNS domains go to its resolver,
+and everything else goes out directly: not a kill switch, and the card says
+so. Below the switch, "Its Networks" and "Its Domains" name them by hand;
+left empty, the kill switch reads them from the connection, and "In Effect
+Now" shows what it uses. The switch and the two fields take effect at once,
+not staged. While the network's entry is ticked, the switch is kept but not
+used, and says so.
 
 A bar under the header shows a problem that needs you: Paranoid hardening that
 waits for you to confirm it (with a Confirm button), another tunnel that

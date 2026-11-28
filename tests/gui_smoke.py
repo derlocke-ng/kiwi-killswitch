@@ -357,6 +357,78 @@ def notes(app):
         win.destroy()
 
 
+def split_rows(win, name):
+    """The rows inside your own connection: (expander, switch, networks, domains)."""
+    exp = [r for i, r, _c in rows(win, "vpn") if i["name"] == name][0]
+    switch, nets, doms = win._split_widgets[name]
+    return exp, switch, nets, doms
+
+
+def splits(app):
+    """"Only its networks" under your own connection: WriteSplit at once."""
+    d = FakeDaemon({"state": "protected", "exit_iface": "wg0"},
+                   splits=[{"vpn": "wg-home", "split": "0", "subnets": "", "domains": ""}])
+    win = window(d, app)
+    exp, switch, nets, doms = split_rows(win, "wg-home")
+    check("your own connection opens to “Only its networks” — open while it is ticked",
+          isinstance(exp, Adw.ExpanderRow) and exp.get_expanded()
+          and switch.get_title() == "Only its networks" and not switch.get_active()
+          and not split_rows(win, "work-ovpn")[0].get_expanded())
+    switch.set_active(True)
+    check("“Only its networks” on: WriteSplit at once, not staged",
+          d.calls == [("write_split", ({"vpn": "wg-home", "split": "1"},))], str(d.calls))
+    d.calls.clear()
+    nets.set_text("10.20.0.0/16")
+    nets.emit("apply")
+    doms.set_text("corp.example")
+    doms.emit("apply")
+    check("its networks and domains, named by hand: WriteSplit with only that key",
+          d.calls == [("write_split", ({"vpn": "wg-home", "subnets": "10.20.0.0/16"},)),
+                      ("write_split", ({"vpn": "wg-home", "domains": "corp.example"},))],
+          str(d.calls))
+    win.destroy()
+
+    st = {"state": "dns-only", "mode": "split", "exit_iface": "wg0", "hardening": "paranoid",
+          "split": True, "split_subnets": "10.20.0.0/16", "split_domains": "corp.example",
+          "detail": "only wg-home's networks through it (10.20.0.0/16), the Internet direct"}
+    win = window(FakeDaemon(st, config={"hardening": "paranoid"}, splits=[
+        {"vpn": "wg-home", "split": "1", "subnets": "", "domains": ""}]), app)
+    exp, switch, nets, doms = split_rows(win, "wg-home")
+    now = [r for r in widgets(exp, Adw.ActionRow) if r.get_title() == "In Effect Now"]
+    check("in effect: the card says “Only its networks” in grey, the connection says so",
+          win.hero_title.get_label() == "Only its networks" and tone(win) == ["off"]
+          and "only its networks" in exp.get_subtitle() and switch.get_active()
+          and "PROTECTING" not in pills(win, "vpn"), f"{win.hero_title.get_label()} {tone(win)}")
+    check("in effect: what is routed and asked through it now",
+          len(now) == 1 and "10.20.0.0/16" in now[0].get_subtitle()
+          and "corp.example" in now[0].get_subtitle())
+    check("in effect: the settings it does not use say so",
+          "“Only its networks”" in (group_note(win, win.every_group) or "")
+          and "DNS and trusted nodes are not used" in (group_note(win, win.own_group) or "")
+          and "only its domains go to its resolver" in (group_note(win, group_of(win, "dns_mode")) or "")
+          and group_note(win, group_of(win, "allow_lan")) == ""
+          and "nothing inbound is filtered" in (group_note(win, group_of(win, "allow_in_ports")) or ""))
+    check("in effect: no Paranoid to confirm (only the full kill switch has that layer)",
+          not win.banner.get_revealed(), win.banner.get_title())
+    win.destroy()
+
+    win = window(FakeDaemon(NET_CASES[0][1], splits=[
+        {"vpn": "wg-home", "split": "1", "subnets": "", "domains": ""}]), app)
+    _exp, switch, _n, _d = split_rows(win, "wg-home")
+    check("the network ticked: “Only its networks” is kept, and says it is not used now",
+          switch.get_active() and "kept, not used now" in html.unescape(switch.get_subtitle()),
+          switch.get_subtitle())
+    win.destroy()
+
+    win = window(FakeDaemon({"state": "dns-only", "mode": "node"}, config={"mode": "node"},
+                            splits=[{"vpn": "wg-home", "split": "1", "subnets": "", "domains": ""}]),
+                 app)
+    _exp, switch, _n, _d = split_rows(win, "wg-home")
+    check("node access comes first, and the switch says so",
+          "node access comes first" in switch.get_subtitle(), switch.get_subtitle())
+    win.destroy()
+
+
 def pages_and_kit(app):
     win = window(FakeDaemon({"state": "protected", "exit_iface": "wg0"}), app)
     covered = set(win._settings) | {"vpn", "hardening_confirmed"}
@@ -509,6 +581,39 @@ def round_trip(app):
               d.config()["vpn"] == "" and d.status().get("armed") and ticked(win) == ["none"],
               str(ticked(win)))
         tick(win, "vpn", "wg-home")
+        _exp, switch, nets, doms = split_rows(win, "wg-home")
+        switch.set_active(True)
+        listed = {e["vpn"]: e for e in d.list_split()}
+        check("split: “Only its networks” on reaches the daemon at once, and is in effect",
+              listed.get("wg-home", {}).get("split") == "1" and d.status().get("mode") == "split"
+              and win.hero_title.get_label() == "Only its networks"
+              and split_rows(win, "wg-home")[1].get_active(), str(listed))
+        nets = split_rows(win, "wg-home")[2]
+        nets.set_text("10.20.0.0/16")
+        nets.emit("apply")
+        doms = split_rows(win, "wg-home")[3]
+        doms.set_text("corp.example")
+        doms.emit("apply")
+        listed = {e["vpn"]: e for e in d.list_split()}
+        exp = split_rows(win, "wg-home")[0]
+        now = [r for r in widgets(exp, Adw.ActionRow) if r.get_title() == "In Effect Now"]
+        check("split: its networks and domains by hand — stored, in effect, shown",
+              listed["wg-home"].get("subnets") == "10.20.0.0/16"
+              and listed["wg-home"].get("domains") == "corp.example"
+              and d.status().get("split_subnets") == "10.20.0.0/16"
+              and split_rows(win, "wg-home")[2].get_text() == "10.20.0.0/16"
+              and len(now) == 1 and "10.20.0.0/16" in now[0].get_subtitle(), str(listed))
+        nets = split_rows(win, "wg-home")[2]
+        nets.set_text("0.0.0.0/0")
+        nets.emit("apply")
+        check("split: a refused value changes nothing, the row shows what is stored again",
+              {e["vpn"]: e for e in d.list_split()}["wg-home"].get("subnets") == "10.20.0.0/16"
+              and split_rows(win, "wg-home")[2].get_text() == "10.20.0.0/16")
+        split_rows(win, "wg-home")[1].set_active(False)
+        listed = {e["vpn"]: e for e in d.list_split()}
+        check("split: off — the full kill switch again, the networks kept",
+              listed["wg-home"].get("split") == "0" and d.status().get("mode") != "split"
+              and listed["wg-home"].get("subnets") == "10.20.0.0/16", str(listed))
         change(win._settings["hardening"], "paranoid")
         win.apply_btn.emit("clicked")
         check("Paranoid while armed: provisional, the banner asks to confirm",
@@ -584,7 +689,7 @@ def round_trip(app):
 
 def run(app):
     print("== gui")
-    for part in (states, picks, notes, pages_and_kit, round_trip):
+    for part in (states, picks, notes, splits, pages_and_kit, round_trip):
         try:
             part(app)
         except Exception as e:  # noqa: BLE001 - one broken part must not hide the others
