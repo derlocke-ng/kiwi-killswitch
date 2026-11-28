@@ -411,7 +411,7 @@ def hero(st: dict) -> tuple[str, str, str, str]:
             "off",
             "network-workgroup-symbolic",
             "Only its networks",
-            f"{detail[:1].upper() + detail[1:]}.\nNot a kill switch: everything else goes direct.",
+            f"{detail[:1].upper() + detail[1:]}.\nNot a kill switch.",
         )
     if now == "dns-only":
         # Node mode leaves the internet open. It must never be shown in the
