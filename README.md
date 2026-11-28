@@ -146,16 +146,23 @@ sudo nft delete table netdev kiwi_ks_egress
 
 ## With a Kiwi network
 
-On a computer that belongs to a [Kiwi Network](https://kiwi-network.eu), the kill
-switch follows that network's policy for this computer. kiwi-server's client agent
-writes it to `/etc/kiwi-killswitch/network.json`: the network's own WireGuard
-connection, the modes this computer may use, the gateways that already tunnel for the
-network, and its resolvers. Without that file nothing changes.
+On a computer that belongs to a [Kiwi Network](https://kiwi-network.eu), kiwi-server's
+client agent writes the network's policy for this computer to
+`/etc/kiwi-killswitch/network.json`: the network's own WireGuard connection, the
+modes it offers, the gateways that already tunnel for the network, and its resolvers.
+Without that file nothing changes.
+
+**The file adds the network's modes. It never takes away your own VPN, your trusted
+nodes or your DNS settings**, unless the network locks the computer (a managed
+computer). On every other computer you can still protect any of your own
+connections, OpenVPN or WireGuard, with your own settings, exactly as without a
+network.
 
 | mode | what happens |
 |---|---|
-| `full` | Everything through the VPN, fail-closed as described above, and every name is looked up at the network's resolvers. On the LAN of one of the network's gateways (matched on IP and MAC), that gateway stands in for the VPN. |
-| `network` | Only the network's subnets go through the VPN, and every name is still looked up at the network's resolvers. Everything else uses the local network directly. |
+| `full` | Everything through the network's VPN, fail-closed as described above, and every name is looked up at the network's resolvers. On the LAN of one of the network's gateways (matched on IP and MAC), that gateway stands in for the VPN. |
+| `network` | Only the network's subnets go through its VPN, and every name is still looked up at the network's resolvers. Everything else uses the local network directly. |
+| `own` | Your own VPN and your own settings, exactly as without a network. |
 | `off` | The kill switch is off and the network's connection is down. |
 
 `network` is not a kill switch: traffic outside the network leaves with your real
@@ -164,13 +171,14 @@ address, and the toggle never shows it as protected.
 ```bash
 kiwi-killswitch mode            # the network, this computer's mode, the modes it may use
 kiwi-killswitch mode network    # switch to another one
+kiwi-killswitch arm my-vpn      # protect your own connection: mode own
 ```
 
-Quick Settings and the app show the network's name and offer exactly the modes it
-allows. A network can lock a computer to one mode; the modes are then shown, marked
-"Set by your network", and cannot be changed. A file that cannot be used is refused as
-a whole and the last good policy stays in force. Details are in
-[docs/network.md](docs/network.md).
+Quick Settings and the app show the network's name and its modes, then your own VPN
+connections as before, then Off. A network can lock a computer to one mode; then only
+its modes are shown, marked "Set by your network", and none can be changed. A file
+that cannot be used is refused as a whole and the last good policy stays in force.
+Details are in [docs/network.md](docs/network.md).
 
 ## Verifying it is leak-proof
 

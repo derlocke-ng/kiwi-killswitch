@@ -1,11 +1,17 @@
 # On a Kiwi network
 
 A computer that belongs to a [Kiwi Network](https://kiwi-network.eu) gets a
-policy from that network: which of the network's modes it may use, which one
-it starts in, and whether the person at the computer may change it. The kill
+policy from that network: which of the network's modes it offers, which one
+the computer starts in, and whether the computer is managed (locked). The kill
 switch enforces that policy. kiwi-server's client agent, which runs as root on
 the computer, writes it to one file. Without that file the kill switch behaves
 exactly as it does on any other computer.
+
+**The file adds the network's modes. It never takes away the person's own VPN,
+trusted nodes or DNS settings**, unless the network locks the computer. On
+every computer that is not locked, the person can still protect any of their
+own connections with their own settings, exactly as without a network: that is
+the mode `own`. Only a locked computer is limited to the network's modes.
 
 This page is for people whose computer is on a Kiwi network, and for whoever
 writes the file.
@@ -37,9 +43,9 @@ by a rename, never edited in place. The kill switch only reads it.
 | `version` | The format. This kill switch reads version `1`. |
 | `network` | The network's short name, shown in Quick Settings, the app and the status. |
 | `vpn` | The network's own NetworkManager connection (WireGuard). It is the protected connection. |
-| `modes` | The modes this computer may use, at least one: `full`, `network`, `off`. |
+| `modes` | The network's modes it offers this computer, at least one: `full`, `network`, `off`. (`own` is never in the file: it is the person's.) |
 | `default` | The mode the computer starts in. It must be one of `modes`. |
-| `locked` | `true` makes this a managed computer: the network's file decides the mode, and the person cannot change it. |
+| `locked` | `true` makes this a managed computer: the network's file decides the mode, and the person can neither change it nor use their own VPN. |
 | `gateways` | Machines that already tunnel for the network. On their LAN they stand in for the VPN. Each has a `name`, an `ip` and one or more `macs`. |
 | `dns` | The network's resolvers. |
 | `mesh` | The network's VPN subnets, the addresses that are reached through the network. |
@@ -53,12 +59,14 @@ floating address) lists the MAC of every machine it can be on.
 
 ## The modes
 
-There are three modes. Where names are looked up follows the mode.
+The network has three modes, and where names are looked up follows the mode.
+The person's own `own` comes on top of them.
 
 | mode | what the kill switch does | what it does with the network's connection |
 |---|---|---|
 | `full` | Everything goes through the VPN. The kill switch is fail-closed: traffic leaves only through the network's connection, and every name is looked up at the network's resolvers inside it. If the connection is down, everything is blocked. On the LAN of one of the network's gateways, recognised by its IP address and one of its MAC addresses, that gateway stands in for the connection. | It becomes the default route, the mesh subnets are routed through it, and it connects by itself. |
 | `network` | Only the network goes through the VPN. The mesh subnets go through the connection, or through a gateway on its LAN, and are blocked on every other interface, so they cannot leak onto a foreign LAN while the connection is down. Every name is still looked up at the network's resolvers (they carry the network's blocklist), and other resolvers cannot be reached. Everything else uses the local network as usual. | It is never the default route, the mesh subnets are routed through it, and it connects by itself. |
+| `own` | The kill switch exactly as without a network: the person's own VPN (any of their connections, OpenVPN or WireGuard), their trusted nodes and their DNS settings. The network's connection, gateways and resolvers are not used. | It is brought down once (unless it is the connection the person picked), and it no longer connects by itself. |
 | `off` | The kill switch is off and changes nothing. | It is brought down once, and it no longer connects by itself. |
 
 In `full` and `network` the kill switch also brings the connection up when it
@@ -77,32 +85,42 @@ would block the LAN itself. The journal says so.
 
 ## Picking a mode
 
-In Quick Settings and in the app, the network's name replaces the list of VPN
-connections, and the modes it allows are offered there. From a terminal:
+Quick Settings shows the network's name and its modes, then your own VPN
+connections as without a network, then Off. Picking one of your own
+connections protects it with your own settings: that is `own`. The app shows
+the same choice on its front page, with your connection list and all its
+settings pages below. From a terminal:
 
 ```bash
 kiwi-killswitch mode            # the network, this computer's mode, the modes it may use
-kiwi-killswitch mode network    # switch to network
+kiwi-killswitch mode network    # switch to the network's network mode
+kiwi-killswitch arm my-vpn      # protect your own connection my-vpn: mode own
+kiwi-killswitch mode own        # back to your own VPN and settings
 kiwi-killswitch status          # everything, the network's policy included
 ```
 
+Your own settings (`vpn`, `mode`, `trusted_node`, `auto_node`, `dns_mode`,
+`dns_custom`, `dns_dot`, `dns_search` and the rest) are changed with
+`kiwi-killswitch set` and `apply`, or in the app, as always. They are used in
+`own`; the network's modes use the network's connection, gateways and
+resolvers instead.
+
 Turning the switch on picks the mode you were in, or the network's default if
-that was `off`. Turning it off picks `off`, if the network allows it.
+that was `off`. Turning it off picks `off`: on a computer that is not locked
+that is always possible, whether the file lists `off` or not.
 
-Your pick is kept across reboots. If the network's file no longer allows it,
-the computer moves to the file's `default`, and the journal says why.
-
-While the file is in force, the settings the network decides are refused with
-a reason: `vpn`, `mode`, `trusted_node`, `auto_node`, `dns_mode`,
-`dns_custom`, `dns_dot` and `dns_search`. They are kept for the time the
-computer is no longer on the network.
+Your pick is kept across reboots. If the network's file no longer offers a
+network mode you picked, the computer moves to the file's `default`, and the
+journal says why. `own` and `off` are never taken away that way.
 
 ## A locked computer
 
 With `"locked": true` the computer always uses the file's `default`. In Quick
-Settings and the app the modes are shown, marked "Set by your network", and
-cannot be changed. Picking another mode, turning the switch off and arming
-another connection are refused with the reason.
+Settings and the app only the network's modes are shown, marked "Set by your
+network", and none can be changed. Picking another mode, `own` included,
+turning the switch off and arming another connection are refused with the
+reason, and so are the settings of `own`: `vpn`, `mode`, `trusted_node`,
+`auto_node`, `dns_mode`, `dns_custom`, `dns_dot` and `dns_search`.
 
 The settings that would let traffic leave outside the tunnel, or switch the
 protection off unattended, are refused as well: `bypass_subnets`,
@@ -132,7 +150,8 @@ file, the kill switch behaves as if there were no file.
 When the network removes the file, the computer is no longer on a Kiwi
 network. Your own settings apply again, and the kill switch stays armed or
 disarmed as it was, so a computer that was in `full` mode keeps blocking until
-you pick a connection or turn it off. The network's connection is left as it
+you pick a connection or turn it off. The status shows your own connection at
+once. The network's connection is left as it
 is. Your pick of a mode is forgotten with the file, so a network the computer
 joins later starts at its own default.
 

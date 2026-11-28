@@ -111,26 +111,33 @@ CASES = [
 ]
 
 # A Kiwi network: (name, status, hero title, hero tone, rows offered, locked)
-NET = {"network": "home", "vpn": "kiwi-home", "network_modes": "full network off",
+NET = {"network": "home", "vpn": "kiwi-home", "network_vpn": "kiwi-home",
+       "network_modes": "full network off",
        "network_locked": False, "network_gateways": "home gateway 10.9.0.2",
        "network_error": ""}
 NET_CASES = [
     ("network, full, through the tunnel",
      dict(NET, state="protected", mode="full", network_mode="full", exit_iface="kiwi-home",
-          dns_path="network", detail="protected via kiwi-home"), "Protected", "ok", 3, False),
+          dns_path="network", detail="protected via kiwi-home"), "Protected", "ok", 4, False),
     ("network, full, through its gateway",
      dict(NET, state="trusted-node", mode="full", network_mode="full", exit_iface="lan0",
-          node="home gateway", detail="protected by home gateway"), "Protected", "ok", 3, False),
+          node="home gateway", detail="protected by home gateway"), "Protected", "ok", 4, False),
     ("network, only the network",
      dict(NET, state="dns-only", mode="network", network_mode="network", exit_iface="kiwi-home",
           detail="only home through kiwi-home, its DNS for every name, internet open"),
-     "Only the network", "off", 3, False),
+     "Only the network", "off", 4, False),
     ("network, only the network, tunnel not up yet",
      dict(NET, state="dns-only", mode="network", network_mode="network", exit_iface="",
           detail="waiting for kiwi-home — home unreachable, lookups blocked, internet open"),
-     "Only the network", "off", 3, False),
+     "Only the network", "off", 4, False),
     ("network, off", dict(NET, armed=False, enforcing=False, state="off", mode="off",
-                          network_mode="off", detail="disarmed"), "Not protecting", "off", 3, False),
+                          network_mode="off", detail="disarmed"), "Not protecting", "off", 4, False),
+    ("network, your own VPN beside it",
+     dict(NET, state="protected", mode="full", network_mode="own", vpn="wg-home",
+          exit_iface="wg0", detail="protected via wg0"), "Protected", "ok", 4, False),
+    ("network that offers only full, your own VPN and off still there",
+     dict(NET, state="blocking", mode="full", network_mode="full", network_modes="full",
+          detail="blocking — waiting for kiwi-home"), "Blocking everything", "warn", 3, False),
     ("network, locked to full, blocking",
      dict(NET, state="blocking", mode="full", network_mode="full", network_modes="full off",
           network_locked=True, detail="blocking — waiting for kiwi-home"),
@@ -183,14 +190,29 @@ def run(app):
         checks = widgets(win.net_group, Gtk.CheckButton)
         ticked = [r.get_title() for r, c in zip(win._net_rows, checks) if c.get_active()]
         want = GLib.markup_escape_text(gui.NET_MODES[status["network_mode"]][0])   # rows parse markup
-        check(f"{name}: the network's name heads exactly its {nrows} modes, the one in force ticked",
-              win.net_group.get_visible() and not win.vpn_group.get_visible()
-              and win.net_group.get_title() == "home" and len(rows) == nrows
-              and ticked == [want], f"{rows} {ticked}")
-        check(f"{name}: the pages for what the network decides are hidden",
-              not win._nav_rows["DNS"].get_visible()
-              and not win._nav_rows["Mode and trusted node"].get_visible()
-              and win._nav_rows["Hardening"].get_visible())
+        check(f"{name}: the network's name heads {nrows} modes, the one in force ticked",
+              win.net_group.get_visible() and win.net_group.get_title() == "home"
+              and len(rows) == nrows and ticked == [want], f"{rows} {ticked}")
+        own = GLib.markup_escape_text(gui.NET_MODES["own"][0])
+        if locked:
+            check(f"{name}: locked — no own VPN, no pages for what the network decides",
+                  not win.vpn_group.get_visible() and own not in rows
+                  and not win._nav_rows["DNS"].get_visible()
+                  and not win._nav_rows["Mode and trusted node"].get_visible()
+                  and win._nav_rows["Hardening"].get_visible())
+        else:
+            check(f"{name}: the network's modes name the network's connection, never yours",
+                  all("wg-home" not in r.get_subtitle() for r in win._net_rows
+                      if r.get_title() != own), str([r.get_subtitle() for r in win._net_rows]))
+            check(f"{name}: your own VPN, your connections and all your pages stay",
+                  rows[-2:] == [own, "Off"] and win.vpn_group.get_visible()
+                  and win._nav_rows["DNS"].get_visible()
+                  and win._nav_rows["Mode and trusted node"].get_visible()
+                  and win._nav_rows["kiwi-nodes"].get_visible(), str(rows))
+            pills = labels(win.vpn_group, "ks-pill")
+            check(f"{name}: your connection is marked PROTECTING only while it does",
+                  ("PROTECTING" in pills) == (status["network_mode"] == "own"
+                                              and status["state"] == "protected"), str(pills))
         if locked:
             check(f"{name}: locked — shown, not changeable, set by your network",
                   all(not c.get_sensitive() for c in checks) and not win.arm_switch.get_sensitive()
@@ -199,6 +221,11 @@ def run(app):
             check(f"{name}: the modes can be picked", all(c.get_sensitive() for c in checks)
                   and win.arm_switch.get_sensitive())
         win.destroy()
+
+    win = gui.Window(app, FakeDaemon(dict(NET_CASES[0][1], network_vpn="work-ovpn")))
+    titles = [r.get_title() for r in win._vpn_rows]
+    check("the network's own connection is not in your list", titles == ["wg-home"], str(titles))
+    win.destroy()
 
     d = FakeDaemon(NET_CASES[0][1])
     win = gui.Window(app, d)

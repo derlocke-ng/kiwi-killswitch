@@ -21,16 +21,25 @@ is touched and no setting refused.
   across reboots, among the file's modes. The first draft (PR #6) had `vpn`,
   `split` and `dns`; the owner found two "network-ish" modes that differed only
   in DNS unreadable, so they became one, and the draft's words are refused.
-- `locked`: SetMode, Disarm, Arm with another connection and the hole-opening
-  settings are refused with a reason; the deadman does not disarm. `--panic`
+- **The file adds, it does not take away.** The second cut refused the
+  person's own settings under any file and offered only the network's modes:
+  a computer that joined a network lost its own VPN, nodes and DNS without
+  being asked. The owner said so plainly. Now `own` (never in the file) is the
+  standalone kill switch with the person's settings, and with `off` it is
+  always available unless the file is locked; the settings are refused only
+  when locked. Quick Settings shows the network's modes, the person's own
+  connections, then Off; the app keeps every page. Also fixed: the status kept
+  naming the network's connection after the file went away while disarmed.
+- `locked`: SetMode (`own` too), Disarm, Arm with another connection, the
+  settings of `own` and the hole-opening settings are refused with a reason;
+  the deadman does not disarm. `--panic`
   sets the policy aside by its hash until the network sends a new one.
 - A bad file is refused as a whole, the last good policy stays (kept in
   `config.json`), the reason is in the journal and the status.
 - The one exception to "never drive a connection": the network's own, through
   `NetConn` (never-default, dns-search, mesh routes, autoconnect, up/down).
-- D-Bus `SetMode`; CLI `kiwi-killswitch mode`; Quick Settings and the app show
-  the network's name and exactly its modes. `install.sh uninstall --purge`
-  keeps `network.json`.
+- D-Bus `SetMode`; CLI `kiwi-killswitch mode full|network|own|off`.
+  `install.sh uninstall --purge` keeps `network.json`.
 - Tests: 10 `net*` groups (real nftables and traffic in namespaces, small
   stand-ins for NetworkManager's profile and resolved's domains) and `ext`, the
   first test of the extension: the real `extension.js` under gjs against the

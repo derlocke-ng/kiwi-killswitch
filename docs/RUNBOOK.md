@@ -334,7 +334,7 @@ tunnel's own port.
 root:
 
 ```bash
-sudo tests/hw-network.sh <a wireguard connection> [<the network's domain>]
+sudo tests/hw-network.sh <network's wireguard connection> <your own wireguard connection> [<the network's domain>]
 ```
 
 It refuses to run while any WireGuard connection is up (its copy would clash on
@@ -346,8 +346,9 @@ Then, in this order:
    `network.json` is removed. The old daemon's `--panic` does not know about the
    policy, and the new daemon would arm again from the file on restart.
 2. This checkout's daemon is installed (system scope only).
-3. The connection is cloned to `ks-net-test`, with its own interface name;
-   the original is never changed.
+3. The two connections are cloned to `ks-net-test` (the network's) and
+   `ks-own-test` (the person's own), each with its own interface name; the
+   originals are never changed.
    The policies are made from the clone: its DNS server, a `/16` of its address
    as the mesh, the default route's gateway with its real MAC second of two,
    plus a wrong-MAC, a locked and a broken variant.
@@ -355,6 +356,10 @@ Then, in this order:
    - `off`: nothing loaded; the address the Internet sees is noted.
    - `full` on the gateway's LAN: state `trusted-node`, `ks-net-test` not up
      and not set to connect by itself.
+   - `own`: the person's `vpn` can still be set and applied; the switch
+     protects `ks-own-test`, not the network's connection; the network's
+     gateway does not count; with `ks-own-test` up it is the exit and the
+     Internet never sees this machine's address; `ks-net-test` stays down.
    - `full` with a wrong MAC: `ks-net-test` comes up; the Internet sees the
      tunnel's address or nothing, never this machine's; nothing leaves through
      the LAN interface itself.
@@ -364,13 +369,14 @@ Then, in this order:
      interface is dropped and counted, and with `ks-net-test` down a ping into
      the mesh is dropped and counted too.
    - `off` again: nothing loaded, `ks-net-test` down, autoconnect off.
-   - locked to `full`: `mode network` and `disarm` are refused.
+   - locked to `full`: `mode network`, `mode own`, `vpn ks-own-test` and
+     `disarm` are refused.
    - a broken file: refused with the reason in the status, `full` stays.
    - `--panic`: the policy is set aside, the switch off, nothing loaded.
-5. On every exit: the policy and `ks-net-test` are removed, the safety net is
-   stopped, and the switch is left armed or disarmed as it was found. This
-   checkout's daemon stays installed; without `network.json` it behaves as
-   before.
+5. On every exit: the policy and both clones are removed, the person's `vpn`
+   setting is put back, the safety net is stopped, and the switch is left armed
+   or disarmed as it was found. This checkout's daemon stays installed;
+   without `network.json` it behaves as before.
 
 The extension and the app are not part of it: look at them in a GNOME session
 while a policy is in place.

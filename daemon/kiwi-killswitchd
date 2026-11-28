@@ -137,16 +137,23 @@ DNS_MODES = ("tunnel", "system", "custom")
 INT_RANGE = {"hardening_confirm_sec": (15, 3600), "deadman_sec": (0, 86400)}
 
 # A Kiwi network's modes, in the order the front-ends offer them. DNS follows
-# the mode: `full` sends every name to the network's resolvers, `network` only
-# the network's own domains, `off` nothing.
+# the mode: `full` and `network` send every name to the network's resolvers,
+# `off` changes nothing.
 NET_MODES = ("full", "network", "off")
+# ...and the person's own. A network's file ADDS its modes to a computer; it
+# does not take away what the computer did before the file came. `own` is the
+# kill switch exactly as without a network — the person's own VPN (any of
+# theirs), trusted nodes and DNS — and, with `off`, it is always the person's
+# to pick unless the network locks the computer. A file never names `own`.
+PERSON_MODES = ("own", "off")
+ALL_MODES = ("full", "network", "own", "off")
 NET_FIELDS = ("version", "network", "vpn", "modes", "default", "locked",
               "gateways", "dns", "mesh", "domains")
 NETWORK_MAX_BYTES = 64 * 1024
-# While a network's file is in force these settings mean nothing: the file
-# names the protected connection, the gateways that stand in for it and its
-# own resolvers. They are kept for when the file is gone, and refused until then
-# so nobody stages a change that would silently do nothing.
+# The settings of `own` mode: the protected connection, the trusted nodes and
+# DNS. In the network's modes the file decides these instead; they stay the
+# person's, stored and used in `own`. Only a LOCKED file (a managed computer)
+# refuses them, because there `own` does not exist.
 NET_DECIDES = ("vpn", "mode", "trusted_node", "auto_node", "dns_mode",
                "dns_custom", "dns_dot", "dns_search")
 # ...and on a locked computer, the settings that would let traffic leave around
@@ -699,15 +706,18 @@ def network_mode_of(pol, chosen, aside, digest):
     """The mode a policy puts this computer in.
 
     `locked` means the file decides: always its default. Otherwise the person's
-    pick, while the file still allows it — a file that drops it moves the
-    computer to the default. `--panic` can set one policy aside (by its hash)
-    until the network sends a different one."""
+    pick: `own` and `off` always (the file adds modes, it takes none away), a
+    network mode while the file still lists it — a file that drops it moves
+    the computer to the default. `--panic` can set one policy aside (by its
+    hash) until the network sends a different one."""
     if pol is None:
         return ""
     if aside and aside == digest:
         return "off"
     if pol.locked:
         return pol.default
+    if chosen in PERSON_MODES:
+        return chosen
     return chosen if chosen in pol.modes else pol.default
 
 
@@ -2422,6 +2432,7 @@ class NetConn:
     | full    | no            | ~domains   | +mesh  | yes / no ¹  | up ¹    |
     | network | yes           | ~domains   | +mesh  | yes / no ¹  | up ¹    |
     | off     | (left)        | (left)     | (left) | no          | down    |
+    | own     | (left)        | (left)     | (left) | no          | down    |
 
     ¹ On a gateway's LAN the gateway stands in, so the tunnel is not brought
     up and autoconnect is off. Not bringing it up is not enough: NetworkManager
@@ -2491,7 +2502,8 @@ class NetConn:
         rec = self.record
         ours = set(rec.get("routes") or []) if rec.get("name") == name else set()
         changes, routes = [], set(ours)
-        if mode == "off":
+        away = mode in PERSON_MODES          # off, or the person's own VPN
+        if away:
             if have.get("connection.autoconnect") != "no":
                 changes += ["connection.autoconnect", "no"]
         else:
@@ -2544,10 +2556,10 @@ class NetConn:
                     return
                 log(f"network: {name} set for {mode}: {' '.join(changes)}")
         active = Net.conn_active(name)
-        if mode == "off":
-            # once, on the way into `off` — not every time: a person who brings
-            # it up by hand while off is left alone
-            if active and rec.get("mode") != "off":
+        if away:
+            # once, on the way into `off` or `own` — not every time: a person
+            # who brings it up by hand meanwhile is left alone
+            if active and rec.get("mode") not in PERSON_MODES:
                 run(["nmcli", "-w", "0", "connection", "down", "id", name])
                 log(f"network: {name} brought down")
         elif active and any(c != "connection.autoconnect" for c in changes[::2]):
@@ -2621,12 +2633,13 @@ class KillSwitch:
 
     def _net_fields(self):
         pol = self.policy
-        f = {"network": "", "network_mode": "", "network_modes": "",
+        f = {"network": "", "network_mode": "", "network_modes": "", "network_vpn": "",
              "network_default": "", "network_locked": False, "network_aside": False,
              "network_error": self.policy_error, "network_gateways": "",
              "network_dns": "", "network_mesh": "", "network_domains": ""}
         if pol is not None:
             f.update(network=pol.network, network_mode=self.network_mode(),
+                     network_vpn=pol.vpn,
                      network_modes=" ".join(pol.modes), network_default=pol.default,
                      network_locked=pol.locked, network_aside=self.aside(),
                      network_gateways=", ".join(f"{g['name']} {g['ip']}" for g in pol.gateways),
@@ -2679,15 +2692,20 @@ class KillSwitch:
         pol = self.policy
         if pol is None:
             # the network let go: the person's own settings take over, armed
-            # or not exactly as they were left — fail-closed, not fail-open
+            # or not exactly as they were left — fail-closed, not fail-open.
+            # Disarmed, the status still has to say so at once: it named the
+            # network's connection until now (seen on the test box).
             if self.cfg["armed"]:
                 with self._lock:
                     self.apply()
+            else:
+                self._status_disarmed()
             self.status.update(self._net_fields())
             self._notify()
             return
         chosen = self.cfg["network_mode"]
-        if chosen and not pol.locked and chosen not in pol.modes:
+        if (chosen and not pol.locked and chosen not in PERSON_MODES
+                and chosen not in pol.modes):
             log(f"network: {pol.network} no longer allows {chosen} — "
                 f"moving to its default, {pol.default}")
             self.cfg["network_mode"] = ""
@@ -2712,13 +2730,15 @@ class KillSwitch:
         if pol is None:
             return (f"this computer is not on a Kiwi network "
                     f"(there is no {NETWORK_JSON})")
-        if mode not in NET_MODES:
-            return f"mode must be one of {', '.join(NET_MODES)}"
+        if mode not in ALL_MODES:
+            return f"mode must be one of {', '.join(ALL_MODES)}"
         if pol.locked and mode != pol.default:
             return f"set by your network {pol.network}: this computer stays on {pol.default}"
+        if mode in PERSON_MODES:
+            return ""           # the network adds modes; it takes none away
         if mode not in pol.modes:
             return (f"{pol.network} does not allow {mode} on this computer "
-                    f"(allowed: {', '.join(pol.modes)})")
+                    f"(allowed: {', '.join(pol.modes)}, and your own)")
         return ""
 
     def request_mode(self, mode):
@@ -2733,30 +2753,45 @@ class KillSwitch:
         self.follow_policy()
 
     def arm_network(self, vpn=""):
-        """Arm(), on a computer the network decides for: "on" is the mode it
-        is in, or else the network's default, or else the first mode that is
-        not off. The protected connection is the network's — no other."""
+        """Arm() on a computer with a network's file.
+
+        Not locked: Arm(<connection>) is what it always was — protect that
+        connection, with the person's own settings: `own` mode. Arm("") turns
+        the switch on in the mode it is in, or else the network's default, or
+        else its first mode that is not off, or else `own`.
+
+        Locked: the network's connection and its default, nothing else."""
         pol = self.policy
+        if vpn and not pol.locked:
+            # picking one of your own connections, as without a network
+            self.cfg["vpn"] = vpn
+            self.cfg["pending"].pop("vpn", None)
+            self.cfg.save()
+            self.request_mode("own")
+            return
         if vpn and vpn != pol.vpn:
             raise ValueError(f"{pol.network} protects {pol.vpn} on this computer, "
-                             f"not {vpn} — pick a mode instead")
+                             f"not {vpn} — set by your network")
         cur = self.network_mode()
         target = cur if cur != "off" else (
             pol.default if pol.default != "off"
-            else next((m for m in pol.modes if m != "off"), ""))
+            else next((m for m in pol.modes if m != "off"), "")
+            or ("" if pol.locked else "own"))
         if not target:
-            raise ValueError(f"{pol.network} allows only off on this computer")
+            raise ValueError(f"set by your network {pol.network}: this computer stays off")
         self.request_mode(target)
 
     def refuse_setting(self, key, value):
-        """Why a setting may not be staged right now — "" when it may."""
+        """Why a setting may not be staged right now — "" when it may.
+
+        Only a locked file refuses anything. On any other computer the
+        person's settings are theirs: the network's modes use the file's
+        connection, gateways and resolvers, and `own` uses these."""
         pol = self.policy
-        if pol is None:
+        if pol is None or not pol.locked:
             return ""
-        if key in NET_DECIDES:
-            return f"{key} is set by your network {pol.network}"
-        if pol.locked and (key in LOCK_DECIDES
-                           or (key == "hardening" and str(value).strip() == "standard")):
+        if (key in NET_DECIDES or key in LOCK_DECIDES
+                or (key == "hardening" and str(value).strip() == "standard")):
             return f"{key} is set by your network {pol.network} on this computer"
         return ""
 
@@ -3062,7 +3097,9 @@ class KillSwitch:
         the next start crashed on the same input: fail-open, and silent."""
         try:
             mode = self.network_mode()
-            pol = self.policy if mode else None
+            # `own` is the kill switch as without a network: the person's own
+            # settings, the file's connection, gateways and resolvers unused
+            pol = self.policy if mode not in ("", "own") else None
             sit = Situation(self.cfg, self.resolver, pol)
             ev = sit.evaluate()
             if pol is not None and mode == "network":
@@ -3076,13 +3113,25 @@ class KillSwitch:
                 self._apply_node(sit.p, ev)
             else:
                 self._apply_full(sit.p, ev)
+            if mode == "own":
+                self._aux("network connection", self._own_conn)
         except Exception as e:  # noqa: BLE001
             log(f"apply failed — {type(e).__name__}: {e}")
             self._fail_closed()
         self.status.update(self._net_fields())
 
+    def _own_conn(self):
+        """In `own` the network's connection is not used — unless it is the
+        one the person picked — so it goes down once, like in `off`. Left up
+        in the network's full-tunnel shape it would own the default route, and
+        every packet would leave on an interface `own` does not permit."""
+        if self.cfg["vpn"] != self.policy.vpn:
+            self.conn.ensure(self.policy, "own", False)
+
     def _protected_vpn(self):
-        return self.policy.vpn if self.policy is not None else str(self.cfg["vpn"])
+        if self.policy is not None and self.network_mode() != "own":
+            return self.policy.vpn
+        return str(self.cfg["vpn"])
 
     def _mesh_to_block(self, pol):
         out = []
@@ -3283,6 +3332,9 @@ class KillSwitch:
         self.cfg.save()
         self._aux("dns", self.dns.clear)
         self._aux("mgmt", self._del_mgmt_routes)
+        self._status_disarmed()
+
+    def _status_disarmed(self):
         # clear the whole picture, not just `armed` — leaving the last-applied
         # mode/hardening/vpn behind makes a disarmed daemon look like it is
         # still enforcing something
@@ -3581,6 +3633,15 @@ class Service:
             log(f"{method} failed: {e}")
             invocation.return_dbus_error(f"{IFACE}.Error", str(e))
 
+    def _promoted(self):
+        """Applied settings take effect — and disarmed, the status still has
+        to show them: it named the previous connection until the next arm
+        (seen on the test box after `vpn <name>` + `apply` while disarmed)."""
+        if self.cfg["armed"]:
+            self.ks.sync()
+        else:
+            self.ks._status_disarmed()
+
     def _dispatch(self, method, params):
         cfg = self.cfg
         if method == "Arm":
@@ -3602,8 +3663,8 @@ class Service:
             self.ks.request_mode(str(params.unpack()[0]).strip())
             return None
         if method == "Apply":
-            if cfg.promote(self.ks.refuse_setting) and cfg["armed"]:
-                self.ks.sync()
+            if cfg.promote(self.ks.refuse_setting):
+                self._promoted()
             self._emit_changed()
             return None
         if method == "Revert":
@@ -3645,8 +3706,8 @@ class Service:
                 raise ValueError(why)
             cfg.set_pending(key, val)
             if truthy(cfg["instant_apply"]):
-                if cfg.promote(self.ks.refuse_setting) and cfg["armed"]:
-                    self.ks.sync()
+                if cfg.promote(self.ks.refuse_setting):
+                    self._promoted()
             self._emit_changed()
             return None
         if method == "ListVpns":

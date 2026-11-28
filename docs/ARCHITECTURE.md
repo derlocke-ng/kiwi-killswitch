@@ -434,6 +434,16 @@ locked, the gateways, resolvers, mesh subnets and domains. The user-facing
 description is [network.md](network.md). Without the file none of the code
 below runs, and status, rulesets and NetworkManager calls are what they were.
 
+**The file adds; it does not take away.** A first cut refused the person's own
+settings while a file was in force and offered only the network's modes, so a
+computer that joined a network lost its own VPN, trusted nodes and DNS choices
+without anyone asking. That was wrong. Now a fourth mode that is never in the
+file, `own`, is the kill switch exactly as without a network, with the person's
+settings; on a computer the file does not lock, `own` and `off` are always
+available and the settings are never refused. In `own`, `apply()` does not
+consult the policy at all and runs the standalone path. Only `locked` (a managed
+computer) removes `own` and refuses the settings.
+
 **The file is untrusted input, validated as a whole.** Every field is checked
 the way a setting is (`NetworkPolicy.from_dict`), and one bad value refuses the
 whole file: half a policy is not a policy. The file must be a regular,
@@ -456,9 +466,11 @@ keeps blocking until someone decides otherwise.
 `mode != off`, recomputed whenever the file or the person's pick changes
 (`follow_policy`). The boot unit reads the policy too and blocks if either the
 saved state or the policy asks for it. The person's pick (`network_mode`) is
-kept across reboots, but only among the file's modes; a file that drops it moves
-the computer to the default and forgets the pick, so it does not jump back when
-the mode returns. A locked policy always means the default.
+kept across reboots: `own` and `off` always, a network mode only while the file
+offers it; a file that drops it moves the computer to the default and forgets
+the pick, so it does not jump back when the mode returns. A locked policy always
+means the default. `Arm(<connection>)` keeps its meaning: protect that
+connection, with the person's settings, which is `own`.
 
 **The modes, in nftables and NetworkManager terms:**
 
@@ -466,6 +478,7 @@ the mode returns. A locked policy always means the default.
 |---|---|---|
 | `full` | the full fail-closed ruleset, exactly as without a network; the exit is the tunnel or a matched gateway's uplink; resolved sends every name (`~.`) to the file's resolvers on that link | `ipv4.never-default no`, `ipv4.dns-search ~<domain>…`, `+ipv4.routes <mesh>`; autoconnect yes and brought up, but on a matched gateway's LAN autoconnect no and not brought up |
 | `network` | output only, `policy accept`; mesh subnets dropped on every interface but the tunnel (or a matched gateway's uplink); DNS (udp/53, tcp/53, tcp/853) accepted only to the file's resolvers and only out the tunnel or gateway, dropped otherwise; resolved sends every name there | `never-default yes`, the same domains and routes, autoconnect and up as in `full` |
+| `own` | the standalone ruleset with the person's own VPN, nodes and DNS, exactly as without a file | autoconnect no, brought down once on the way in (left alone if it is the person's pick); left up in its full-tunnel shape it would own the default route |
 | `off` | no tables | autoconnect no, brought down once on the way in |
 
 The mesh routes are there because NetworkManager adds **no** peer route for a
@@ -499,11 +512,12 @@ connection down is already handled, and nothing else would ask again until the
 5-minute resync. On a gateway's LAN it is skipped and autoconnect is switched
 off, because NetworkManager starts an autoconnect profile the moment the flag
 is set; the hardware test caught exactly that, a tunnel coming up next to the
-gateway. "Down" happens once, on the way into `off`, so a person who brings it
-up by hand while off is left alone.
+gateway. "Down" happens once, on the way into `off` or `own`, so a person who
+brings it up by hand meanwhile is left alone.
 
-**Locked.** A locked policy refuses `SetMode` to anything but the default,
-`Disarm`, and `Arm` with another connection, all with a reason. It also refuses
+**Locked.** A locked policy refuses `SetMode` to anything but the default
+(`own` included), `Disarm`, `Arm` with another connection and the settings of
+`own`, all with a reason. It also refuses
 the settings that would turn `full` into `off` by another name (`bypass_subnets`,
 `allow_lan`, `mgmt_subnets`, `hardening=standard`, `developer_mode`,
 `deadman_sec`), drops such a change if it was staged before the lock, and the
