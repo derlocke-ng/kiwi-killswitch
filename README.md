@@ -44,10 +44,11 @@ firewall. So enforcement lives in the daemon, and the UI only asks.
 - **Bad input cannot take the firewall down.** Every value is checked when you set it
   and again when it is written into a ruleset; if a ruleset is rejected anyway, a hard
   block loads, and below that a lockdown no setting can break.
-- **Pick a connection, then Apply.** The front page lists your VPN connections; tick
-  the one to protect. Changes are staged, so you can reconfigure from "home LAN +
-  kiwi-node" to "tethering + VPN" *while already on tethering* and then hit Apply —
-  one atomic transaction, no window, never a disarm in between.
+- **Pick a connection; settings wait for Apply.** The app's front page lists your VPN
+  connections; ticking one protects it at once. Changed settings are staged, so you
+  can reconfigure from "home LAN + kiwi-node" to "tethering + VPN" *while already on
+  tethering* and then hit Apply — one atomic transaction, no window, never a disarm
+  in between.
 - **Trusted kiwi-nodes.** A gateway that already tunnels for you, matched on IP **and**
   MAC, can stand in for the VPN on its own network. Opt-in — never inferred.
 - **One VPN, enforced.** Only the selected connection's server is reachable. Any other
@@ -82,7 +83,7 @@ locked out. Add `--purge` to drop the saved settings too.
 
 **Quick Settings** → *Kill Switch* to arm, disarm and pick which VPN is protected.
 **Kiwi Kill Switch** in the app grid for everything else — the connection list is on
-its front page.
+its front page. [docs/app.md](docs/app.md) describes the app.
 
 ```bash
 kiwi-killswitch status                   # what is enforced right now
@@ -102,7 +103,7 @@ Settings are **staged** until you apply. `kiwi-killswitch pending` shows what is
 
 A work VPN often carries only the company's networks and names, and the rest of your
 traffic should go out directly. For such a connection turn on **Only its networks**
-(the switch under it in Quick Settings, or `kiwi-killswitch split on <name>`). Then the
+(the switch under it in Quick Settings and in the app, or `kiwi-killswitch split on <name>`). Then the
 kill switch sends its networks only through it (they are blocked, not sent onto the
 LAN, while it is down), sends only its DNS domains to its resolver, and leaves
 everything else as it is. This is not a kill switch, and it is never shown as one.
@@ -187,7 +188,7 @@ kiwi-killswitch mode network    # switch to another one
 kiwi-killswitch arm my-vpn      # protect your own connection: mode own
 ```
 
-Quick Settings keeps one list, as before: the network ("home (Kiwi network)"), your own
+Quick Settings and the app keep one list, as before: the network ("home (Kiwi network)"), your own
 VPN connections, Off. When the network is the pick, a switch under it, "Only the
 network", chooses between `full` and `network`. A network can lock a computer to one
 mode; then only the network's entry is shown, marked "Set by your network", and

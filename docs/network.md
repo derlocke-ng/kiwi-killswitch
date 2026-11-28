@@ -85,7 +85,7 @@ would block the LAN itself. The journal says so.
 
 ## Picking a mode
 
-Quick Settings shows one list of things to protect, as without a network:
+Quick Settings and the app show one list of things to protect, as without a network:
 the network itself first ("home (Kiwi network)"), then your own VPN
 connections, then Off. When the network is the pick, one switch under it,
 "Only the network", chooses between its two modes: off is `full`, on is
@@ -141,15 +141,15 @@ netsettings` checks every cell of this table.
 
 **Only its networks**, for one of your own connections, is not one of the
 settings above but a choice per connection (`kiwi-killswitch split on <name>`,
-or the switch under the connection in Quick Settings). It applies without a
+or the switch under the connection in Quick Settings and in the app). It applies without a
 file and in `own`; in `full` and `network` it is kept but not used, because the
 network's own connection is in use; on a locked computer it is refused.
 
 ## A locked computer
 
 With `"locked": true` the computer always uses the file's `default`. In Quick
-Settings and the app only the network's modes are shown, marked "Set by your
-network", and none can be changed. Picking another mode, `own` included,
+Settings and the app only the network's entry is shown, marked "Set by your
+network", and nothing can be changed. Picking another mode, `own` included,
 turning the switch off and arming another connection are refused with the
 reason, and so are the settings of `own`: `vpn`, `mode`, `trusted_node`,
 `auto_node`, `dns_mode`, `dns_custom`, `dns_dot` and `dns_search`.

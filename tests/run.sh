@@ -29,15 +29,41 @@ for g in "${groups[@]}"; do
     state="$(mktemp -d)"
     wrap=""
     if [[ $g == gui ]]; then
-        # Not in a namespace: it needs a display. It gets its own — a headless
-        # compositor on a private session bus — so no window appears on the
-        # real desktop and nothing here can reach the real session.
+        # It needs a display, and gets its own: a headless compositor. Nothing
+        # here may touch the desktop's session, so it also gets its own runtime
+        # folder and buses that cannot start anything — a bus started on the
+        # desktop's runtime folder once started a second document portal, and
+        # the desktop lost /run/user/$UID/doc. The app runs in a user + network
+        # namespace beside the real daemon (lab.py _serve), as `dbus` does.
         if ! command -v mutter >/dev/null 2>&1 || ! command -v dbus-run-session >/dev/null 2>&1; then
             echo "== gui"; echo "  skip  (needs mutter and dbus-run-session)"; rm -rf "$state"; continue
         fi
-        out="$(GUI_RESULT="$state/gui" timeout 90 dbus-run-session -- mutter --headless --wayland \
+        base="/run/user/$(id -u)"; [[ -w $base ]] || base="$state"
+        rt="$(mktemp -d "$base/ks-gui.XXXXXX")"; chmod 700 "$rt"
+        cat > "$state/bus.conf" <<EOF
+<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig><type>session</type><keep_umask/><listen>unix:dir=$rt</listen><auth>EXTERNAL</auth>
+<policy context="default"><allow send_destination="*" eavesdrop="true"/><allow eavesdrop="true"/><allow own="*"/></policy>
+</busconfig>
+EOF
+        # shellcheck disable=SC2016  # expanded by the inner shell, on purpose
+        out="$(XDG_RUNTIME_DIR="$rt" GDK_DEBUG=no-portals GIO_USE_VFS=local GUI_RESULT="$state/gui" \
+            LAB_DIR="$state" HOME="$state" XDG_CONFIG_HOME="$state/config" XDG_DATA_HOME="$state/data" \
+            XDG_CACHE_HOME="$state/cache" \
+            timeout 180 dbus-run-session --config-file="$state/bus.conf" -- mutter --headless --wayland \
             --no-x11 --wayland-display "ks-test-$$" --virtual-monitor 900x1000 -- \
-            python3 -B "$here/gui_smoke.py" 2>/dev/null)"
+            unshare -Urnm bash -c '
+                mount -t sysfs sysfs /sys 2>/dev/null
+                ip link set lo up
+                exec dbus-run-session --config-file="$1" -- python3 -B "$0/gui_smoke.py"' \
+            "$here" "$state/bus.conf" 2>/dev/null)"
+        # whatever is left of it: only what runs with this throwaway folder
+        for p in /proc/[0-9]*; do
+            { tr '\0' '\n' < "$p/environ"; } 2>/dev/null | grep -qx "XDG_RUNTIME_DIR=$rt" \
+                && kill "${p#/proc/}" 2>/dev/null
+        done
+        rm -rf "$rt"
         grep -E '^(== |  )' <<<"$out"
         o=$(grep -c '^  ok ' <<<"$out"); f=$(grep -c '^  FAIL' <<<"$out")
         ok=$((ok + o)); fail=$((fail + f))
