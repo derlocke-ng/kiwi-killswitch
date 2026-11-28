@@ -1,0 +1,153 @@
+# On a Kiwi network
+
+A computer that belongs to a [Kiwi Network](https://kiwi-network.eu) gets a
+policy from that network: which of the network's modes it may use, which one
+it starts in, and whether the person at the computer may change it. The kill
+switch enforces that policy. kiwi-server's client agent, which runs as root on
+the computer, writes it to one file. Without that file the kill switch behaves
+exactly as it does on any other computer.
+
+This page is for people whose computer is on a Kiwi network, and for whoever
+writes the file.
+
+## The file
+
+The policy is `/etc/kiwi-killswitch/network.json`. It must be a regular file
+owned by root that only root can write (mode `0644`), and it is replaced whole
+by a rename, never edited in place. The kill switch only reads it.
+
+```json
+{
+  "version": 1,
+  "network": "home",
+  "vpn": "kiwi-home",
+  "modes": ["vpn", "split", "dns", "off"],
+  "default": "vpn",
+  "locked": false,
+  "gateways": [{"name": "home gateway", "ip": "192.168.2.69",
+                "macs": ["aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:02"]}],
+  "dns": ["10.9.0.1"],
+  "mesh": ["10.9.0.0/16"],
+  "domains": ["home"]
+}
+```
+
+| field | what it means |
+|---|---|
+| `version` | The format. This kill switch reads version `1`. |
+| `network` | The network's short name, shown in Quick Settings, the app and the status. |
+| `vpn` | The network's own NetworkManager connection (WireGuard). It is the protected connection. |
+| `modes` | The modes this computer may use, at least one. |
+| `default` | The mode the computer starts in. It must be one of `modes`. |
+| `locked` | `true` makes this a managed computer: the network's file decides the mode, and the person cannot change it. |
+| `gateways` | Machines that already tunnel for the network. On their LAN they stand in for the VPN. Each has a `name`, an `ip` and one or more `macs`. |
+| `dns` | The network's resolvers. |
+| `mesh` | The network's VPN subnets, the addresses that are reached through the network. |
+| `domains` | The network's DNS domains, for example `home` for names like `nas.home`. |
+
+All ten fields are required. A gateway needs at least one MAC address: a
+gateway the network vouches for is trusted without you opting in, so the weak
+match on the IP address alone, which a trusted node you add by hand may use,
+is not offered here. A gateway whose address moves between machines (a
+floating address) lists the MAC of every machine it can be on.
+
+## The modes
+
+| mode | what the kill switch does | what it does with the network's connection |
+|---|---|---|
+| `vpn` | It is fail-closed: traffic leaves only through the network's connection, and DNS goes to the network's resolvers inside it. If the connection is down, everything is blocked. On the LAN of one of the network's gateways, recognised by its IP address and one of its MAC addresses, that gateway stands in for the connection. | It becomes the default route, the network's domains are routed to it, the mesh subnets are routed through it, and it connects by itself. |
+| `split` | It is not a kill switch. Only the mesh subnets and the network's domains go through the connection; everything else uses the local network as usual. The mesh subnets are blocked on every other interface, so they cannot leak onto a foreign LAN while the connection is down. | It is never the default route, the network's domains are routed to it, the mesh subnets are routed through it, and it connects by itself. |
+| `dns` | It is not a kill switch. Every DNS query goes to the network's resolvers through the connection, or through a gateway on its LAN. Other resolvers cannot be reached. Everything else uses the local network as usual. | The same as `split`. |
+| `off` | The kill switch is off and changes nothing. | It is brought down once, and it no longer connects by itself. |
+
+In `vpn`, `split` and `dns` the kill switch also brings the connection up when
+it is down, at most every 30 seconds. On the LAN of one of the network's
+gateways it does not: the gateway stands in, and the connection may stay down.
+
+**`split` and `dns` are not leak protection.** Traffic outside the network
+leaves with your real address. Quick Settings and the app never show them as
+protected.
+
+A mesh subnet that overlaps a network the computer is already on, for example
+a gateway's LAN inside the mesh, is not blocked on the other interfaces: that
+would block the LAN itself. The journal says so.
+
+## Picking a mode
+
+In Quick Settings and in the app, the network's name replaces the list of VPN
+connections, and the modes it allows are offered there. From a terminal:
+
+```bash
+kiwi-killswitch mode            # the network, this computer's mode, the modes it may use
+kiwi-killswitch mode split      # switch to split
+kiwi-killswitch status          # everything, the network's policy included
+```
+
+Turning the switch on picks the mode you were in, or the network's default if
+that was `off`. Turning it off picks `off`, if the network allows it.
+
+Your pick is kept across reboots. If the network's file no longer allows it,
+the computer moves to the file's `default`, and the journal says why.
+
+While the file is in force, the settings the network decides are refused with
+a reason: `vpn`, `mode`, `trusted_node`, `auto_node`, `dns_mode`,
+`dns_custom`, `dns_dot` and `dns_search`. They are kept for the time the
+computer is no longer on the network.
+
+## A locked computer
+
+With `"locked": true` the computer always uses the file's `default`. In Quick
+Settings and the app the modes are shown, marked "Set by your network", and
+cannot be changed. Picking another mode, turning the switch off and arming
+another connection are refused with the reason.
+
+The settings that would let traffic leave outside the tunnel, or switch the
+protection off unattended, are refused as well: `bypass_subnets`,
+`allow_lan`, `mgmt_subnets`, `developer_mode`, `deadman_sec`, and `hardening`
+set to `standard`. A change to one of them that was staged before the lock
+came is dropped at Apply. The auto-disarm timer (deadman) does not turn a
+locked computer off.
+
+Root still has a way out: `kiwi-killswitchd --panic` (or `kiwi-killswitch
+panic`) removes all protection and sets the network's current policy aside
+until the network sends a different one. The file itself is not touched.
+
+## A file that cannot be used
+
+A file with any field the kill switch cannot use is refused as a whole. It is
+not half applied. The same goes for a file that is not valid JSON, is larger
+than 64 KiB, is a symbolic link, or can be written by a user other than root.
+
+When a file is refused, the last good policy stays in force: the kill switch
+never opens up because of a bad file. The reason is in the journal
+(`journalctl -u kiwi-killswitchd`), in `network_error` in
+`kiwi-killswitch status`, and in a banner in the app. If there never was a good
+file, the kill switch behaves as if there were no file.
+
+## When the file goes away
+
+When the network removes the file, the computer is no longer on a Kiwi
+network. Your own settings apply again, and the kill switch stays armed or
+disarmed as it was, so a computer that was in `vpn` mode keeps blocking until
+you pick a connection or turn it off. The network's connection is left as it
+is.
+
+## What the network's connection needs
+
+The kill switch changes only the connection named in `vpn`, never another
+one. For `vpn` mode to carry all traffic, the WireGuard peer of that connection
+has to allow every address (`AllowedIPs = 0.0.0.0/0`); with only the mesh
+allowed, WireGuard drops everything else and `vpn` mode blocks it. The kill
+switch does not change a peer's allowed addresses.
+
+If the connection has IPv6 switched off, which is how kiwi-server creates it,
+IPv6 mesh subnets get no route. The journal says so.
+
+## Known gaps
+
+- The modes are tested in network namespaces with real nftables and routing
+  (`tests/run.sh`), but not yet against a real NetworkManager and a real
+  network on hardware. The sequence for that is in
+  [RUNBOOK.md](RUNBOOK.md#20-a-kiwi-networks-modes).
+- `split` and `dns` steer only this computer. Containers and virtual machines
+  that route through it are not forced to the network's resolvers.

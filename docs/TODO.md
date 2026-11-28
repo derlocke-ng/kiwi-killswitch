@@ -5,6 +5,40 @@ as the code.
 
 ## Done
 
+### 2026-11-28 — 0.3.0: a Kiwi network's policy
+
+kiwi-killswitch enforces a Kiwi network's per-computer policy, which
+kiwi-server's client agent writes to `/etc/kiwi-killswitch/network.json`
+(the contract: [network.md](network.md); the design: ARCHITECTURE.md, "A Kiwi
+network's policy"). Without the file nothing changes: the 195 checks from
+before pass unchanged, and `netabsent` checks that no NetworkManager connection
+is touched and no setting refused.
+
+- Modes `vpn` (the full kill switch, the network's gateways standing in on
+  their LAN, matched on IP and any of several MACs), `split` and `dns` (open,
+  the mesh only through the network, in `dns` every lookup to its resolvers),
+  `off`. The person's pick is kept across reboots, among the file's modes.
+- `locked`: SetMode, Disarm, Arm with another connection and the hole-opening
+  settings are refused with a reason; the deadman does not disarm. `--panic`
+  sets the policy aside by its hash until the network sends a new one.
+- A bad file is refused as a whole, the last good policy stays (kept in
+  `config.json`), the reason is in the journal and the status.
+- The one exception to "never drive a connection": the network's own, through
+  `NetConn` (never-default, dns-search, mesh routes, autoconnect, up/down).
+- D-Bus `SetMode`; CLI `kiwi-killswitch mode`; Quick Settings and the app show
+  the network's name and exactly its modes. `install.sh uninstall --purge`
+  keeps `network.json`.
+- Tests: 11 `net*` groups (real nftables and traffic in namespaces, a stand-in
+  for NetworkManager's profile) and `ext`, the first test of the extension:
+  the real `extension.js` under gjs against the real daemon. It found a bug on
+  its first run (a refusal notification read "true").
+- Checked read-only on the test box: its NetworkManager 1.56 prints the
+  properties `NetConn` parses in the form it expects, a missing profile exits
+  10, `-w 0` is accepted; `nmcli --offline` confirmed the `modify` arguments.
+
+Not verified: the modes against a real NetworkManager, resolved and a real
+gateway. The sequence is RUNBOOK §20; installing needs root on the test box.
+
 ### 2026-10-28 — 0.2.3: the kiwi-icons icon
 
 The settings app had a generic theme icon (`channel-secure-symbolic`), and
@@ -400,6 +434,11 @@ means what it says and the settings app greys out the picker while it is on.
 
 ## Next
 
+- [ ] Run RUNBOOK §20 on the test box: every network mode against a real
+      NetworkManager, resolved and gateway; locked; a refused file.
+- [ ] kiwi-server's agent: for `vpn` mode the network's connection needs a peer
+      with `AllowedIPs 0.0.0.0/0` (the kill switch does not change peers), and
+      IPv6 mesh subnets need IPv6 enabled on the profile.
 - [ ] Confirm the repo/org name and D-Bus name before first publish. Currently
       assumed: `github.com/derlocke-ng/kiwi-killswitch`,
       `eu.kiwinetwork.KillSwitch`, extension `kiwi-killswitch@kiwi-network.eu`.
@@ -438,5 +477,11 @@ means what it says and the settings app greys out the picker while it is on.
 - A trusted node saved **without a MAC** is matched on its gateway address alone.
 - Any `wheel` process can disarm without a password. That is what "no prompt,
   ever" means; the bus policy is the boundary.
-- Node mode (`mode=node`) is not leak protection and the UI says so.
+- Node mode (`mode=node`) is not leak protection and the UI says so. Neither
+  are a Kiwi network's `split` and `dns`.
+- A network's `split` and `dns` modes steer this computer only: forwarded
+  traffic (containers, VMs) is not forced to the network's resolvers.
+- `install.sh uninstall` on a locked computer goes through `--panic`, which sets
+  the network's policy aside; a reinstall stays off until the network sends a
+  new file.
 - Two enforcers fight. Do not run this alongside `nova-killswitch` / `nova-vpn`.

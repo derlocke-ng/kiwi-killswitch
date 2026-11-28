@@ -177,8 +177,16 @@ sys_uninstall() {
         ReloadConfig 2>/dev/null || true
     systemctl daemon-reload
     if [[ $PURGE == 1 ]]; then
-        rm -rf /etc/kiwi-killswitch
-        say "removed, settings included (--purge)."
+        # our own files only: network.json is a Kiwi network's, written by
+        # kiwi-server's agent, and not ours to delete
+        rm -f /etc/kiwi-killswitch/config.json /etc/kiwi-killswitch/config.json.bak \
+              /etc/kiwi-killswitch/config.json.tmp /etc/kiwi-killswitch/config.json.bak.tmp
+        rmdir /etc/kiwi-killswitch 2>/dev/null || true
+        if [[ -e /etc/kiwi-killswitch/network.json ]]; then
+            say "removed, settings included (--purge). Kept network.json — it belongs to your Kiwi network."
+        else
+            say "removed, settings included (--purge)."
+        fi
     else
         say "removed. Kept /etc/kiwi-killswitch (your settings) — uninstall with --purge to drop them too."
     fi

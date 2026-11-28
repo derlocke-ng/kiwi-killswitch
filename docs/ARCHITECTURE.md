@@ -206,9 +206,10 @@ deletes that entire mechanism, and with it the most fragile code in the design.
 
 Enforcement is **firewall-only**: only the selected connection's endpoints are
 reachable, so any other tunnel simply cannot complete a handshake. The daemon
-never calls `nmcli connection up/down`. A daemon that downs connections races
-NetworkManager's autoconnect forever, and it takes away a decision that belongs
-to the user.
+never calls `nmcli connection up/down` on a connection of yours. A daemon that
+downs connections races NetworkManager's autoconnect forever, and it takes away
+a decision that belongs to the user. The one exception is a Kiwi network's own
+connection, below.
 
 Verified: armed for a WireGuard connection, starting `riseup-ovpn` left
 NetworkManager reporting it active while **no `tun0` was ever created** — its
@@ -420,6 +421,90 @@ against the current gateway, which meant a setup saying "protect me with VPN X"
 would silently drop the VPN whenever the gateway happened to be in the nodes list.
 Merely being on a known LAN must not disable the VPN the user asked for.
 
+## A Kiwi network's policy
+
+On a computer that belongs to a Kiwi network, kiwi-server's client agent (root)
+writes `/etc/kiwi-killswitch/network.json`: the network's connection, the modes
+the computer may use (`vpn`, `split`, `dns`, `off`), its default, whether it is
+locked, the gateways, resolvers, mesh subnets and domains. The user-facing
+description is [network.md](network.md). Without the file none of the code
+below runs, and status, rulesets and NetworkManager calls are what they were.
+
+**The file is untrusted input, validated as a whole.** Every field is checked
+the way a setting is (`NetworkPolicy.from_dict`), and one bad value refuses the
+whole file: half a policy is not a policy. The file must be a regular,
+root-owned file that only root can write, opened with `O_NOFOLLOW`, at most
+64 KiB, because it decides which gateways are trusted without the person
+opting in. All ten fields are required; a missing `locked` read as `false`
+would be a bad file quietly unlocking a managed computer. A gateway needs at
+least one MAC, for the same reason: the IP-only match a hand-made node may use
+is not offered to a policy nobody at the computer agreed to.
+
+**A refused file never opens anything.** The last good policy is kept in
+`config.json` (`network`, with its sha256) and stays in force; the reason goes
+to the journal and to `network_error` in the status. With no good policy ever
+seen, the daemon carries on as without a file. A missing file is different: it
+is the network letting go, so the remembered policy is forgotten, the person's
+own settings apply, and `armed` stays as it was. A computer that was in `vpn`
+keeps blocking until someone decides otherwise.
+
+**While a policy is in force, it is the only writer of `armed`.** `armed` is
+`mode != off`, recomputed whenever the file or the person's pick changes
+(`follow_policy`). The boot unit reads the policy too and blocks if either the
+saved state or the policy asks for it. The person's pick (`network_mode`) is
+kept across reboots, but only among the file's modes; a file that drops it moves
+the computer to the default and forgets the pick, so it does not jump back when
+the mode returns. A locked policy always means the default.
+
+**The modes, in nftables and NetworkManager terms:**
+
+| mode | nftables | the network's NM connection |
+|---|---|---|
+| `vpn` | the full fail-closed ruleset, exactly as without a network; the exit is the tunnel or a matched gateway's uplink, DNS goes to the file's resolvers on that link | `ipv4.never-default no`, `ipv4.dns-search ~<domain>…`, `+ipv4.routes <mesh>`, autoconnect yes, brought up unless a gateway matched |
+| `split` | output only, `policy accept`; mesh subnets dropped on every interface but the tunnel (or a matched gateway's uplink) | `never-default yes`, the same domains and routes, autoconnect yes, up |
+| `dns` | as `split`, plus DNS (udp/53, tcp/53, tcp/853) accepted only to the file's resolvers and only out the tunnel or gateway, dropped otherwise | as `split` |
+| `off` | no tables | autoconnect no, brought down once on the way in |
+
+The mesh routes are there because NetworkManager adds **no** peer route for a
+WireGuard peer with `AllowedIPs 0.0.0.0/0` when `never-default` is set, so split
+mode would otherwise route nothing into the tunnel. A mesh subnet that overlaps a
+network the computer is attached to (not counting tunnels) is left out of the
+block: a gateway's LAN inside the mesh, or a hotel using the same 10.x range,
+would otherwise be cut off, DHCP included.
+
+`split` and `dns` report `state = dns-only`, the word every front-end, old ones
+included, shows as "not protected". A new state word would have fallen into the
+"protected" branch of a toggle installed before network modes existed, and the
+two halves of this app are installed separately.
+
+**The one connection the daemon drives.** Everywhere else the daemon only
+observes connections. The network's connection is different: the network made
+it, and the network's file says how the computer uses it. So `NetConn` owns its
+routing properties and brings it up or down with the mode, for that connection
+only, named from the validated file, after the ruleset is already loaded. It
+reads the profile first and modifies only what differs, so an idle machine
+makes no change; an identical change that NetworkManager does not keep is not
+retried for two minutes, because each re-activation triggers the events that
+would bring the daemon back to retry it. "Up" is rate-limited to once in 30
+seconds and skipped on a gateway's LAN; "down" happens once, on the way into
+`off`, so a person who brings it up by hand while off is left alone.
+
+**Locked.** A locked policy refuses `SetMode` to anything but the default,
+`Disarm`, and `Arm` with another connection, all with a reason. It also refuses
+the settings that would turn `vpn` into `off` by another name (`bypass_subnets`,
+`allow_lan`, `mgmt_subnets`, `hardening=standard`, `developer_mode`,
+`deadman_sec`), drops such a change if it was staged before the lock, and the
+deadman timer does not disarm it. Values already in force when the lock came
+are left as they are. `--panic` stays root's way out: it sets the policy in
+force aside by its hash (`network_aside`) until the network sends a different
+file. Without that, the restarted daemon would arm again at once, and a locked
+computer could never be recovered, nor uninstalled: `install.sh uninstall`
+falls back to `--panic` when `disarm` is refused.
+
+**The file is noticed within a second** through a directory monitor on
+`/etc/kiwi-killswitch` (GIO, local backend only), and the 15-second reconcile
+tick stats it regardless, armed or not.
+
 ## Boot
 
 Two units, because "block early" and "run the daemon" want different orderings:
@@ -456,11 +541,17 @@ recognised by `:44.323`, the SSH session back without a gap in the rules.
 namespaces — real nft, real routing, real sockets, no root, nothing touched on
 the machine. Every check is named for a failure that actually happened. It does
 not replace `docs/RUNBOOK.md`: NetworkManager, resolved and hardware are not in
-it.
+it. The `net*` groups cover a Kiwi network's policy, each mode with real traffic
+where it matters, against a small stand-in for NetworkManager's profile of the
+network's connection. `ext` runs the real Quick Settings extension under plain
+`gjs`, its GNOME Shell imports replaced by `tests/ext_stubs.js`, against the
+real daemon on the test's private bus.
 
 ## Deliberately not done
 
-- **No connection management.** Ever. See above.
+- **No connection management** of your connections. Ever. See above. A Kiwi
+  network's own connection is the single exception, and only while its file is
+  in force.
 - **No DNS interception or redirection**, no dnsmasq in the path, no per-app
   routing, no namespaces.
 - **Nothing in `/usr`** — it is ostree-immutable. Root parts live in `/usr/local`

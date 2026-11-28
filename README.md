@@ -144,6 +144,35 @@ sudo nft delete table inet kiwi_ks
 sudo nft delete table netdev kiwi_ks_egress
 ```
 
+## With a Kiwi network
+
+On a computer that belongs to a [Kiwi Network](https://kiwi-network.eu), the kill
+switch follows that network's policy for this computer. kiwi-server's client agent
+writes it to `/etc/kiwi-killswitch/network.json`: the network's own WireGuard
+connection, the modes this computer may use, the gateways that already tunnel for the
+network, and its resolvers. Without that file nothing changes.
+
+| mode | what happens |
+|---|---|
+| `vpn` | Fail-closed, as described above: everything goes through the network's connection, and DNS goes to the network's resolvers inside it. On the LAN of one of the network's gateways (matched on IP and MAC), that gateway stands in for the connection. |
+| `split` | Only the network's subnets and names go through its connection. Everything else uses the local network directly. |
+| `dns` | Every DNS query goes to the network's resolvers through its connection. Everything else uses the local network directly. |
+| `off` | The kill switch is off and the network's connection is down. |
+
+`split` and `dns` are not a kill switch: traffic outside the network leaves with your
+real address, and the toggle never shows them as protected.
+
+```bash
+kiwi-killswitch mode            # the network, this computer's mode, the modes it may use
+kiwi-killswitch mode split      # switch to another one
+```
+
+Quick Settings and the app show the network's name and offer exactly the modes it
+allows. A network can lock a computer to one mode; the modes are then shown, marked
+"Set by your network", and cannot be changed. A file that cannot be used is refused as
+a whole and the last good policy stays in force. Details are in
+[docs/network.md](docs/network.md).
+
 ## Verifying it is leak-proof
 
 ```bash
