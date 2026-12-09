@@ -10,7 +10,7 @@ from pathlib import Path
 
 from .kit import AppInfo
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 APP = "kiwi-killswitch"
 # The GTK application's id. The desktop entry and the icon are named after it,
 # which is how GNOME on Wayland connects the window to its entry.

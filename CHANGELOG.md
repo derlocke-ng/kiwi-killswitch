@@ -3,6 +3,24 @@
 Releases of kiwi-killswitch. The newest is on top; its heading is the
 version in kiwi.manifest.
 
+## 0.3.1 — unreleased
+
+- **A kiwi-hotspot works while the kill switch is armed.** Armed, the kill
+  switch let this computer ask for an address but not hand one out, so a
+  phone joining a kiwi-hotspot got no address; with `strict` or `paranoid`
+  hardening its packets were also dropped on the way into the hotspot's
+  tunnel. kiwi-hotspot (0.1.5 and later) now leaves a note for other
+  firewalls in `/run/kiwi-hotspot/firewall.json`, and in the full kill
+  switch three things are let through while it is there: DHCP on the access
+  point, forwarding between the access point and the hotspot's tunnel
+  device, and with `paranoid` what the access point's card sends to its
+  clients. None of it leaves the computer another way: the hotspot's devices
+  still go out through their kiwi-proxy exit, which is filtered like
+  everything else here. The note is ignored unless root wrote it, its tunnel
+  is a tun device, its access point is a Wi-Fi card that carries none of
+  this computer's own traffic, and its network is a private one.
+  `docs/ARCHITECTURE.md` has the rules.
+
 ## 0.3.0 — 2026-11-28
 
 - **A Kiwi network's policy.** On a computer that belongs to a Kiwi network,
