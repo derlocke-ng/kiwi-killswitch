@@ -33,6 +33,10 @@ firewall. So enforcement lives in the daemon, and the UI only asks.
   also filters **forwarded** traffic — containers, VMs and Waydroid route through the
   host, and forwarded packets never pass the output hook. *Paranoid* adds a **netdev
   egress** chain on each NIC, the only layer that sees raw-socket traffic.
+- **A kiwi-hotspot keeps working.** While
+  [kiwi-hotspot](https://github.com/derlocke-ng/kiwi-hotspot) (0.1.5 and later) runs an
+  access point, its DHCP and the way into its own tunnel device are let through, and
+  nothing else. Its devices still leave only through their kiwi-proxy exit.
 - **DNS cannot wander off.** Choose: through the VPN, the network's own
   (trusted kiwi-nodes only), or a resolver you pick — applied through
   systemd-resolved's per-link settings, with an nftables backstop that drops every other

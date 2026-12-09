@@ -2047,6 +2047,189 @@ def t_fwd():
         guest.close()
 
 
+HS_SEND = r"""
+import socket, sys, time
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("0.0.0.0", int(sys.argv[1])))
+end = time.time() + float(sys.argv[4])
+while time.time() < end:
+    try: s.sendto(b"x", (sys.argv[2], int(sys.argv[3])))
+    except OSError: pass
+    time.sleep(0.2)
+"""
+HS_RECV = r"""
+import socket, select, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("0.0.0.0", int(sys.argv[1])))
+r, _, _ = select.select([s], [], [], float(sys.argv[2]))
+print("got" if r else "nothing")
+"""
+
+
+def t_hotspot():
+    """kiwi-hotspot's access point under an armed kill switch: its DHCP and its
+    tunnel device are let through, nothing else is, and its note is believed
+    only as far as the machine agrees with it."""
+    import fcntl
+    import select
+    import struct
+    lan, phone = Peer(), Peer()
+    ksd.HOTSPOT_JSON = SCR + "/firewall.json"
+    wifi = {"ap0"}
+    Net.is_wifi = staticmethod(lambda i: i in wifi)
+
+    def note(mode=0o600, **over):
+        d = {"device": "ap0", "tun": "kh-tun", "subnet": "10.42.77.0/24", **over}
+        with open(ksd.HOTSPOT_JSON, "w") as fh:
+            json.dump(d, fh)
+        os.chmod(ksd.HOTSPOT_JSON, mode)
+
+    def no_note():
+        if os.path.exists(ksd.HOTSPOT_JSON):
+            os.remove(ksd.HOTSPOT_JSON)
+
+    try:
+        link(lan)
+        sh("ip", "link", "add", "ap0", "type", "veth", "peer", "name", "sta0")
+        sh("ip", "link", "set", "sta0", "netns", phone.pid)
+        sh("ip", "addr", "add", "10.42.77.1/24", "dev", "ap0")
+        sh("ip", "link", "set", "ap0", "up")
+        phone.run("ip", "link", "set", "lo", "up")
+        phone.run("ip", "addr", "add", "10.42.77.10/24", "dev", "sta0")
+        phone.run("ip", "link", "set", "sta0", "up")
+        phone.run("ip", "route", "add", "default", "via", "10.42.77.1")
+        # the hotspot's tunnel device, a real tun this test reads like the
+        # tunnel program would
+        tun = os.open("/dev/net/tun", os.O_RDWR)
+        fcntl.ioctl(tun, 0x400454CA, struct.pack("16sH", b"kh-tun", 0x0001 | 0x1000))
+        sh("ip", "addr", "add", "198.18.0.1/24", "dev", "kh-tun")
+        sh("ip", "link", "set", "kh-tun", "up")
+        with open("/proc/sys/net/ipv4/ip_forward", "w") as fh:
+            fh.write("1")
+        time.sleep(1.5)
+
+        def drain():
+            while select.select([tun], [], [], 0)[0]:
+                os.read(tun, 2000)
+
+        def into_tunnel():
+            """A packet of the phone's arrives on the tunnel device."""
+            drain()
+            phone.run("ping", "-c2", "-i0.3", "-W1", "198.18.0.2")
+            end = time.time() + 1.0
+            while time.time() < end:
+                if select.select([tun], [], [], 0.2)[0]:
+                    pkt = os.read(tun, 2000)
+                    if pkt[12:16] == socket.inet_aton("10.42.77.10"):
+                        return True
+            return False
+
+        def dhcp_in():
+            """The phone's request (68 -> 67) reaches a server on this machine."""
+            rx = subprocess.Popen([sys.executable, "-c", HS_RECV, "67", "2.5"],
+                                  stdout=subprocess.PIPE, text=True)
+            time.sleep(0.4)
+            tx = phone.popen("python3", "-c", HS_SEND, "68", "10.42.77.1", "67", "1.5")
+            got = rx.communicate()[0].strip() == "got"
+            tx.wait()
+            return got
+
+        def dhcp_out():
+            """This machine's answer (67 -> 68) reaches the phone."""
+            rx = phone.popen("python3", "-c", HS_RECV, "68", "2.5")
+            time.sleep(0.4)
+            tx = subprocess.Popen([sys.executable, "-c", HS_SEND, "67", "10.42.77.10", "68", "1.5"])
+            got = rx.communicate()[0].strip() == "got"
+            tx.wait()
+            return got
+
+        def apply(cfg, ks, ev=None):
+            return ksd.nft_apply(ks.fw.full(ev or mkev(), cfg.settings(), []))
+
+        check("baseline: the phone's packets reach the tunnel device", into_tunnel())
+        check("baseline: dhcp both ways", dhcp_in() and dhcp_out())
+
+        cfg, ks = fresh()
+        no_note()
+        apply(cfg, ks)
+        check("armed, no hotspot: dhcp toward this machine is dropped", not dhcp_in())
+        check("...and so is a dhcp answer from it", not dhcp_out())
+        check("...and nothing is forwarded into a tun device", not into_tunnel())
+
+        note()
+        check("with the hotspot's note the ruleset loads", apply(cfg, ks))
+        check("the phone gets its lease: request in", dhcp_in())
+        check("...and the answer out", dhcp_out())
+        check("its packets reach the hotspot's tunnel device", into_tunnel())
+        fwd = chain("forward")
+        check("...and the way back is open from that device only",
+              'iifname "kh-tun" oifname "ap0" accept' in fwd, fwd)
+        check("the phone still cannot go out through the LAN",
+              "1 received" not in phone.run("ping", "-c1", "-W1", "10.9.0.2")
+              and "1 received" not in phone.run("ping", "-c1", "-W1", "203.0.113.9"))
+        check("the dhcp answer is open on the access point only",
+              'oifname "ap0" udp sport 67' in chain("output")
+              and not probe(lan, [("leak", socket.AF_INET, "203.0.113.9")], secs=2.5))
+        out_lan = subprocess.Popen([sys.executable, "-c", HS_SEND, "67", "10.9.0.2", "68", "1.5"])
+        rx = lan.popen("python3", "-c", HS_RECV, "68", "2.5")
+        check("...a 67 -> 68 packet toward the LAN is still dropped",
+              rx.communicate()[0].strip() == "nothing")
+        out_lan.wait()
+
+        # hardening: standard has no forward chain to open, paranoid has one more layer
+        cfg, ks = fresh(hardening="standard")
+        apply(cfg, ks)
+        check("standard: dhcp is let through as well", dhcp_in() and dhcp_out())
+        fake_physical("ap0", "lan0")
+        cfg, ks = fresh(hardening="paranoid", hardening_confirmed=True)
+        ok = apply(cfg, ks)
+        egress = sh("nft", "list", "chain", "netdev", ksd.NETDEV_TABLE, "egress_ap0")
+        check("paranoid: loads, and the access point's card may send to its clients",
+              ok and "10.42.77.0/24" in egress and "hotspot dhcp" in egress, egress)
+        check("paranoid: the lease still gets out", dhcp_out())
+        check("paranoid: the LAN card got none of it",
+              "hotspot" not in sh("nft", "list", "chain", "netdev", ksd.NETDEV_TABLE, "egress_lan0"))
+
+        # the note is believed only as far as the machine agrees
+        cfg, ks = fresh()
+        for why, kw in (("a real card as its tunnel", {"tun": "lan0"}),
+                        ("a tunnel that does not exist", {"tun": "nope0"}),
+                        ("an access point that is no Wi-Fi card", {"device": "lan0"}),
+                        ("a public network", {"subnet": "8.8.8.0/24"}),
+                        ("a network that is none", {"subnet": "10.42.77.0/24; accept"}),
+                        ("an interface name nft would choke on", {"device": 'ap0" accept #'}),
+                        ("a file others can write", {"mode": 0o666})):
+            wifi.add("lan0") if kw.get("tun") == "lan0" else wifi.discard("lan0")
+            note(**kw)
+            ok = apply(cfg, ks)
+            check(f"a note with {why} opens nothing",
+                  ok and "hotspot" not in sh("nft", "list", "table", "inet", ksd.TABLE))
+        wifi.discard("lan0")
+        note()
+        check("a note naming the exit itself opens nothing",
+              apply(cfg, ks, mkev(exit="kh-tun"))
+              and "hotspot" not in sh("nft", "list", "table", "inet", ksd.TABLE))
+        with open(ksd.HOTSPOT_JSON, "w") as fh:
+            fh.write("{not json")
+        check("a broken note opens nothing, and the ruleset still loads",
+              apply(cfg, ks) and "hotspot" not in sh("nft", "list", "table", "inet", ksd.TABLE))
+
+        # the daemon notices the hotspot coming and going without a link event
+        note()
+        before = Net.fingerprint()
+        no_note()
+        check("the drift check sees the note come and go", Net.fingerprint() != before)
+        apply(cfg, ks)
+        # (not asked of dhcp_in(): its flow from above is still tracked, and
+        # the input chain accepts established flows whoever opened them)
+        check("hotspot stopped: its openings are gone",
+              "hotspot" not in sh("nft", "list", "table", "inet", ksd.TABLE) and not into_tunnel())
+        os.close(tun)
+    finally:
+        lan.close()
+        phone.close()
+
+
 def t_churn():
     sh("ip", "link", "add", "nic0", "type", "dummy")
     sh("ip", "link", "set", "nic0", "up")
@@ -2212,7 +2395,7 @@ def serve(fast=False):
 GROUPS = {"validate": t_validate, "rulesets": t_rulesets, "failclosed": t_failclosed,
           "inject": t_inject, "mgmt": t_mgmt, "endpoints": t_endpoints, "net6": t_net6,
           "arp": t_arp, "classify": t_classify, "nm": t_nm, "fwd": t_fwd, "churn": t_churn,
-          "monitor": t_monitor, "dbus": t_dbus,
+          "monitor": t_monitor, "dbus": t_dbus, "hotspot": t_hotspot,
           "netfile": t_netfile, "netabsent": t_netabsent, "netfull": t_netfull,
           "netgateway": t_netgateway, "netnetwork": t_netnetwork, "netoff": t_netoff, "netbad": t_netbad, "netlocked": t_netlocked,
           "netown": t_netown, "netsettings": t_netsettings, "ownsplit": t_ownsplit,

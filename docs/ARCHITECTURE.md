@@ -152,6 +152,48 @@ Consequences that are easy to get wrong:
   a previously-confirmed setup, because the allow-list is built from settings
   that may have changed since.
 
+### A kiwi-hotspot
+
+kiwi-hotspot makes this computer an access point whose devices go out through
+one kiwi-proxy exit. That is three things the drop policies stop: the computer
+answers DHCP (it is the *server* there; the rules above only let it be a
+client), it forwards the devices' packets into the hotspot's own tun device
+(`kh-tun`), and with `paranoid` its Wi-Fi card sends to the devices.
+
+kiwi-hotspot writes `/run/kiwi-hotspot/firewall.json` before it brings anything
+up and removes it before it takes anything down:
+
+```json
+{"device": "wlp4s0", "tun": "kh-tun", "subnet": "10.42.77.0/24"}
+```
+
+While the note is there, `full()` adds:
+
+| chain | rule |
+|---|---|
+| `input` | `iifname DEVICE udp sport 68 udp dport 67 accept` |
+| `output` | `oifname DEVICE udp sport 67 udp dport 68 accept` |
+| `forward` (`strict`, `paranoid`) | `iifname DEVICE oifname TUN accept` and the reverse |
+| netdev egress of DEVICE (`paranoid`) | `udp sport 67 udp dport 68 accept`, `ip daddr SUBNET accept` |
+
+None of these is a way out. The tun device leads to a program on this computer
+that speaks SOCKS5 to the exit over loopback, and what the exit then sends is
+forwarded or dropped by the rules that were already there.
+
+`read_hotspot()` believes the note only as far as the machine agrees: a regular
+file owned by root that no one else can write; `tun` exists, has `tun_flags`
+and sits on no hardware (forwarding is opened *toward* it, so a real card there
+would be a hole past the tunnel); `device` is a Wi-Fi card and is not the exit,
+the kernel's route for general traffic, the protected tunnel or a gateway's
+uplink; `subnet` is a private IPv4 network. Otherwise nothing is added, and the
+hotspot's devices get nothing.
+
+The note's size and time are part of `Net.fingerprint()`, so the reconcile tick
+picks up a hotspot that started or stopped without a link event. The fallback
+rulesets (`hard_block`, `lockdown`) carry none of it. The other modes have
+accept policies and need none. `tests/run.sh hotspot` covers it in namespaces;
+with real Wi-Fi it is not tested yet.
+
 ### The `forward` chain
 
 `ip_forward` is commonly 1 on a developer workstation (podman, libvirt, Waydroid).

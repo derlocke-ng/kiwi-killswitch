@@ -59,6 +59,9 @@ CONFIG_JSON = os.path.join(STATE_DIR, "config.json")
 # Ours to read, never to write. Absent: everything behaves as it always has.
 NETWORK_JSON = os.path.join(STATE_DIR, "network.json")
 RUNTIME_RULESET = "/run/kiwi-killswitch.nft"
+# kiwi-hotspot's note for other firewalls: its access point, its tunnel device
+# and its clients' network. Root writes it into a root-only folder.
+HOTSPOT_JSON = "/run/kiwi-hotspot/firewall.json"
 BOOT_RULESET = "/run/kiwi-killswitch-boot.nft"
 
 TABLE = "kiwi_ks"                 # inet: output / input / forward
@@ -1237,6 +1240,10 @@ class Net:
                 and os.path.exists(f"/sys/class/net/{ifc}/device"))
 
     @staticmethod
+    def is_wifi(ifc):
+        return os.path.exists(f"/sys/class/net/{ifc}/phy80211")
+
+    @staticmethod
     def physical_under(ifc, _depth=0):
         """The real NICs an interface ultimately sends through — itself if it
         is one, else whatever it is stacked on (sysfs `lower_*` links)."""
@@ -1751,7 +1758,78 @@ class Net:
         return (run(["ip", "-o", "link", "show", "up"]).stdout
                 + Net._LIFETIME.sub("", run(["ip", "-o", "addr", "show"]).stdout)
                 + run(["ip", "-o", "route", "show", "default"]).stdout
-                + Net.route_dev())
+                + Net.route_dev() + hotspot_signature())
+
+
+# ---------------------------------------------------------------------------
+def hotspot_signature():
+    """Changes whenever kiwi-hotspot's note does; part of the drift check."""
+    try:
+        st = os.lstat(HOTSPOT_JSON)
+        return f"hotspot:{st.st_mtime_ns}:{st.st_size}"
+    except OSError:
+        return ""
+
+
+def read_hotspot(ev=None):
+    """kiwi-hotspot's access point, when one is up: {device, tun, subnet}.
+
+    A hotspot turns this machine into a router for its clients: it answers
+    their DHCP and forwards their packets into its own tunnel device, behind
+    which a program hands them to a kiwi-proxy exit over loopback. The kill
+    switch's drop policies stop all three. What full() opens for it is exactly
+    that and no more — and none of it is a way out: the tunnel device leads to
+    a local program, and what the exit then sends is filtered like any other
+    traffic of this machine.
+
+    The note is only believed as far as the machine agrees with it:
+
+    * root wrote it, and nobody else could have;
+    * `tun` exists and is a tun device (tun_flags) on no hardware. Forwarding
+      is opened TOWARD it, so a note naming a real NIC there would be a hole
+      straight past the tunnel;
+    * `device` exists, is a Wi-Fi card, and is neither the exit nor the way
+      the kernel sends general traffic — an access point is never an uplink;
+    * `subnet` is a private IPv4 network.
+
+    Anything else and there is no hotspot as far as the ruleset is concerned:
+    its clients get nothing, which is the hotspot's own fail-closed state."""
+    try:
+        st = os.lstat(HOTSPOT_JSON)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022 \
+                or st.st_size > 4096:
+            log_once("hotspot:file", "hotspot: its note is not a root-only file — ignored")
+            return None
+        with open(HOTSPOT_JSON) as fh:
+            d = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(d, dict):
+        return None
+    dev, tun, sn = (str(d.get(k, "")) for k in ("device", "tun", "subnet"))
+    why = ""
+    if not (valid_iface(dev) and valid_iface(tun)) or dev == tun:
+        why = "names that are not interfaces"
+    elif not os.path.exists(f"/sys/class/net/{tun}/tun_flags") or Net.physical_under(tun):
+        why = f"{tun} is not a tun device"
+    elif not os.path.isdir(f"/sys/class/net/{dev}"):
+        return None                       # not there yet, or already gone
+    elif not Net.is_wifi(dev):
+        why = f"{dev} is not a Wi-Fi card"
+    elif ev is not None and {dev, tun} & {ev.exit_iface, ev.live, ev.vpn_iface, ev.gw_dev}:
+        why = "it names an interface this machine's own traffic uses"
+    else:
+        try:
+            net = ipaddress.ip_network(sn, strict=True)
+            if net.version != 4 or not any(net.subnet_of(p) for p in Net.PRIVATE_V4):
+                why = f"{sn} is not a private IPv4 network"
+            sn = str(net)
+        except ValueError:
+            why = "its network is not one"
+    if why:
+        log_once(f"hotspot:{why}", f"hotspot: note ignored — {why}")
+        return None
+    return {"device": dev, "tun": tun, "subnet": sn}
 
 
 # ---------------------------------------------------------------------------
@@ -2105,6 +2183,10 @@ class Firewall:
             bypass += Net.lan_subnets()
         mgmt = subnets_of(p["mgmt_subnets"])
         hardening = p["hardening"] if p["hardening"] in HARDENING_LEVELS else "strict"
+        hs = read_hotspot(ev)
+        if hs:
+            log_once(f"hotspot:on:{hs['device']}",
+                     f"hotspot on {hs['device']}: its dhcp and its tunnel {hs['tun']} are let through")
 
         o = [f"table inet {TABLE} {{", "  chain output {",
              f"    type filter hook output priority {PRIO}; policy drop;",
@@ -2143,8 +2225,13 @@ class Firewall:
               "    icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, "
               'nd-router-solicit } accept comment "l2"',
               '    udp sport 68 udp dport 67 accept comment "dhcp4"',
-              '    udp sport 546 udp dport 547 accept comment "dhcp6"',
-              '    counter comment "ks-drop-out"',
+              '    udp sport 546 udp dport 547 accept comment "dhcp6"']
+        if hs:
+            # this machine is the DHCP *server* on its access point. Pinned to
+            # that device: on any other it would be an open UDP path out.
+            o.append(f'    oifname "{hs["device"]}" udp sport 67 udp dport 68 accept '
+                     'comment "hotspot dhcp"')
+        o += ['    counter comment "ks-drop-out"',
               "  }"]
 
         # ---- input ----
@@ -2163,6 +2250,9 @@ class Firewall:
         for prt in ports_of(p["allow_in_ports"]):
             o.append(f'    tcp dport {prt} accept comment "mgmt port"')
         o += self._subnet_rules(mgmt, "mgmt", sel="saddr")
+        if hs:
+            o.append(f'    iifname "{hs["device"]}" udp sport 68 udp dport 67 accept '
+                     'comment "hotspot dhcp"')
         o += ['    udp sport 67 udp dport 68 accept comment "dhcp4"',
               '    udp sport 547 udp dport 546 accept comment "dhcp6"',
               "    icmp type { echo-reply, destination-unreachable, time-exceeded } accept",
@@ -2179,6 +2269,12 @@ class Firewall:
         if hardening in ("strict", "paranoid"):
             o += ["  chain forward {",
                   f"    type filter hook forward priority {PRIO}; policy drop;"]
+            if hs:
+                # a client's packets go into the hotspot's tunnel device and
+                # come back out of it, nowhere else: kiwi-hotspot's own table
+                # drops every other pairing, and so does the policy here
+                o += [f'    iifname "{hs["device"]}" oifname "{hs["tun"]}" accept comment "hotspot"',
+                      f'    iifname "{hs["tun"]}" oifname "{hs["device"]}" accept comment "hotspot"']
             if exits:
                 o += [f'    oifname {self._set(exits)} accept comment "forward via exit"',
                       f'    iifname {self._set(exits)} ct state established,related accept']
@@ -2226,6 +2322,7 @@ class Firewall:
         open_nics = (Net.physical_under(ev.exit_iface)
                      if ev.complete and not ev.exit_is_tunnel else set())
 
+        hs = read_hotspot(ev)
         o = [f"table netdev {NETDEV_TABLE} {{"]
         for nic in Net.physical_nics():
             if nic in open_nics:
@@ -2252,6 +2349,10 @@ class Firewall:
                 # only) or came from a raw socket, which is root already
                 o += self._addr_rules(doh_ips, "tcp dport 443 ", "doh bootstrap")
             o += self._subnet_rules(allow, "allowed")
+            if hs and nic == hs["device"]:
+                # what an access point sends: leases, and the clients' answers
+                o += ['    udp sport 67 udp dport 68 accept comment "hotspot dhcp"']
+                o += self._subnet_rules([hs["subnet"]], "hotspot clients")
             o += ['    counter comment "ks-drop-egress"', "  }"]
         o.append("}")
         return o if len(o) > 2 else []
