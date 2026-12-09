@@ -3,7 +3,7 @@
 Releases of kiwi-killswitch. The newest is on top; its heading is the
 version in kiwi.manifest.
 
-## 0.3.1 — unreleased
+## 0.3.1 — 2026-12-09
 
 - **A kiwi-hotspot works while the kill switch is armed.** Armed, the kill
   switch let this computer ask for an address but not hand one out, so a
