@@ -21,6 +21,10 @@ a leak-proof firewall around whatever is actually alive.
 A GNOME extension is an unprivileged process: it *cannot* and *must not* touch the
 firewall. So enforcement lives in the daemon, and the UI only asks.
 
+> [!NOTE]
+> Made with the help of AI (Anthropic's Claude, GitHub Copilot) and tested before every release.
+> Mistakes can still happen: please [tell us](https://github.com/derlocke-ng/kiwi-killswitch/issues).
+
 ## What it does
 
 - **Fail-closed.** `policy drop` on output, input and forward, IPv4 and IPv6, swapped
