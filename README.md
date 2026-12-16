@@ -279,4 +279,4 @@ hard-won leak fixes — see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)).
 
 ## License
 
-GPL-3.0-or-later.
+GPL-3.0-or-later — see [LICENSE](LICENSE).
