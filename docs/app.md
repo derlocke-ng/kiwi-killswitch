@@ -36,7 +36,7 @@ Settings:
 You connect and disconnect your own VPN connections in GNOME Settings; the
 kill switch never does. On a computer the network locks, the list shows only
 the network's entry, marked "Set by your network", and nothing can be changed.
-See [A Kiwi network's policy](network.md) for the modes.
+See [On a Kiwi network](network.md) for the modes.
 
 Each of your own connections opens to the switch **Only its networks**, for a
 VPN that carries only some networks, such as a work VPN. With it on, that
@@ -62,10 +62,11 @@ The settings are on pages behind the front page, in two groups:
 - **Settings for Every Connection**: Reachable While Armed, Hardening,
   Advanced. They are used with every entry but Off.
 
-When a setting does nothing with the entry ticked now, a line at the top of
-its group says so and why, for example "Stored: every name goes to home's
-resolvers now" while the network is ticked. The app follows the table
-[Which setting applies where](network.md#which-setting-applies-where).
+[Settings](settings.md) lists every setting with its row, its default and
+what it does. When a setting does nothing with the entry ticked now, a line
+at the top of its group says so and why, for example "Stored: every name
+goes to home's resolvers now" while the network is ticked. The app follows
+the table [Which setting applies where](network.md#which-setting-applies-where).
 
 ## Staged changes
 

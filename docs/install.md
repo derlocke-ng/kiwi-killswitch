@@ -1,0 +1,129 @@
+# Install
+
+This page is for whoever installs the kill switch on a workstation. It says
+what the kill switch needs, what is installed where, and how to remove it
+again.
+
+The kill switch has two halves. The **system half** runs as root: the daemon
+`kiwi-killswitchd`, the command-line tool, the D-Bus policy and two systemd
+units. The **user half** runs in your desktop session: the Quick Settings
+toggle (a GNOME Shell extension) and the settings app. Both are needed for
+the desktop; on a machine without a desktop the system half is enough.
+
+## Supported systems
+
+| System | Status |
+|---|---|
+| Bluefin 44 (Fedora Atomic) with NetworkManager 1.56 | Tested on real hardware, with WireGuard and OpenVPN connections and firewalld active. |
+| Fedora Silverblue | Not tested on its own yet. |
+| Other distributions with GNOME, NetworkManager, systemd and nftables | Not tested yet. The installer knows their admin groups and kiwi knows their package names. |
+
+The Quick Settings toggle declares GNOME Shell 45 to 51.
+
+## What it needs
+
+The system half checks for these tools and stops with the missing ones named:
+
+- `nft` (nftables), `ip` (iproute), `nmcli` (NetworkManager) and `python3`
+- PyGObject, the Python bindings for GLib (`python3-gobject` on Fedora,
+  `python3-gi` on Debian and Ubuntu)
+
+Two more are optional, and the installer warns when they are missing:
+
+- `wg` (wireguard-tools): without it, the daemon's detection of a WireGuard
+  connection's server is limited.
+- `resolvectl` (systemd-resolved): without it, the kill switch does not steer
+  DNS.
+
+The user half needs GTK 4. Without it, the installer skips the toggle and the
+app and says so.
+
+Your user must be in the system's **admin group**. The installer takes the
+first of `wheel`, `sudo` and `admin` that exists: `wheel` on Fedora, Arch,
+openSUSE and Alpine, `sudo` on Debian and Ubuntu. Members of that group
+control the kill switch without a password ([Security](security.md#control-without-a-password)).
+If none of the three exists, only root can control it. The user half warns if
+you are not in the group and names the fix:
+`sudo usermod -aG <group> $USER`, then log in again.
+
+## Install with kiwi
+
+kiwi-killswitch is in the [Kiwi catalog](https://github.com/derlocke-ng/kiwi-catalog),
+so [kiwi-updater](https://github.com/derlocke-ng/kiwi-updater) installs both
+halves:
+
+```bash
+kiwi install kiwi-killswitch
+```
+
+kiwi offers to install missing packages. Release tags are signed, and kiwi
+updates the system half without a password only to a signed release.
+
+## Install from a checkout
+
+```bash
+git clone https://github.com/derlocke-ng/kiwi-killswitch.git
+cd kiwi-killswitch
+sudo ./install.sh install     # the system half
+./install.sh install          # the user half
+```
+
+Run as root, `install.sh` installs the system half; run as your user, the user
+half. `KIWI_SCOPE=system` or `KIWI_SCOPE=user` picks one explicitly, and
+`KIWI_GUI=0` skips the toggle and the app. The system half does not ask for
+root by itself: run it with `sudo`.
+
+Log out and log in again so that GNOME loads the toggle.
+
+## What is installed where
+
+Nothing is written to `/usr` itself, which is read-only on Fedora Atomic. The
+root parts go to `/usr/local`, which is writable there.
+
+The system half:
+
+| Path | What |
+|---|---|
+| `/usr/local/sbin/kiwi-killswitchd` | the daemon, the only part that changes the firewall |
+| `/usr/local/bin/kiwi-killswitch` | the command-line tool |
+| `/etc/dbus-1/system.d/eu.kiwinetwork.KillSwitch.conf` | the D-Bus policy, with this machine's admin group filled in |
+| `/etc/systemd/system/kiwi-killswitchd.service` | the daemon's unit, enabled and started; it restarts the daemon whenever it stops |
+| `/etc/systemd/system/kiwi-killswitch-boot.service` | the boot unit, enabled; it loads a block before the network starts if the kill switch was armed |
+| `/etc/kiwi-killswitch/config.json` | the settings and the armed state; created as an empty JSON object if it does not exist |
+
+While it runs, the daemon writes the ruleset it loads to
+`/run/kiwi-killswitch.nft`, and the boot unit to `/run/kiwi-killswitch-boot.nft`.
+
+The user half:
+
+| Path | What |
+|---|---|
+| `~/.local/share/gnome-shell/extensions/kiwi-killswitch@kiwi-network.eu/` | the Quick Settings toggle, enabled by the installer |
+| `~/.local/lib/kiwi-killswitch/` and three more files | the settings app; see [Where it is installed](app.md#where-it-is-installed) |
+
+## Update
+
+`./install.sh update` does the same as `install` and keeps your settings.
+kiwi-updater runs it when it updates the app.
+
+## Uninstall
+
+```bash
+sudo ./install.sh uninstall   # the system half
+./install.sh uninstall        # the user half
+```
+
+The system half **disarms first**, so removing it cannot leave you blocked.
+If the daemon does not answer, it runs the daemon's `--panic` instead
+([Recovery](recovery.md#when-the-daemon-does-not-answer)). Then it removes the
+files above and keeps `/etc/kiwi-killswitch` with your settings, so a new
+install starts where you left off.
+
+Add `--purge` to remove the settings too. `--purge` never removes
+`/etc/kiwi-killswitch/network.json`: that file belongs to your Kiwi network.
+For the user half, `--purge` also removes `~/.config/kiwi-killswitch` (the
+app's window size and icon choice).
+
+On a computer that its Kiwi network locks, the uninstall goes through
+`--panic`, which sets the network's policy aside. A new install stays off
+until the network sends a new policy.

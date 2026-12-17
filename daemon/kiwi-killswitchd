@@ -19,7 +19,7 @@ changes.
 Only PyGObject (GLib/Gio) + the stdlib are used, plus nft/ip/nmcli/wg/resolvectl —
 everything is in the Silverblue/Bluefin base image. Runs as root under systemd.
 
-Read docs/ARCHITECTURE.md before changing the firewall or routing paths; several
+Read design/ARCHITECTURE.md before changing the firewall or routing paths; several
 rules here look redundant and are not (see the INVARIANT comments).
 """
 import argparse
@@ -784,7 +784,7 @@ class Resolver:
     What this does NOT solve: the VPN client resolves its own endpoint through
     the system resolver too, and that stays blocked while no tunnel is up. This
     class only makes sure the address is PERMITTED once the client has it — see
-    "Known limits" in docs/TODO.md.
+    "Known limits" in design/TODO.md.
 
     Round-robin DNS is handled by pinning ALL returned addresses — otherwise the
     address we allowed and the one the VPN client dials can differ. Every answer

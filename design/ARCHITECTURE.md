@@ -415,7 +415,7 @@ every two minutes — every lookup is a blocking call on the main loop.
 and OpenVPN look their endpoint up themselves, through the system resolver, and
 that is blocked while no tunnel is up. So today a hostname endpoint can
 reconnect while armed only with `dns_mode=custom`. See "Known limits" in
-`docs/TODO.md`.
+`design/TODO.md`.
 
 ## State that outlives the process
 
@@ -503,7 +503,7 @@ On a computer that belongs to a Kiwi network, kiwi-server's client agent (root)
 writes `/etc/kiwi-killswitch/network.json`: the network's connection, the modes
 the computer may use (`full`, `network`, `off`), its default, whether it is
 locked, the gateways, resolvers, mesh subnets and domains. The user-facing
-description is [network.md](network.md). Without the file none of the code
+description is [network.md](../docs/network.md). Without the file none of the code
 below runs, and status, rulesets and NetworkManager calls are what they were.
 
 **The file adds; it does not take away.** A first cut refused the person's own
@@ -639,7 +639,7 @@ recognised by `:44.323`, the SSH session back without a gap in the rules.
 `tests/run.sh` runs the real daemon file inside throwaway user + network
 namespaces — real nft, real routing, real sockets, no root, nothing touched on
 the machine. Every check is named for a failure that actually happened. It does
-not replace `docs/RUNBOOK.md`: NetworkManager, resolved and hardware are not in
+not replace `docs/verify.md`: NetworkManager, resolved and hardware are not in
 it. The `net*` groups cover a Kiwi network's policy, each mode with real traffic
 where it matters, against a small stand-in for NetworkManager's profile of the
 network's connection. `ext` runs the real Quick Settings extension under plain

@@ -9,7 +9,7 @@
 # own throwaway user + network + mount namespace, with the real daemon code,
 # real nft and real routing inside it. Run it after ANY change to the daemon.
 #
-# It is not a substitute for docs/RUNBOOK.md — NetworkManager, resolved and
+# It is not a substitute for docs/verify.md — NetworkManager, resolved and
 # real hardware are not in here.
 set -u
 

@@ -250,7 +250,7 @@ OPEN = {  # the network's `network` mode: the Internet stays open
     "doh_servers": "not used: in “Only the network” nothing is blocked",
     "doh_path": "not used: in “Only the network” nothing is blocked",
 }
-SPLIT = {  # your own connection with "Only its networks" (docs/ARCHITECTURE.md)
+SPLIT = {  # your own connection with "Only its networks" (design/ARCHITECTURE.md)
     "dns_mode": "not used: with “Only its networks” only its domains go to its resolver",
     "dns_custom": "not used: with “Only its networks” only its domains go to its resolver",
     "dns_dot": "not used: with “Only its networks” only its domains go to its resolver",

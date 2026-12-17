@@ -19,7 +19,7 @@ version in kiwi.manifest.
   everything else here. The note is ignored unless root wrote it, its tunnel
   is a tun device, its access point is a Wi-Fi card that carries none of
   this computer's own traffic, and its network is a private one.
-  `docs/ARCHITECTURE.md` has the rules.
+  `design/ARCHITECTURE.md` has the rules.
 
 ## 0.3.0 — 2026-11-28
 
