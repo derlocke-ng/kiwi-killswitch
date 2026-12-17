@@ -10,7 +10,7 @@ from canned text, so nothing here can reach the host's NetworkManager,
 resolved or systemd — and nothing here needs root.
 
 Every test is named for the failure it guards against. Each of those failures
-happened; see docs/TODO.md.
+happened; see design/TODO.md.
 """
 import importlib.machinery
 import importlib.util

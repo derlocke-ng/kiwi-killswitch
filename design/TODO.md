@@ -9,7 +9,7 @@ as the code.
 
 kiwi-killswitch enforces a Kiwi network's per-computer policy, which
 kiwi-server's client agent writes to `/etc/kiwi-killswitch/network.json`
-(the contract: [network.md](network.md); the design: ARCHITECTURE.md, "A Kiwi
+(the contract: [network.md](../docs/network.md); the design: ARCHITECTURE.md, "A Kiwi
 network's policy"). Without the file nothing changes: the 195 checks from
 before pass unchanged, and `netabsent` checks that no NetworkManager connection
 is touched and no setting refused.
@@ -64,7 +64,7 @@ is touched and no setting refused.
   "true"). 419 checks, also on the test box.
 - **Tested on real hardware** (the test box, Bluefin 44, NetworkManager 1.56,
   a clone of a real Kiwi WireGuard connection, the real LAN gateway):
-  `tests/hw-network.sh`, which runs RUNBOOK §20 by itself, 33 of 33 checks.
+  `tests/hw-network.sh`, which runs docs/verify.md §20 by itself, 33 of 33 checks.
   Its first runs found three daemon bugs, fixed here:
   1. On a gateway's LAN the tunnel came up anyway: the daemon set autoconnect
      on, and NetworkManager starts such a profile the moment the flag is set.

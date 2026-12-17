@@ -14,7 +14,7 @@ docs/
   usage.md
   …
   images/          screenshots and diagrams the pages use (optional)
-  install.de.md    a translation, next to its page (optional)
+  install.de.md    a translation, next to its page (none for now)
 ```
 
 - **`docs/README.md`** is the index GitHub shows when someone opens the folder.
@@ -31,11 +31,26 @@ docs/
   pages: `install.md`, `usage.md`, `configuration.md`, `security.md`,
   `troubleshooting.md`, `development.md`; and for tools others build on,
   pages for authors (`app-authors.md`, `writing-a-plugin.md`).
-- **Translations** are optional: `page.de.md` next to `page.md`, for de, fr,
+- **Do not write translations for now** (December 2026): the English pages are being rewritten. Change an existing one only to correct a link.
+- **A translation**, where one exists, is `page.de.md` next to `page.md`, for de, fr,
   es, it, nl, pl and pt. A translation must have the same headings in the same
   order, each ending with the English anchor (`## Installieren { #install }`),
   and the same links and code. The site falls back to English for any page
   without a translation.
+
+## Pages for users, and pages for developers
+
+The site shows users' pages only. Someone who reads them wants to do something: install it, add a phone, get a backup back.
+
+- **One page per task**, named after the task, and short: under about 1,200 words. Split a longer one.
+- **Buttons before commands.** If there is an app or a page for it, describe that first, with the words on the buttons. Commands come after.
+- **Design papers, decisions, plans and how the code works** are for developers. They go to `docs/design/`, `development.md`,
+  `architecture.md`, `decisions.md`, `ROADMAP.md`. The site leaves these out (`leave` in kiwi-network's `docs-sources.yml`), and links to them
+  lead to GitHub. They are still listed in `kiwi-docs.yml`.
+- **Never mark a page as out of date.** Correct it, or remove it and have its address lead to the page that has the subject now
+  (kiwi-network's `tools/redirects.py`).
+- **Lists come from the code**: commands, options, apps. Generate the page and test that it is current, as kiwi-server does with
+  `docs/apps.md`. A list kept by hand is wrong after a few releases.
 
 ## Links
 

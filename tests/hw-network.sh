@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# A Kiwi network's modes on real hardware: docs/RUNBOOK.md §20, by itself.
+# A Kiwi network's modes on real hardware: docs/verify.md §20, by itself.
 #
 #   sudo tests/hw-network.sh NETWORK_CONNECTION OWN_CONNECTION [DOMAIN]
 #

@@ -53,9 +53,10 @@ It has three parts:
    hop, fail-closed, network namespace, exit, quadlet, Tang, relay,
    distribution, mount, catalog, scope … Then use that one word every time. Do
    not swap synonyms.
-5. **Keep the project's own words**: master, node, fleet, fleet file, role,
-   preset, module, hub, distribution, space, mount, exit, gateway, box,
-   catalog, scope. Machine names in examples are fruit: masters are fruit
+5. **Keep the project's own words.** kiwi-server's
+   [Words](https://kiwi-network.eu/docs/server/kiwi-server/words/) lists them: one name per thing, never two things under one name. If this
+   guide and that page differ, the page counts. A tool may have words of its own (an exit in kiwi-proxy, a box in kiwi-custodia); explain
+   them where they first appear. Machine names in examples are fruit: masters are fruit
    dishes (sorbet, crumble, compote), nodes are fruits (papaya, lychee, quince).
 6. **No hype.** Not "simply", "just", "easy", "seamless", "powerful", "robust",
    "blazing", "leverage". Say what it does and let that speak.
