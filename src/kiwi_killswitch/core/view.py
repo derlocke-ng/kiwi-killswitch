@@ -55,7 +55,8 @@ DNS_MODES = [
         "system",
         "The network's own (trusted networks only)",
         "Only used when the gateway matches a trusted kiwi-node. On any other "
-        "network DNS is blocked instead — an untrusted router's resolver is a "
+        "network lookups go to the VPN's resolver while the tunnel is up, and "
+        "are blocked while it is down: an untrusted router's resolver is a "
         "surveillance channel.",
     ),
     ("custom", "A resolver I choose", "A fixed resolver, optionally over DNS-over-TLS."),
