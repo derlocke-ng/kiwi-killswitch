@@ -77,8 +77,13 @@ keeps its own VPN address. The network decides by that address what a device
 may reach (its group), and a gateway sends its LAN's traffic on with its own
 address, so through the gateway alone, services limited to some groups, such
 as the network's admin pages, refuse this computer. Until the connection is
-up, the network's addresses go through the gateway. In `network` mode,
-lookups are blocked until the connection (or a gateway) is there.
+up, the network's addresses go through the gateway. While the connection is
+up but WireGuard has no session on it, name lookups go through the gateway
+too, and the status says so ("no WireGuard session on …"). This happens when
+a gateway sends its LAN's traffic into its own tunnel, the connection's own
+packets included. As soon as the connection has a session, lookups go back
+into it. In `network` mode, lookups are blocked until the connection (or a
+gateway) is there.
 
 **`network` is not leak protection.** Traffic outside the network leaves with
 your real address. Quick Settings and the app never show it as protected.

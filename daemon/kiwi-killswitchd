@@ -79,6 +79,7 @@ DEBOUNCE_MS = 1200        # collapse event bursts
 DEBOUNCE_MAX_MS = 5000    # ...but never sit on a pending event longer than this
 RECONCILE_SEC = 15        # safety net: catch anything both watchers miss
 RESYNC_SEC = 300          # ...and re-evaluate from scratch this often regardless
+WG_REJECT_SEC = 180       # WireGuard drops a session's keys this long after its handshake
 RESOLVE_TTL = 120         # ask DoH about one hostname endpoint at most this often
 SUBPROCESS_TIMEOUT = 20   # no helper may hold the main loop for longer
 
@@ -1487,6 +1488,52 @@ class Net:
         return eps
 
     @staticmethod
+    def wg_silent(iface):
+        """True when WireGuard says this tunnel has no session: no peer ever
+        completed a handshake, or a peer with persistent keepalive (which
+        renews its session every two minutes) has had none for longer than
+        WireGuard keeps keys. A quiet peer without keepalive handshakes only
+        when there is something to send, so its age proves nothing — it is
+        not silent. Not WireGuard, or unreadable: not silent either."""
+        hs = run(["wg", "show", iface, "latest-handshakes"])
+        if hs.returncode != 0:
+            return False
+        ka = {}
+        for ln in run(["wg", "show", iface, "persistent-keepalive"]).stdout.splitlines():
+            f = ln.split()
+            if len(f) == 2:
+                ka[f[0]] = f[1]
+        now, peers = time.time(), 0
+        for ln in hs.stdout.splitlines():
+            f = ln.split()
+            if len(f) != 2 or not f[1].isascii() or not f[1].isdigit():
+                continue
+            peers += 1
+            ts = int(f[1])
+            if ts and (ka.get(f[0], "off") == "off" or now - ts <= WG_REJECT_SEC):
+                return False
+        return peers > 0
+
+    @staticmethod
+    def nudge(iface, addr):
+        """Send one lookup for "." into a tunnel that has no session. A peer
+        without keepalive only tries a handshake when a packet waits for it,
+        and with the lookups moved off its link there may be none — it would
+        never find out that its path works again. Bound to the tunnel, so it
+        cannot leave any other way; the answer, if one comes, is ignored."""
+        if not (valid_iface(iface) and is_literal_ip(addr)):
+            return
+        query = struct.pack("!6H", 0x6b73, 0x0100, 1, 0, 0, 0) + b"\x00\x00\x02\x00\x01"
+        try:
+            with socket.socket(socket.AF_INET6 if is_ipv6(addr) else socket.AF_INET,
+                               socket.SOCK_DGRAM) as s:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, iface.encode())
+                s.setblocking(False)
+                s.sendto(query, (addr, 53))
+        except OSError:
+            pass
+
+    @staticmethod
     def resolve_layer(spec):
         """(iface, [(host, proto, port)]) for a VPN connection or raw iface."""
         iface, eps = "", []
@@ -1915,6 +1962,8 @@ class Eval:
         # up beside it: the mesh goes through the tunnel (see NetConn)
         self.mesh_tun = ""
         self.mesh = []
+        self.tun_silent = False     # ...and WireGuard has no session on it,
+        self.dns_detour = False     # ...so lookups meant for it go through the gateway
 
 
 class Situation:
@@ -2068,6 +2117,7 @@ class Situation:
               and ev.vpn_iface != ev.exit_iface and Net.is_tunnel(ev.vpn_iface)):
             ev.mesh_tun = ev.vpn_iface
             ev.mesh = [m for m in self.policy.mesh if norm_subnet(m)]
+            ev.tun_silent = Net.wg_silent(ev.vpn_iface)
         # nothing selected and no node -> complete stays False -> block, which
         # is the correct answer, not an error
 
@@ -2087,10 +2137,16 @@ class Situation:
             # resolved sends a link's lookups out of that link: beside a
             # gateway, the tunnel's link keeps them inside this computer's
             # own tunnel (its group decides what the resolvers answer, too),
-            # when they are in the mesh it carries
+            # when they are in the mesh it carries. Not while WireGuard has
+            # no session on it: a gateway that routes this LAN into its own
+            # tunnel can swallow ours, and then no name would resolve at
+            # all. Through the gateway they still do, as before 0.3.2 —
+            # it is a permitted exit, so this opens nothing.
             mesh = [ipaddress.ip_network(m) for m in ev.mesh]
             inside = all(any(ipaddress.ip_address(r) in m for m in mesh) for r in rs)
-            link = ev.mesh_tun if ev.mesh_tun and inside else ev.exit_iface
+            into_tun = bool(ev.mesh_tun and inside)
+            ev.dns_detour = into_tun and ev.tun_silent
+            link = ev.mesh_tun if into_tun and not ev.tun_silent else ev.exit_iface
             ev.resolver, ev.resolvers, ev.dns_link = rs[0], rs, link
             ev.dns_path = "network" if self.policy.dns else "tunnel"
         else:
@@ -2939,6 +2995,7 @@ class KillSwitch:
         # mode / vpn / hardening start out as configured, so a daemon that has
         # only just started already tells the front-ends which connection is
         # selected instead of showing nothing until the first arm.
+        self.watch = ("", False, "")  # (tunnel, silent, resolver) — see apply()
         self.status = {"armed": False, "enforcing": False, "state": "off",
                        "mode": str(cfg["mode"]), "exit_iface": "",
                        "vpn": str(cfg["vpn"]), "dns_path": "blocked",
@@ -3477,6 +3534,7 @@ class KillSwitch:
         the next start crashed on the same input: fail-open, and silent."""
         self._split_now = None
         self._split_route = ""
+        self.watch = ("", False, "")
         try:
             mode = self.network_mode()
             # `own` is the kill switch as without a network: the person's own
@@ -3484,6 +3542,10 @@ class KillSwitch:
             pol = self.policy if mode not in ("", "own") else None
             sit = Situation(self.cfg, self.resolver, pol)
             ev = sit.evaluate()
+            if pol is not None and ev.mesh_tun:
+                # its WireGuard session comes and goes without any event the
+                # monitors see; Service._tunnel_changed watches it
+                self.watch = (ev.mesh_tun, ev.tun_silent, ev.resolver)
             split = self._split_entry() if pol is None else None
             if pol is not None and mode == "network":
                 self._apply_open(sit.p, ev, pol)
@@ -3504,6 +3566,10 @@ class KillSwitch:
             log(f"apply failed — {type(e).__name__}: {e}")
             self._fail_closed()
         self.status.update(self._net_fields())
+        tun, silent, resolver = self.watch
+        if silent:
+            # after the ruleset that lets it into the tunnel is loaded
+            Net.nudge(tun, resolver)
 
     def _apply_split(self, p, ev, entry):
         """The person's own VPN with "Only its networks": not a kill switch —
@@ -3592,6 +3658,11 @@ class KillSwitch:
                 out.append(sn)
         return out
 
+    @staticmethod
+    def _silent_note(pol, ev):
+        gw = (ev.gw_node or {}).get("name", "") or ev.gw_dev
+        return f" — no WireGuard session on {pol.vpn}, so names go through {gw}"
+
     def _apply_open(self, p, ev, pol):
         """A network's `network` mode: not a kill switch — the Internet leaves
         directly. The network's own addresses, and every lookup, go only
@@ -3615,7 +3686,10 @@ class KillSwitch:
         enforcing = nft_present()
         ev.resolver, ev.resolvers, ev.dns_link = "", [], ""
         if exits and resolvers:
-            ev.resolver, ev.resolvers, ev.dns_link = resolvers[0], resolvers, exits[0]
+            # a tunnel without a session carries no lookups (Situation._pick_dns_network)
+            dev = ev.gw_dev if (ev.tun_silent and ev.gw_dev in exits) else exits[0]
+            ev.dns_detour = dev != exits[0]
+            ev.resolver, ev.resolvers, ev.dns_link = resolvers[0], resolvers, dev
         if ev.dns_link:
             ev.dns_path = "network"
             self._aux("dns", self.dns.apply, ev, p)
@@ -3642,6 +3716,8 @@ class KillSwitch:
                       "internet open" if ev.dns_link else
                       f"waiting for {pol.vpn} — {pol.network} unreachable, lookups "
                       "blocked, internet open")
+            if ev.dns_link and ev.dns_detour:
+                detail += self._silent_note(pol, ev)
         # no "conflicts" here: the front-ends read that as "cannot reach its
         # server while armed", and with the Internet open another VPN can
         self.status.update(armed=True, enforcing=enforcing, state=state, mode=mode,
@@ -3701,6 +3777,8 @@ class KillSwitch:
                       else f"trusted node {ev.node.get('name', '')}")
             if pol is not None and ev.mesh_tun:
                 detail += f", {pol.network} through {pol.vpn}"
+                if ev.dns_detour:
+                    detail += self._silent_note(pol, ev)
             if ev.node_not_preferred:
                 state = "blocking"
                 detail += (" — but the system is routing through another uplink, "
@@ -3806,6 +3884,7 @@ class KillSwitch:
         self._aux("mgmt", self._del_mgmt_routes)
         self._split_now = None          # nothing is routed or asked through it now
         self._split_route = ""
+        self.watch = ("", False, "")
         self._status_disarmed()
 
     def _status_disarmed(self):
@@ -4084,11 +4163,30 @@ class Service:
                 log("reconcile: resolved lost our DNS settings (NetworkManager pushed "
                     "its own) — re-asserting")
                 self._on_event()
+            elif self._tunnel_changed():
+                self._on_event()
             elif time.monotonic() - self._last_sync >= RESYNC_SEC:
                 self._on_event()
         except Exception as e:  # noqa: BLE001
             log(f"reconcile error: {e}")
         return True                           # keep the timer alive
+
+    def _tunnel_changed(self):
+        """A network's tunnel beside a gateway: lookups follow its WireGuard
+        session (Situation._pick_dns_network), and a session starts or ends
+        without a link, address or route event. While there is none, nudge
+        it, so a path that works again is found within one tick."""
+        tun, silent, resolver = getattr(self.ks, "watch", ("", False, ""))
+        if not tun:
+            return False
+        now = Net.wg_silent(tun)
+        if now != silent:
+            log(f"reconcile: {tun} {'has no WireGuard session' if now else 'has a WireGuard session'}"
+                " — re-syncing")
+            return True
+        if now:
+            Net.nudge(tun, resolver)
+        return False
 
     def _emit_changed(self):
         if self.conn:
