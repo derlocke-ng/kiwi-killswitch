@@ -5,6 +5,26 @@ as the code.
 
 ## Done
 
+### 2026-12-18 — 0.3.4: hand the old DNS link back when names move
+
+kiwi-server's session ran 0.3.3 on office-1 behind mango (gateway 1.2.2):
+the fallback note and the return into the tunnel both passed. After the
+return, `resolvectl` showed enp1s0 still holding the resolver and `~.` with
+"Default Route: no", so names went both ways. Older than the fallback: the
+same happened in 0.3.2 whenever the tunnel came up after lookups had
+started on the LAN link.
+
+- `Dns.served` (`runtime.dns_served`, persisted like `dns_links`): the
+  links we gave our resolvers. `apply()` restores NetworkManager's settings
+  on every other one before it takes them out of the default route; `~.`
+  outranks "Default Route: no".
+- A record from 0.3.3 has no such list: on the first apply after a start,
+  a touched link that carries `~.` counts as served, once.
+- Lab (`netgateway`): hand-back on the way into the tunnel, on the
+  fallback and on the return, and the 0.3.3 leftover cleaned once and not
+  again. 872 → 877 checks.
+- Not on hardware yet; kiwi-server's session has the recipe.
+
 ### 2026-12-18 — 0.3.3: names through the gateway while the network's tunnel has no session
 
 kiwi-server's session ran 0.3.2 on kiwi2 VMs (gateway mango, a managed

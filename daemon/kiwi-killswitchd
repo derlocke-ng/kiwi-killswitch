@@ -126,7 +126,7 @@ DEFAULTS = {
     # mgmt routes pinned forever, with nothing left that knows to undo them.
     # Observed on the test box: after a restart, disarm left enp1s0 with
     # "Default Route: no" and DNS broken system-wide.
-    "runtime": {"dns_links": [], "mgmt_routes": [], "network_conn": {}},
+    "runtime": {"dns_links": [], "dns_served": [], "mgmt_routes": [], "network_conn": {}},
 }
 
 # Everything the user can change. One flat namespace on purpose: the thing being
@@ -1015,7 +1015,7 @@ class Config:
         rt = self.data.get("runtime")
         if not isinstance(rt, dict):
             rt = self.data["runtime"] = {}
-        for k in ("dns_links", "mgmt_routes"):
+        for k in ("dns_links", "dns_served", "mgmt_routes"):
             if not isinstance(rt.get(k), list):
                 rt[k] = []
         if not isinstance(rt.get("network_conn"), dict):
@@ -2681,9 +2681,39 @@ class Dns:
     def touched(self):
         return self.cfg["runtime"]["dns_links"]
 
+    @property
+    def served(self):
+        """The links we gave our resolvers (servers and routing domains), a
+        subset of `touched`."""
+        return self.cfg["runtime"]["dns_served"]
+
     def _mark(self, link):
         if link not in self.touched:
             self.touched.append(link)
+            self.cfg.save()
+
+    def _serve(self, link):
+        self._mark(link)
+        if link not in self.served:
+            self.served.append(link)
+            self.cfg.save()
+
+    def _unserve_others(self, link):
+        """Put back every other link that still carries our resolvers.
+        "Default Route: no" is not enough for one: with `~.` among its
+        domains resolved sends it every name regardless. Seen on kiwi2 VMs:
+        lookups moved from the gateway's uplink back into the network's
+        tunnel, and the uplink kept the resolver and `~.`, so names went
+        both ways. Records from before this list existed (or from another
+        run) are recognised by the `~.` on a link we touched, once."""
+        if self._applied is None:
+            for other in self.touched:
+                if other != link and other not in self.served and "~." in \
+                        run(["resolvectl", "domain", other]).stdout.partition(":")[2].split():
+                    self.served.append(other)
+        for other in [o for o in self.served if o != link]:
+            self._restore(other)
+            self.served.remove(other)
             self.cfg.save()
 
     @staticmethod
@@ -2709,6 +2739,7 @@ class Dns:
         doms = ["~."] + [d for d in str(p["dns_search"]).split()
                          if d == "~." or _HOST_RE.match(d.lstrip("~"))]
         dot = truthy(p["dns_dot"])
+        self._unserve_others(link)
         for other in self._links():
             if other == link:
                 continue
@@ -2723,7 +2754,7 @@ class Dns:
         run(["resolvectl", "domain", link] + doms)
         run(["resolvectl", "default-route", link, "yes"])
         run(["resolvectl", "dnsovertls", link, "yes" if dot else "no"])
-        self._mark(link)
+        self._serve(link)
         # The cache is another matter: flushing it throws away every answer
         # the machine has. Only when the path actually changed.
         want = (link, tuple(servers), tuple(doms), dot)
@@ -2741,6 +2772,8 @@ class Dns:
             if other != link:
                 self._restore(other)
                 self.touched.remove(other)
+                if other in self.served:
+                    self.served.remove(other)
                 self.cfg.save()
         servers = [r for r in dict.fromkeys(servers) if is_literal_ip(r)]
         doms = ["~" + d for d in domains if _HOST_RE.match(d)]
@@ -2749,7 +2782,7 @@ class Dns:
         # routing domains only: general lookups stay where they were
         run(["resolvectl", "default-route", link, "no"])
         run(["resolvectl", "dnsovertls", link, "no"])
-        self._mark(link)
+        self._serve(link)
         want = (link, tuple(servers), tuple(doms), False)
         if want != self._applied:
             self._applied = want
@@ -2797,6 +2830,7 @@ class Dns:
         for link in sorted(self.touched):
             self._restore(link)
         del self.touched[:]
+        del self.served[:]
         self.cfg.save()
         run(["resolvectl", "flush-caches"])
         log("dns: restored NetworkManager's settings")
