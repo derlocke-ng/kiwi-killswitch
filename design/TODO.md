@@ -5,6 +5,36 @@ as the code.
 
 ## Done
 
+### 2026-12-18 — 0.3.3: names through the gateway while the network's tunnel has no session
+
+kiwi-server's session ran 0.3.2 on kiwi2 VMs (gateway mango, a managed
+desktop behind it): steps 1–4 of the gateway checklist passed, and the
+control page logged the desktop's own VPN address. But only after a fix on
+the gateway: with mango as the LAN's default route, the desktop's WireGuard
+packets to the master's endpoint went into mango's own tunnel and were
+dropped, so kiwi-internal never handshook (14,800 bytes out, 0 in), and with
+every lookup inside it nothing resolved. Every kiwi-server gateway had that
+drop; its fix ships with kiwi-modules later, and 0.3.2 was already Latest.
+
+- `Net.wg_silent()`: no peer ever handshaked, or a keepalive peer has none
+  within `WG_REJECT_SEC` (180 s). A quiet peer without keepalive is idle,
+  not dead. Unreadable or not WireGuard: not silent.
+- `_pick_dns_network` (full) and `_apply_open` (network) put the resolvers
+  on the gateway's uplink while the tunnel is silent (`ev.dns_detour`); the
+  rules do not depend on the DNS link there. Status detail says so.
+- `Service._tunnel_changed()`: a session comes and goes without a link,
+  address or route event, so the reconcile loop compares `ks.watch` every
+  tick, and while silent sends one lookup for "." bound to the tunnel
+  (`Net.nudge`) so a peer without keepalive tries a handshake.
+- Lab: `wg show <if> latest-handshakes|persistent-keepalive` answered from
+  `FAKE["wg"]`; ten `wg_silent` cases in `classify`; the fallback, the
+  nudge, the return and network mode in `netgateway`. `probe(dev=)` sends
+  the way resolved does (IP_UNICAST_IF), which is what proves the gateway
+  path while kiwi-home holds the mesh route. 850 → 872 checks.
+- Not on hardware yet. A session that worked and then broke is caught only
+  for a peer with persistent keepalive (asked kiwi-server whether its
+  client config sets one).
+
 ### 2026-12-18 — 0.3.2: the fix plan of 2026-12-18 worked through, and the gateway report
 
 Every item of the plan, each reproduced by a test first. 767 checks before,

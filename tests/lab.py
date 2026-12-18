@@ -20,6 +20,7 @@ import json
 import os
 import re
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -49,7 +50,7 @@ LOG = []
 ksd.log = LOG.append                     # keep the daemon's chatter out of the report
 
 REAL = {"ip", "nft"}
-FAKE = {"active": [], "all": [], "show": {}, "calls": []}
+FAKE = {"active": [], "all": [], "show": {}, "calls": [], "wg": {}}
 # A Kiwi network's own connection, as NetworkManager would keep its profile:
 # just enough of `connection show/modify/up/down id <name>` for NetConn.
 NM = {}
@@ -99,6 +100,11 @@ def guarded(cmd, **kw):
             out = "\n".join(FAKE["all"])
         else:
             out = FAKE["show"].get((fields, cmd[-1]), "")
+    elif cmd[0] == "wg" and cmd[3:4] in (["latest-handshakes"], ["persistent-keepalive"]) \
+            and cmd[2] in FAKE["wg"]:
+        # FAKE["wg"][iface] = [(public key, latest handshake, keepalive), ...]
+        col = 1 if cmd[3] == "latest-handshakes" else 2
+        out = "\n".join(f"{peer[0]}\t{peer[col]}" for peer in FAKE["wg"][cmd[2]])
     elif cmd[0] == "wg":
         rc = 1
     elif cmd[0] == "resolvectl" and cmd[1:2] == ["domain"] and len(cmd) > 2:
@@ -239,8 +245,10 @@ print(" ".join(sorted(got)))
 '''
 
 
-def probe(peer, targets, secs=3.5, port=51820):
-    """Send UDP to each (label, family, addr); return the labels the peer got."""
+def probe(peer, targets, secs=3.5, port=51820, dev=""):
+    """Send UDP to each (label, family, addr); return the labels the peer got.
+    With `dev`, out of that link only, the way resolved sends a link's
+    lookups (IP_UNICAST_IF, 50 on Linux: ifindex in network byte order)."""
     rx = peer.popen("python3", "-c", RECV, str(secs), str(port))
     time.sleep(0.5)
     end = time.time() + secs - 1.2
@@ -248,6 +256,9 @@ def probe(peer, targets, secs=3.5, port=51820):
         for label, fam, addr in targets:
             s = socket.socket(fam, socket.SOCK_DGRAM)
             try:
+                if dev:
+                    s.setsockopt(socket.IPPROTO_IP, 50,
+                                 struct.pack("!I", socket.if_nametoindex(dev)))
                 s.sendto(label.encode(), (addr, port))
             except OSError:
                 pass
@@ -640,6 +651,77 @@ def t_netgateway():
         check("...in the rules: the mesh through kiwi-home, nothing more",
               'oifname "kiwi-home" ip daddr 10.99.0.0/16 accept' in out
               and 'oifname { "lo", "lan0", "kiwi-home" }' in out.replace("\n", " "), out)
+
+        # A gateway that routes its LAN into its own tunnel swallows ours:
+        # kiwi-home never gets a session, and with every lookup inside it no
+        # name resolved at all (found on kiwi2 VMs, 0.3.2).
+        FAKE["wg"]["kiwi-home"] = [("PEER=", "0", "off")]
+        FAKE["calls"].clear()
+        ks.sync()
+        st = ks.status
+        check("kiwi-home has no WireGuard session: names go through the gateway, and the "
+              "status says so",
+              resolvectl("dns", "lan0", "10.99.0.1") and resolvectl("domain", "lan0", "~.", "~home")
+              and not resolvectl("dns", "kiwi-home", "10.99.0.1")
+              and st["state"] == "trusted-node" and st["dns_path"] == "network"
+              and st["detail"] == "protected by home gateway, home through kiwi-home — no "
+                                  "WireGuard session on kiwi-home, so names go through home gateway",
+              str(st))
+        check("...the rules do not change: the mesh still only through kiwi-home",
+              chain("output") == out, chain("output"))
+        check("...the reconcile loop is watching kiwi-home",
+              ks.watch == ("kiwi-home", True, "10.99.0.1"), str(ks.watch))
+        nudged = []
+
+        class Rec:
+            def __init__(self, *a):
+                self.opts = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def setsockopt(self, *a):
+                self.opts.append(a)
+
+            def setblocking(self, *a):
+                pass
+
+            def sendto(self, data, addr):
+                nudged.append((self.opts, data, addr))
+        real_socket = ksd.socket.socket
+        ksd.socket.socket = Rec
+        try:
+            svc = ksd.Service.__new__(ksd.Service)
+            svc.ks = ks
+            unchanged = not ksd.Service._tunnel_changed(svc)
+        finally:
+            ksd.socket.socket = real_socket
+        check("...while it stays silent: nothing to re-sync, but one lookup is sent into "
+              "kiwi-home to make WireGuard try a handshake",
+              unchanged and len(nudged) == 1 and nudged[0][2] == ("10.99.0.1", 53)
+              and (socket.SOL_SOCKET, socket.SO_BINDTODEVICE, b"kiwi-home") in nudged[0][0],
+              str(nudged))
+        check("...and our own rules let that lookup into kiwi-home", sent("10.99.0.1", 53))
+
+        FAKE["wg"]["kiwi-home"] = [("PEER=", str(int(time.time()) - 3), "off")]
+        check("a handshake: the reconcile loop sees it without any link event",
+              ksd.Service._tunnel_changed(svc))
+        FAKE["calls"].clear()
+        ks.sync()
+        check("...and names go back into kiwi-home",
+              resolvectl("dns", "kiwi-home", "10.99.0.1")
+              and ks.status["detail"] == "protected by home gateway, home through kiwi-home"
+              and ks.watch == ("kiwi-home", False, "10.99.0.1"), str(ks.status))
+        FAKE["wg"]["kiwi-home"] = [("PEER=", str(int(time.time()) - 600), "25")]
+        check("a keepalive peer without a handshake for ten minutes: silent again",
+              ksd.Service._tunnel_changed(svc))
+        ks.sync()
+        check("...names through the gateway again", "names go through home gateway" in ks.status["detail"])
+        del FAKE["wg"]["kiwi-home"]
+        ks.sync()
         tunnel_down()
         ks.sync()
         check("kiwi-home down again: the gateway alone, as before",
@@ -684,6 +766,27 @@ def t_netgateway():
         check("...and kiwi-home is brought up here too, for the mesh (never the default)",
               NM["kiwi-home"]["ipv4.never-default"] == "yes" and NM["kiwi-home"]["connection.autoconnect"] == "yes",
               str(NM["kiwi-home"]))
+
+        tunnel_up()
+        FAKE["wg"]["kiwi-home"] = [("PEER=", "0", "off")]
+        FAKE["calls"].clear()
+        ks.sync()
+        st = ks.status
+        check("network, kiwi-home up without a WireGuard session: names through the gateway",
+              resolvectl("dns", "lan0", "10.99.0.1") and not resolvectl("dns", "kiwi-home", "10.99.0.1")
+              and st["detail"].endswith("— no WireGuard session on kiwi-home, so names go "
+                                        "through home gateway"), str(st))
+        got = probe(peer, [("network-dns", socket.AF_INET, "10.99.0.1")], port=53, dev="lan0")
+        check("...and resolved reaches the network's resolver that way: out of lan0 to the "
+              "gateway, although kiwi-home holds the route to it", got == {"network-dns"}, str(got))
+        FAKE["wg"]["kiwi-home"] = [("PEER=", str(int(time.time())), "off")]
+        FAKE["calls"].clear()
+        ks.sync()
+        check("...with a session, names go into kiwi-home",
+              resolvectl("dns", "kiwi-home", "10.99.0.1")
+              and "no WireGuard session" not in ks.status["detail"], str(ks.status))
+        del FAKE["wg"]["kiwi-home"]
+        tunnel_down()
     finally:
         peer.close()
 
@@ -2195,6 +2298,30 @@ def t_classify():
         fake_physical("lan0", "wlan9")
         check("allow_lan takes private ranges only (a /1 'LAN' is not a LAN)",
               Net.lan_subnets() == ["10.9.0.0/24", "192.168.77.0/24"], str(Net.lan_subnets()))
+
+        # what WireGuard's own counters say about a session (Net.wg_silent)
+        now = int(time.time())
+        for peers, want, what in (
+                (None, False, "not WireGuard (wg refuses): not silent"),
+                ([], False, "WireGuard without peers: nothing to judge, not silent"),
+                ([("A=", "0", "off")], True, "never a handshake: silent"),
+                ([("A=", str(now - 30), "off")], False, "a handshake 30s ago: a session"),
+                ([("A=", str(now - 900), "off")], False,
+                 "15 min ago, no keepalive: idle, not dead — it handshakes when it sends"),
+                ([("A=", str(now - 900), "25")], True,
+                 "15 min ago with keepalive: it would have renewed — silent"),
+                ([("A=", str(now - 100), "25")], False, "keepalive, 100s ago: a session"),
+                ([("A=", "0", "off"), ("B=", str(now - 5), "off")], False,
+                 "one peer of two has a session: not silent"),
+                ([("A=", "x9", "off"), ("B=", "\u0661", "off")], False,
+                 "garbage and non-ASCII digits are no handshake, and no peer"),
+                ([("A=", "0", "off"), ("B=", "\u0661", "off")], True,
+                 "...while a real peer without one still counts")):
+            FAKE["wg"].pop("wgx", None)
+            if peers is not None:
+                FAKE["wg"]["wgx"] = peers
+            check(f"wg_silent: {what}", Net.wg_silent("wgx") is want)
+        FAKE["wg"].pop("wgx", None)
     finally:
         peer.close()
 

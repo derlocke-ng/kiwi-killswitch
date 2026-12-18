@@ -3,6 +3,20 @@
 Releases of kiwi-killswitch. The newest is on top; its heading is the
 version in kiwi.manifest.
 
+## 0.3.3 — 2026-12-18
+
+- **Names resolve again behind a Kiwi network gateway whose tunnel swallows
+  ours.** Since 0.3.2 the network's connection stays up on a gateway's LAN
+  and every name is looked up through it. A gateway that sends its LAN's
+  traffic into its own tunnel also takes that connection's own packets, so
+  WireGuard never got a session and no name resolved at all, while the
+  status said "protected". Now, while WireGuard has no session on the
+  connection, names go to the network's resolvers through the gateway (it
+  is a permitted exit, so this opens nothing), and the status says "no
+  WireGuard session on …". As soon as there is a session, names go back
+  into the connection. Full and network mode; the firewall rules are the
+  same either way.
+
 ## 0.3.2 — 2026-12-18
 
 - **On a Kiwi network gateway's LAN, the network's services that are limited
