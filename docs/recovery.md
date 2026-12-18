@@ -46,6 +46,12 @@ hangs. It does this:
 5. It clears the armed flag in `/etc/kiwi-killswitch/config.json`.
 6. It starts the daemon again, disarmed.
 
+If step 4 or 5 cannot be saved, for example because the disk is full or
+read-only, the rules are still removed, but the daemon stays stopped: it
+would read the old settings and block again at once. The command says so and
+ends with exit status 1. The network stays open until you reboot; a reboot
+blocks again. Make `/etc/kiwi-killswitch` writable, then run `--panic` again.
+
 ## By hand
 
 If even `--panic` is not available, these commands remove the rules. The two
