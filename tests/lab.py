@@ -643,6 +643,22 @@ def t_netgateway():
         check("...the Internet still goes to the gateway", "internet" in got, str(got))
         check("...lookups go to the network's resolver through kiwi-home too",
               resolvectl("dns", "kiwi-home", "10.99.0.1") and ks.status["dns_path"] == "network")
+
+        def handed_back(link):
+            """Our resolver and `~.` taken off `link` (NetworkManager's settings
+            back), before it is told to stay out of general lookups: with `~.`
+            left on it, resolved would still send it every name."""
+            calls = FAKE["calls"]
+            try:
+                rev = calls.index(["resolvectl", "revert", link])
+                off = calls.index(["resolvectl", "default-route", link, "no"])
+            except ValueError:
+                return False
+            return rev < off and link not in cfg["runtime"]["dns_served"]
+        check("...and lan0 is handed back: not only out of the default route, but without "
+              "our resolver and ~. (seen on kiwi2 VMs: lookups went both ways)",
+              handed_back("lan0") and cfg["runtime"]["dns_served"] == ["kiwi-home"],
+              str(FAKE["calls"]))
         sh("ip", "route", "add", "203.0.113.0/24", "dev", "kiwi-home")
         check("...and kiwi-home carries nothing else: the Internet sent into it is dropped",
               not sent("203.0.113.9"))
@@ -667,6 +683,8 @@ def t_netgateway():
               and st["detail"] == "protected by home gateway, home through kiwi-home — no "
                                   "WireGuard session on kiwi-home, so names go through home gateway",
               str(st))
+        check("...and kiwi-home is handed back to NetworkManager", handed_back("kiwi-home"),
+              str(FAKE["calls"]))
         check("...the rules do not change: the mesh still only through kiwi-home",
               chain("output") == out, chain("output"))
         check("...the reconcile loop is watching kiwi-home",
@@ -715,6 +733,22 @@ def t_netgateway():
               resolvectl("dns", "kiwi-home", "10.99.0.1")
               and ks.status["detail"] == "protected by home gateway, home through kiwi-home"
               and ks.watch == ("kiwi-home", False, "10.99.0.1"), str(ks.status))
+        check("...all of them: lan0 keeps neither our resolver nor ~.",
+              handed_back("lan0") and cfg["runtime"]["dns_served"] == ["kiwi-home"],
+              str(FAKE["calls"]))
+        # 0.3.3 kept no record of which links carry our resolver: after an
+        # upgrade (a new process) a leftover is recognised by its `~.`
+        cfg["runtime"]["dns_served"].clear()
+        RESOLVED["lan0"] = ["~.", "~home"]
+        ks.dns._applied = None
+        FAKE["calls"].clear()
+        ks.sync()
+        check("a leftover ~. from before the record existed is handed back once",
+              handed_back("lan0") and cfg["runtime"]["dns_served"] == ["kiwi-home"],
+              str(FAKE["calls"]))
+        FAKE["calls"].clear()
+        ks.sync()
+        check("...and only once", not resolvectl("revert", "lan0"), str(FAKE["calls"]))
         FAKE["wg"]["kiwi-home"] = [("PEER=", str(int(time.time()) - 600), "25")]
         check("a keepalive peer without a handshake for ten minutes: silent again",
               ksd.Service._tunnel_changed(svc))

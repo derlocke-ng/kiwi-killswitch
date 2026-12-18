@@ -3,6 +3,20 @@
 Releases of kiwi-killswitch. The newest is on top; its heading is the
 version in kiwi.manifest.
 
+## 0.3.4 — 2026-12-18
+
+- **Names go only into the network's connection again once it has a
+  session.** When names moved from one network link to another (into the
+  network's connection on a gateway's LAN, or back out to the gateway while
+  that connection had no WireGuard session), the link they left kept the
+  network's resolvers and its catch-all routing domain. systemd-resolved
+  sends every name to a link with that domain, so lookups went out both
+  ways. They only ever reached the network's own resolvers, and the
+  firewall allowed nothing else, but names were not back inside the
+  tunnel. The link they leave now gets NetworkManager's own DNS settings
+  back. A link left in that state by 0.3.3 is put right once after the
+  update.
+
 ## 0.3.3 — 2026-12-18
 
 - **Names resolve again behind a Kiwi network gateway whose tunnel swallows
