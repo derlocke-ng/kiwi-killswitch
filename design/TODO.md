@@ -5,6 +5,39 @@ as the code.
 
 ## Done
 
+### 2026-12-18 — the Kiwi tools under the kill switch, and a VPN that died quietly
+
+- Compatibility run on the dev VM with 0.3.5 and kiwi-proxy 0.30.0, kiwi-fox
+  0.19.0, kiwi-custodia 0.9.0, kiwi-hotspot 0.2.0, plugin-tor 0.6.1 and
+  plugin-vpn 0.8.0. Four exits (direct, tor, WireGuard, OpenVPN), a kiwi-fox
+  profile, a custodia box (TCP, UDP, blocklists) and the hotspot on hwsim
+  with a DHCP phone, in each mode: disarmed, full through a VPN (strict and
+  paranoid), trusted node, only its networks, a Kiwi network.
+- Under the armed kill switch kiwi's exits work and leave through the VPN;
+  one that was up before arming moves to the VPN by itself; nothing leaked
+  (both uplinks' outgoing capture empty). No pasta leak: containers on pasta
+  and on the rootless bridge leave through the VPN with the switch off too.
+- The full-tunnel rows failed because the VM's VPN died. Armed, the ruleset
+  drops NetworkManager's per-card connectivity test; NetworkManager marks
+  both cards limited (+20000 metric), enp1s0 (100, via papaya) beats enp7s0
+  (101), and WireGuard's fwmarked packets follow the main table to papaya,
+  which drops a LAN's WireGuard like mango did. The status read "protected"
+  for 18 minutes while nothing got through.
+- Now the status says so: `Net.wg_state`, `Eval.exit_wg`/`exit_silent`,
+  "protected via … — but … has no WireGuard session (its server is not
+  answering), so nothing gets through", the same for only its networks;
+  `watch_exit` in the reconcile tick, with the nudge. And `_uplink_opened`:
+  when an apply or a disarm lets a card out after a time it was not, `nmcli
+  networking connectivity check` once, in a thread. docs/limits.md, "Two
+  network cards".
+- On the VM with the new daemon: the note came 5 min 22 s after arming,
+  with the handshake 190 s old; after disarm enp7s0 was back to metric 101
+  and "full" within a second.
+- Hotspot rows: the phone got a lease and names but no connection, also
+  disarmed. kiwi-hotspot 0.2.0's bug (NetworkManager 1.54 forwards per
+  device, kh-tun had forwarding off), fixed on its side, not released yet.
+- Lab: netfull and ownsplit, 11 checks, failing on 0.3.5. 879 → 890.
+
 ### 2026-12-18 — the dev VM again: hw-network.sh for 0.3.2–0.3.4, and the app's retries
 
 - `tests/hw-network.sh` still expected the network's connection down on a
