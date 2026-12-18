@@ -3,6 +3,19 @@
 Releases of kiwi-killswitch. The newest is on top; its heading is the
 version in kiwi.manifest.
 
+## 0.3.5 — 2026-12-18
+
+- **The settings app no longer fills the journal while the daemon is not
+  running.** With its window open, it asked the daemon every second and
+  logged each failed attempt as a full error report, for as long as the
+  daemon was stopped. Now it asks less and less often, up to every 30
+  seconds, logs nothing for it, and still shows the daemon's state again as
+  soon as the daemon is back.
+- The hardware test for a Kiwi network (`tests/hw-network.sh`) checks what
+  0.3.2 to 0.3.4 changed on a gateway's network: the network's connection
+  beside the gateway, names through the gateway while that connection has
+  no WireGuard session, and names back inside it afterwards.
+
 ## 0.3.4 — 2026-12-18
 
 - **Names go only into the network's connection again once it has a
