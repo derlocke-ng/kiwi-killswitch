@@ -104,6 +104,18 @@ class Daemon:
         """Off. On a Kiwi network the daemon makes this the mode `off`."""
         self._call("Disarm")
 
+    def watch_name(self, appeared, vanished) -> int:
+        """Call back when the daemon starts answering on the bus and when it
+        goes away — it says nothing itself when it stops (an update restarts
+        it). Also called once at once with whichever is true now."""
+        return Gio.bus_watch_name_on_connection(
+            self.bus, DEST, Gio.BusNameWatcherFlags.NONE,
+            lambda *_a: appeared(), lambda *_a: vanished(),
+        )
+
+    def unwatch_name(self, watch_id: int) -> None:
+        Gio.bus_unwatch_name(watch_id)
+
     def watch(self, callback) -> int:
         """Call back (on the main loop) whenever the daemon says it changed."""
         return self.bus.signal_subscribe(

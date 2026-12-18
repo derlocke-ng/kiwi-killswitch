@@ -60,7 +60,8 @@ them on the app's page **kiwi-nodes** (the + button), with four fields:
 **Resolver on This Node** (an IP address, optional). A node without a MAC
 address is matched on its IP address alone, which is weaker: any network can
 then impersonate it. Changes to nodes take effect at once.
-`kiwi-killswitch nodes` lists them.
+A node keeps its name: to rename one, add it under the new name and remove
+the old one. `kiwi-killswitch nodes` lists them.
 
 ## Reachable while armed
 

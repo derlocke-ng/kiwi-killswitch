@@ -11,22 +11,81 @@ OBJ=/eu/kiwinetwork/KillSwitch
 # tests/run.sh points this at a private session bus; nothing else should
 BUS="${KIWI_KILLSWITCH_BUS:---system}"
 
-call() { gdbus call "$BUS" -d "$DEST" -o "$OBJ" -m "$DEST.$1" "${@:2}"; }
+# Every call goes through this small PyGObject helper (the daemon's own
+# dependency). The first version printed gdbus's GVariant text and picked it
+# apart with sed, and handed arguments to gdbus's text parser: a connection
+# called "it's corp" came back wrapped in quotes and was saved under that,
+# "My VPN (home)" lost its parentheses, and a value like 'x' lost its quotes on
+# the way in. Here arguments are typed values and replies are read as data.
+# The daemon's refusal goes to stderr, without D-Bus's error name, exit 1.
+read -r -d '' HELPER <<'PY' || true
+import os, re, sys
+from gi.repository import Gio, GLib
 
-# GVariant dictionaries -> one "key = value" per line.
-# Two shapes come back: a{sv} wraps values in <>, a{ss} does not.
-fmt() {
-    sed -E "s/^\(\{?//; s/\}?,?\)\$//; s/, '/\n'/g" \
-    | sed -E "s/^'([A-Za-z0-9_.]+)': *<(.*)>\$/\1 = \2/; \
-              s/^'([A-Za-z0-9_.]+)': *(.*)\$/\1 = \2/" \
-    | sed -E "s/ = '(.*)'\$/ = \1/"
-}
+DEST, OBJ = "eu.kiwinetwork.KillSwitch", "/eu/kiwinetwork/KillSwitch"
+BUS = (Gio.BusType.SESSION if os.environ.get("KIWI_KILLSWITCH_BUS") == "--session"
+       else Gio.BusType.SYSTEM)
+
+
+def call(method, sig=None, args=()):
+    try:
+        bus = Gio.bus_get_sync(BUS, None)
+        r = bus.call_sync(DEST, OBJ, DEST, method,
+                          GLib.Variant(sig, tuple(args)) if sig else None,
+                          None, Gio.DBusCallFlags.NONE, 30000, None)
+    except GLib.Error as e:
+        # the daemon's reason, without "GDBus.Error:<its error name>: "
+        sys.exit(re.sub(r"^GDBus\.Error:[\w.-]+: ", "", e.message))
+    return r.unpack() if r is not None else ()
+
+
+def show(v):
+    """A value on one line: control characters escaped, nothing else."""
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    return "".join(c if 32 <= ord(c) != 127 else f"\\x{ord(c):02x}" for c in str(v))
+
+
+op, a = sys.argv[1], sys.argv[2:]
+if op == "kv":                       # a{sv} / a{ss} as "key = value"
+    for k, v in call(a[0])[0].items():
+        print(f"{k} = {show(v)}")
+elif op == "get":                    # one value, exactly
+    print(show(call(a[0])[0].get(a[1], "")))
+elif op == "has":                    # exit 0 when the key is there
+    sys.exit(0 if a[1] in call(a[0])[0] else 1)
+elif op == "pending":
+    d = call("GetPending")[0]
+    print("\n".join(f"{k} = {show(v)}" for k, v in d.items()) or "nothing staged")
+elif op == "vpns":
+    rows = call("ListVpns")[0]
+    print("\n".join(", ".join(map(show, r)) for r in rows) or "no VPN connections")
+elif op == "nodes":
+    rows = call("ListNodes")[0]
+    print("\n".join("  ".join(f"{k}={show(n.get(k, ''))}" for k in ("name", "ip", "mac", "dns"))
+                    for n in rows) or "no trusted nodes")
+elif op == "splits":
+    rows = call("ListSplit")[0]
+    print("\n".join(f"vpn={show(r['vpn'])}  "
+                    f"{'only its networks' if r.get('split') == '1' else 'full'}  "
+                    f"subnets={show(r.get('subnets', ''))}  domains={show(r.get('domains', ''))}"
+                    for r in rows) or "none of your connections carries only its networks")
+elif op == "split":                  # split <vpn> <key> <value> [<key> <value>…]
+    call("WriteSplit", "(a{ss})", ({"vpn": a[0], **dict(zip(a[1::2], a[2::2]))},))
+elif op == "do":                     # do <method> [<signature> <arg>…]
+    call(a[0], a[1] if len(a) > 1 else None, a[2:])
+else:
+    sys.exit(f"helper: unknown op {op}")
+PY
+py() { python3 -I -c "$HELPER" "$@"; }
 
 # The status, without the network_* lines on a computer that is not on a Kiwi
-# network — they would all be empty — except a refused file's reason.
+# network — they would all be empty — except a refused file's reason; and
+# `unsaved` only when there is something it would lose.
 status() {
     local st
-    st="$(call GetStatus | fmt)"
+    st="$(py kv GetStatus)" || exit 1
+    st="$(grep -vx 'unsaved = ' <<<"$st" || true)"
     if grep -qx 'network = ' <<<"$st"; then
         grep -vE '^network(_[a-z]+)? = ' <<<"$st" || true
         grep -E '^network_error = .+' <<<"$st" || true
@@ -35,21 +94,23 @@ status() {
     fi
 }
 
-# A string as a GVariant literal for gdbus: quotes and backslashes escaped.
-gv() { local s=${1//\\/\\\\}; s=${s//\'/\\\'}; printf "'%s'" "$s"; }
-
 # "Only its networks" for one of your own connections (default: the one you protect)
 split_write() {     # split_write <connection> <key> <value> [<key> <value>…]
-    local vpn=$1 dict out; shift
-    [[ -n $vpn ]] || { echo "which connection? add its name" >&2; exit 2; }
-    dict="'vpn': $(gv "$vpn")"
-    while (( $# )); do dict+=", '$1': $(gv "$2")"; shift 2; done
-    out="$(call WriteSplit "{$dict}" 2>&1 >/dev/null)" || { reason <<<"$out"; exit 1; }
+    [[ -n $1 ]] || { echo "which connection? add its name" >&2; exit 2; }
+    py split "$@" || exit 1
 }
-my_vpn() { call GetConfig | fmt | sed -n 's/^vpn = //p'; }
+my_vpn() { py get GetConfig vpn || exit 1; }
 
-# The daemon's reason, without gdbus's "GDBus.Error:<name>:" in front of it.
-reason() { sed -E 's/^Error: GDBus\.Error:[A-Za-z0-9_.]+: //' >&2; }
+# A staged change, and what actually happened to it: with instant_apply it is
+# already in effect, and "staged — run apply" would be wrong.
+stage() {       # stage <key> <value>
+    py do SetPending "(ss)" "$1" "$2" || exit 1
+    if py has GetPending "$1"; then
+        echo "staged $1=$2 — run 'kiwi-killswitch apply'"
+    else
+        echo "applied $1=$2 (instant_apply is on)"
+    fi
+}
 
 usage() {
     cat >&2 <<'USAGE'
@@ -110,9 +171,9 @@ USAGE
 case "${1:-status}" in
     status)   status ;;
     mode)     if [[ -n ${2:-} ]]; then
-                  out="$(call SetMode "$2" 2>&1 >/dev/null)" || { reason <<<"$out"; exit 1; }
+                  py do SetMode "(s)" "$2" || exit 1
               fi
-              st="$(call GetStatus | fmt)"
+              st="$(py kv GetStatus)" || exit 1
               net="$(sed -n 's/^network = //p' <<<"$st")"
               if [[ -z $net ]]; then
                   echo "this computer is not on a Kiwi network" >&2
@@ -141,13 +202,12 @@ case "${1:-status}" in
                   echo "  kiwi-killswitch mode off       off"
               fi
               echo "detail:  $(sed -n 's/^detail = //p' <<<"$st")" ;;
-    list)     call ListVpns | sed -E "s/^\(\[?//; s/\]?,?\)$//; s/\), \(/\n/g; s/[()']//g" ;;
-    vpn)      call SetPending vpn "${2?connection name (empty for none)}" >/dev/null
-              echo "staged vpn=${2} — run 'kiwi-killswitch apply'" ;;
-    arm)      out="$(call Arm "${2:-}" 2>&1 >/dev/null)" || { reason <<<"$out"; exit 1; }
+    list)     py vpns || exit 1 ;;
+    vpn)      stage vpn "${2?connection name (empty for none)}" ;;
+    arm)      py do Arm "(s)" "${2:-}" || exit 1
               # "armed" is only the intent. Report what is actually enforced,
               # and fail loudly when nothing is — a script must be able to tell.
-              st="$(call GetStatus | fmt)"
+              st="$(py kv GetStatus)" || exit 1
               detail="$(sed -n 's/^detail = //p' <<<"$st")"
               if grep -qx 'enforcing = true' <<<"$st"; then
                   echo "armed — ${detail}"
@@ -155,19 +215,18 @@ case "${1:-status}" in
                   echo "ARMED BUT NOT PROTECTED — ${detail}" >&2
                   exit 1
               fi ;;
-    disarm)   out="$(call Disarm 2>&1 >/dev/null)" || { reason <<<"$out"; exit 1; }
+    disarm)   py do Disarm || exit 1
               echo "disarmed" ;;
 
-    config)   call GetConfig | fmt ;;
-    pending)  call GetPending | fmt ;;
-    set)      call SetPending "${2:?key}" "${3?value}" >/dev/null
-              echo "staged ${2}=${3} — run 'kiwi-killswitch apply'" ;;
-    apply)    call Apply >/dev/null; echo "applied" ;;
-    revert)   call Revert >/dev/null; echo "reverted" ;;
-    confirm)  call Confirm >/dev/null
+    config)   py kv GetConfig || exit 1 ;;
+    pending)  py pending || exit 1 ;;
+    set)      stage "${2:?key}" "${3?value}" ;;
+    apply)    py do Apply || exit 1; echo "applied" ;;
+    revert)   py do Revert || exit 1; echo "reverted" ;;
+    confirm)  py do Confirm || exit 1
               echo "confirmed — hardening kept, deadman cancelled" ;;
     panic)    # the daemon may be wedged, so try the gentle path then the blunt one
-              if call Disarm >/dev/null 2>&1; then
+              if py do Disarm 2>/dev/null; then
                   echo "disarmed"
               else
                   echo "daemon not answering — tearing it down directly (needs root)" >&2
@@ -191,24 +250,14 @@ case "${1:-status}" in
                   forget)  vpn="${3:-$(my_vpn)}"
                            split_write "$vpn" split 0 subnets "" domains ""
                            echo "$vpn: forgotten" ;;
-                  "")      rows="$(call ListSplit)"
-                           if [[ $rows == *"@aa{ss} []"* ]]; then
-                               echo "none of your connections carries only its networks"
-                           else
-                               # gdbus quotes a value that holds a ' with "…"
-                               sed -E "s/^\(\[//; s/\],?\)\$//; s/\}, \{/\n/g; s/[{}]//g" <<<"$rows" \
-                               | sed -E "s/'([a-z]+)': '([^']*)'/\1=\2/g; s/'([a-z]+)': \"([^\"]*)\"/\1=\2/g" \
-                               | sed -E "s/, /  /g; s/split=1/only its networks/; s/split=0/full/"
-                           fi
-                           st="$(call GetStatus | fmt)"
+                  "")      py splits || exit 1
+                           st="$(py kv GetStatus)" || exit 1
                            nets="$(sed -n 's/^split_subnets = //p' <<<"$st")"
                            [[ -n $nets ]] && echo "now:  $(sed -n 's/^vpn = //p' <<<"$st") carries $nets; its domains: $(sed -n 's/^split_domains = //p' <<<"$st")"
                            true ;;
                   *)       usage ;;
               esac ;;
-    nodes)    call ListNodes \
-              | sed -E "s/^\(\[//; s/\],?\)\$//; s/\}, \{/\n/g; s/[{}]//g" \
-              | sed -E "s/'([a-z]+)': '([^']*)'/\1=\2/g; s/, /  /g" ;;
+    nodes)    py nodes || exit 1 ;;
 
     -h|--help|help) usage ;;
     *) usage ;;

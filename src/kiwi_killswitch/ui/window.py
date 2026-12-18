@@ -102,6 +102,8 @@ class Window(Pages, Adw.ApplicationWindow):
         self._list_rows: list = []
         self._list_key = None
         self._entry_rows: list = []  # (entry, row, check) of the connection list
+        self._radio_leader = None  # the hidden first member of the list's radio group
+        self._dialog = None  # a question the window is asking (tests answer it)
         self._nav_rows: dict = {}
         self.only_net = None  # the switch under a Kiwi network's entry
         self._split_widgets: dict = {}
@@ -151,14 +153,38 @@ class Window(Pages, Adw.ApplicationWindow):
         for page in self.build_pages():
             self.nav.add(page)
 
+        self._gone = False  # the window is closed: late answers are dropped
+        self._offline = False  # the daemon is not answering
+        self._set_hero("off", "content-loading-symbolic", "Checking…", "")
+        self.arm_switch.set_sensitive(False)
+        self.list_group.set_sensitive(False)
         self._watch = self.d.watch(self.refresh)
-        self.connect("destroy", lambda *_a: self._unwatch())
-        self.refresh()
+        # the daemon says nothing when it stops or comes back; its name does
+        watch_name = getattr(self.d, "watch_name", None)
+        self._name_watch = watch_name(self.refresh, self._vanished) if watch_name else 0
+        # not "destroy": GTK 4 emits it at dispose, which never comes while
+        # Python still holds the window — the signal subscriptions outlived it.
+        # A window is unrealized when it is destroyed, by a close or in code.
+        self.connect("unrealize", lambda *_a: self._unwatch())
+        self.connect("close-request", lambda *_a: self._unwatch() or False)
+        # The daemon signals what it enforces, not your connection list: one
+        # added in GNOME Settings while the switch is off says nothing. Look
+        # again whenever the window comes to the front.
+        self.connect("notify::is-active", lambda w, _p: w.is_active() and self.refresh())
+        if not self._name_watch:
+            self.refresh()  # the watch reports the name once, which is the first look
 
     def _unwatch(self) -> None:
+        self._gone = True
+        if self._retry:
+            GLib.source_remove(self._retry)
+            self._retry = 0
         if self._watch and hasattr(self.d, "bus"):
             self.d.bus.signal_unsubscribe(self._watch)
         self._watch = None
+        if self._name_watch:
+            self.d.unwatch_name(self._name_watch)
+            self._name_watch = 0
 
     def open_preferences(self) -> None:
         Preferences(INFO, self.store, self).present(self)
@@ -389,6 +415,7 @@ class Window(Pages, Adw.ApplicationWindow):
         only = view.only_network(st) if view.net_of(st) else None
         key = repr((items, only))
         if key == self._list_key:
+            self._reconcile_list(items, only)
             return
         self._list_key = key
         for row in self._list_rows:
@@ -441,6 +468,22 @@ class Window(Pages, Adw.ApplicationWindow):
                 self._network_rows(item, only)
             if own:
                 self._split_rows(item, row)
+
+    def _reconcile_list(self, items, only) -> None:
+        """The list is not rebuilt (that would lose hover and focus), but its
+        ticks and switches must say what the daemon says. After a refused
+        choice the daemon's answer is unchanged — so the list was left alone,
+        still showing the refused tick under a header naming the old one.
+        Called while _loading, so putting a widget back asks for nothing."""
+        ticked = False
+        for (item, _row, check), now in zip(self._entry_rows, items):
+            if check is not None and check.get_active() != now["ticked"]:
+                check.set_active(now["ticked"])
+            ticked = ticked or (check is not None and now["ticked"])
+        if not ticked and self._radio_leader is not None:
+            self._radio_leader.set_active(True)  # none is in force: clear the tick
+        if self.only_net is not None and only and self.only_net.get_active() != only[1]:
+            self.only_net.set_active(only[1])
 
     def _split_rows(self, item, row) -> None:
         """Inside your own connection: "Only its networks" — its networks
@@ -536,6 +579,8 @@ class Window(Pages, Adw.ApplicationWindow):
     # ── refresh ───────────────────────────────────────────────────────────
     def refresh(self) -> None:
         """Ask the daemon for everything, off the main loop, and show it."""
+        if self._gone:
+            return
         if self._busy:
             self._again = True
             return
@@ -565,16 +610,33 @@ class Window(Pages, Adw.ApplicationWindow):
             self._again = False
             self.refresh()
 
+    def _vanished(self) -> None:
+        """The daemon's name left the bus: say so at once, not at the next
+        click. A refresh under way is answered by nobody and fails too."""
+        if not self._gone and not self._busy:
+            self._unavailable(None)
+
     def _unavailable(self, _err) -> None:
+        if self._gone:
+            return
         self._busy = self._again = False
+        self._offline = True
         self._st = {}
+        # Nothing on the window may go on saying what the daemon said last:
+        # the header kept "Protected" and Apply stayed clickable. What the
+        # firewall does now is whatever it last loaded — nobody can say.
         self._set_hero(
             "off",
             "dialog-question-symbolic",
             "Daemon unavailable",
-            "Cannot reach kiwi-killswitchd. Start it: sudo systemctl enable --now kiwi-killswitchd",
+            "Cannot reach kiwi-killswitchd. The rules it last loaded stay as they are. "
+            "Start it: sudo systemctl enable --now kiwi-killswitchd",
         )
+        self.header.kit_title.set_subtitle("Daemon unavailable · state unknown")
         self.arm_switch.set_sensitive(False)
+        self.list_group.set_sensitive(False)
+        self.bar.set_sensitive(False)
+        self.banner.set_revealed(False)
         # name ownership on the bus is asynchronous, so a call issued in the
         # first moments can legitimately fail. Retry rather than leaving a dead
         # window that only a restart fixes.
@@ -587,8 +649,13 @@ class Window(Pages, Adw.ApplicationWindow):
         return GLib.SOURCE_REMOVE
 
     def _show(self, got) -> None:
+        if self._gone:
+            return
         self._st, self._cfg, self._pend, self._vpns, self._nodes, self._splits = got
         st = self._st
+        self._offline = False
+        self.list_group.set_sensitive(True)
+        self.bar.set_sensitive(True)
         self._loading = True
         try:
             locked = view.is_locked(st)
@@ -669,13 +736,21 @@ class Window(Pages, Adw.ApplicationWindow):
     # ── actions ───────────────────────────────────────────────────────────
     def _do(self, work, done="", failed="") -> None:
         """Ask the daemon off the main loop; say what came of it; show it."""
+        if self._offline:
+            self.toast("The kill switch daemon is not running — nothing was changed")
+            self.refresh()  # puts back whatever was just flipped, and looks again
+            return
 
         def ok(_result) -> None:
+            if self._gone:
+                return
             if done:
                 self.toast(done)
             self.refresh()
 
         def bad(err) -> None:
+            if self._gone:
+                return
             self.toast(failed + reason(err))
             self.refresh()
 
@@ -711,7 +786,38 @@ class Window(Pages, Adw.ApplicationWindow):
         elif kind == "off":
             self._do(self.d.disarm)
         elif kind == "none":
-            self._do(self._no_vpn, done=self._no_vpn_words())
+            others = [k for k in self._pend if k != "vpn"]
+            if others:
+                self._ask_no_vpn(others)
+            else:
+                self._do(self._no_vpn)
+
+    def _ask_no_vpn(self, others) -> None:
+        """"No VPN" is applied through the staging bar, so everything else
+        staged goes in with it. That used to happen first and be said after;
+        now the person decides before anything is in effect."""
+        n = len(others)
+        dialog = self._dialog = Adw.AlertDialog(
+            heading="Apply the other staged changes too?",
+            body=f"“No VPN” takes effect through Apply, and {n} other staged "
+            f"change{'s' if n != 1 else ''} would be applied with it: "
+            f"{', '.join(self._title(k) for k in others)}.",
+        )
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("apply", "Apply All")
+        dialog.set_response_appearance("apply", Adw.ResponseAppearance.SUGGESTED)
+        dialog.set_close_response("cancel")
+
+        def done(_d, response) -> None:
+            self._dialog = None
+            if response == "apply":
+                self._do(self._no_vpn, done=self._no_vpn_words())
+            else:
+                self._list_key = None  # put the tick back where the daemon has it
+                self.refresh()
+
+        dialog.connect("response", done)
+        dialog.present(self)
 
     def _no_vpn_words(self) -> str:
         others = [k for k in self._pend if k != "vpn"]
@@ -733,7 +839,10 @@ class Window(Pages, Adw.ApplicationWindow):
             self.d.arm("")
 
     def _on_only_net(self, row, _p) -> None:
-        if self._loading:
+        # What the daemon already says needs no call. Not only while _loading:
+        # a switch row reports a value it was given after the refresh that
+        # gave it has finished, and that is not the person flipping it.
+        if self._loading or row.get_active() == view.only_network(self._st)[1]:
             return
         mode = "network" if row.get_active() else "full"
         self._do(lambda: self.d.set_mode(mode))

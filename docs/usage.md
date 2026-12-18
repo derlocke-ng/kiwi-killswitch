@@ -55,9 +55,10 @@ The line under **Kill Switch** in Quick Settings says what is enforced now:
 | NOT PROTECTED | The kill switch is armed, but no firewall is loaded, so traffic is not filtered. A notification says so and names `journalctl -u kiwi-killswitchd`. The daemon loads the rules again at its next check, at most 15 seconds later. |
 | DNS only — not protected | The mode is `node`: only DNS lookups are forced to a trusted kiwi-node, and the Internet is open ([Settings](settings.md#mode-and-trusted-node)). |
 | Only *your connection*'s networks — internet direct | **Only its networks** is on for the protected connection (see below). |
+| *your connection* carries everything — no kill switch | **Only its networks** is on, but the connection is still set to carry all traffic: everything goes through it, and out directly if it drops. Set the connection to carry only its own networks in GNOME Settings. |
 | Only *network* — internet direct | A Kiwi network's mode `network` ([On a Kiwi network](network.md#the-modes)). |
 | Off | The kill switch is off. |
-| daemon off | The daemon does not answer. |
+| Not running — state unknown | The daemon does not answer, for example while an update restarts it. The rules it last loaded stay as they are, so nobody can say what is blocked. The toggle cannot be switched and the menu offers nothing until the daemon is back; it comes back by itself. |
 
 "· unapplied changes" at the end means that changed settings wait for Apply.
 

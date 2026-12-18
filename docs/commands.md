@@ -15,8 +15,8 @@ password ([Install](install.md#what-it-needs)).
 | Command | What it does |
 |---|---|
 | `status` | Shows what is enforced right now. |
-| `list` | Lists the VPN connections NetworkManager knows. |
-| `vpn <name>` | Stages which connection is protected; `vpn ""` stages none. |
+| `list` | Lists the VPN connections NetworkManager knows, one per line: name, type, and `yes` or `no` for connected. Names are shown exactly as NetworkManager has them. |
+| `vpn <name>` | Stages which connection is protected; `vpn ""` stages none. With `instant_apply` on, it is applied at once and the command says so. |
 | `arm [<name>]` | Arms the kill switch; with a name, it protects that connection. |
 | `disarm` | Removes all rules and restores normal networking. |
 | `mode` | On a Kiwi network: the network's name, this computer's mode and the choices. |
@@ -28,8 +28,8 @@ password ([Install](install.md#what-it-needs)).
 | `split domains "<names>" [<name>]` | Names the connection's DNS domains yourself; `""` means as the connection sets them. |
 | `split forget [<name>]` | Forgets everything about the connection's networks. |
 | `config` | Shows the settings in effect. |
-| `pending` | Shows the staged changes that are not applied yet. |
-| `set <key> <value>` | Stages a change to a setting ([Settings](settings.md)). |
+| `pending` | Shows the staged changes that are not applied yet, or `nothing staged`. |
+| `set <key> <value>` | Stages a change to a setting ([Settings](settings.md)). It prints `staged …`, or `applied …` when `instant_apply` is on. |
 | `apply` | Applies the staged changes in one transaction. |
 | `revert` | Discards the staged changes. |
 | `confirm` | Keeps `paranoid` hardening and stops the auto-disarm timer. |
@@ -37,7 +37,9 @@ password ([Install](install.md#what-it-needs)).
 | `nodes` | Lists the trusted kiwi-nodes. You add and change them in the app. |
 
 A value the daemon cannot use is refused when you set it, with the reason,
-and the command exits with an error.
+and the command exits with an error. So is a change the daemon cannot save
+to disk: nothing is changed, and the reason says why (for example a full or
+read-only disk).
 
 ## The status
 
@@ -51,13 +53,15 @@ and the command exits with an error.
 | `detail` | The same in a sentence, for example `protected via wg0`. |
 | `vpn` | The protected connection. |
 | `exit_iface` | The interface traffic may leave through; empty while everything is blocked. |
-| `dns_path` | Where DNS lookups go: `tunnel`, `system`, `custom`, `fallback` (the VPN's resolver, because the network is not trusted), `unmanaged` (left to the system, kept inside the VPN), `network` (the Kiwi network's resolvers) or `blocked`. |
-| `mode` | `full` or `node` ([Settings](settings.md#mode-and-trusted-node)). |
+| `dns_path` | Where DNS lookups go: `tunnel`, `system`, `custom`, `fallback` (the VPN's resolver, because the network is not trusted), `unmanaged` (left to the system, kept inside the VPN), `network` (the Kiwi network's resolvers), `split` (the connection's domains to its resolver, the rest as usual) or `blocked`. |
+| `mode` | `full` or `node` ([Settings](settings.md#mode-and-trusted-node)); `split` while **Only its networks** is in force; on a Kiwi network also `network`, and `off` while it is switched off. |
 | `hardening` | `standard`, `strict` or `paranoid`. |
 | `node` | The trusted kiwi-node in use, if any. |
 | `conflicts` | Other VPN connections that are up. They cannot reach their servers while the kill switch is armed. |
 | `pending` | The number of staged changes. |
 | `split`, `split_subnets`, `split_domains` | Whether **Only its networks** is on for the protected connection, and the networks and domains it uses now. |
+| `split_route` | While **Only its networks** is in force: `networks` (its networks through it, the Internet direct), `waiting` (the connection is not up; its networks are blocked, the Internet direct) or `everything` (the connection is still the default route, so everything goes through it, and directly if it drops). Empty otherwise. |
+| `unsaved` | Shown only when the daemon could not save its settings to disk: what is in effect now would be lost at the next restart. |
 
 On a Kiwi network the status also has `network`, `network_mode`,
 `network_locked`, `network_error` and more fields from the network's policy

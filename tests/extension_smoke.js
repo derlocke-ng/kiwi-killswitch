@@ -44,6 +44,35 @@ function rewritePolicy(change) {
     GLib.file_set_contents(policyPath, JSON.stringify(policy));   // whole, by rename
 }
 
+// No daemon on the bus at first: the toggle must not claim anything, and must
+// come to life by itself when the service appears (lab.py starts it when it
+// reads WAITING).
+async function gone() {
+    const ext = new KiwiKillSwitchExtension();
+    ext.enable();
+    const indicator = Stubs.added[0];
+    const toggle = indicator.quickSettingsItems[0];
+    const labels = () => JSON.stringify(toggle._vpns.items.map(i => i.label));
+    await until(() => toggle.subtitle === 'Not running — state unknown');
+    check('no service: says nobody can tell, not "off"',
+        toggle.subtitle === 'Not running — state unknown'
+        && toggle.iconName === 'dialog-question-symbolic', toggle.subtitle);
+    check('...is not switched on, cannot be clicked, and stays visible in the panel',
+        !toggle.checked && !toggle.reactive && indicator._indicator.visible);
+    check('...and the menu offers nothing to pick',
+        labels() === JSON.stringify(['The kill switch service is not running'])
+        && toggle._vpns.items.every(i => !i.sensitive), labels());
+    print('WAITING');
+    await until(() => toggle.subtitle !== 'Not running — state unknown', 20);
+    await until(() => labels().includes('own-wg'));
+    check('the service appears: the real state, clickable again, without a refresh by hand',
+        toggle.reactive && toggle.iconName !== 'dialog-question-symbolic'
+        && labels().includes('own-wg'), `${toggle.subtitle} ${labels()}`);
+    check('...and the panel icon follows the switch again',
+        indicator._indicator.visible === toggle.checked);
+    ext.disable();
+}
+
 async function main() {
     const ext = new KiwiKillSwitchExtension();
     ext.enable();
@@ -131,6 +160,21 @@ async function main() {
 
     item('Off').activate();
     await until(() => idle() && !toggle.checked);
+    rewritePolicy(p => {
+        p.default = 'network';
+    });
+    await until(() => toggle._menuKey?.includes('"network"]'));
+    toggle.menu.open();
+    await sleep(500);
+    items()[0].activate();
+    await until(() => idle() && items()[0].ornament === DOT && only());
+    check('from Off, a new default alone is enough: the network entry asks for it',
+        only()?.state === true && toggle.subtitle === 'Only home — internet direct', toggle.subtitle);
+    rewritePolicy(p => {
+        p.default = 'full';
+    });
+    item('Off').activate();
+    await until(() => idle() && !toggle.checked);
     toggle.checked = true;
     toggle.emit('clicked');
     await until(() => idle() && items()[0].ornament === DOT && toggle.checked);
@@ -150,7 +194,10 @@ async function main() {
 // while the module awaits, and runs the extension's async D-Bus replies on it.
 // A MainLoop.run() inside module evaluation never delivers them.
 try {
-    await main();
+    if (System.programArgs[1] === 'gone')
+        await gone();
+    else
+        await main();
     print('END');
 } catch (e) {
     check('the extension ran', false, `${e}\n${e.stack}`);

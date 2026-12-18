@@ -293,11 +293,129 @@ def picks(app):
     check("the switch on the card arms as set up", d.calls == [("arm", ("",))], str(d.calls))
     win.destroy()
 
-    d = FakeDaemon({"state": "protected"}, pending={"allow_lan": "1"})
+    d = FakeDaemon({"state": "protected"})
     win = window(d, app)
     tick(win, "none")
     check("“No VPN (a trusted node only)” stages no connection, applies and arms",
           d.calls == [("set_pending", ("vpn", "")), ("apply", ()), ("arm", ("",))], str(d.calls))
+    win.destroy()
+
+    d = FakeDaemon({"state": "protected"}, pending={"allow_lan": "1"})
+    win = window(d, app)
+    tick(win, "none")
+    check("“No VPN” with other edits staged asks first, and does nothing yet",
+          win._dialog is not None and d.calls == [], str(d.calls))
+    win._dialog.emit("response", "cancel")
+    check("...cancelled: nothing sent, the tick back on the connection in force",
+          d.calls == [] and ticked(win) == ["wg-home"], f"{d.calls} {ticked(win)}")
+    tick(win, "none")
+    win._dialog.emit("response", "apply")
+    check("...Apply All: staged, applied with the rest, armed",
+          d.calls == [("set_pending", ("vpn", "")), ("apply", ()), ("arm", ("",))], str(d.calls))
+    win.destroy()
+
+
+class Refusing(FakeDaemon):
+    """A daemon that says no to the actions named, and changes nothing."""
+
+    def __init__(self, status, refuse=(), **kw):
+        super().__init__(status, **kw)
+        self._refuse = set(refuse)
+
+    def __getattr__(self, name):
+        if name in self.__dict__.get("_refuse", ()):
+            def no(*a, **k):
+                self.calls.append((name, a))
+                raise GLib.Error("GDBus.Error:eu.kiwinetwork.KillSwitch.Error: refused in the test")
+            return no
+        return super().__getattr__(name)
+
+
+def refusals(app):
+    """A refused choice is put back: the tick, the switch and the header all
+    say what the daemon says (the list used to keep showing the refusal,
+    because the daemon's answer had not changed and the list was not rebuilt)."""
+    d = Refusing({"state": "protected", "exit_iface": "wg0"}, refuse={"arm"})
+    win = window(d, app)
+    said = []
+    win.toast = said.append
+    tick(win, "vpn", "work-ovpn")
+    check("a refused switch to another connection: the old one is ticked again",
+          ticked(win) == ["wg-home"], str(ticked(win)))
+    check("...the header still names it", "wg-home" in win.header.kit_title.get_subtitle(),
+          win.header.kit_title.get_subtitle())
+    check("...one message, one request", len(said) == 1 and d.calls == [("arm", ("work-ovpn",))],
+          f"{said} {d.calls}")
+    d._refuse.clear()
+    d.calls.clear()
+    tick(win, "vpn", "work-ovpn")
+    check("...and trying again asks again", d.calls == [("arm", ("work-ovpn",))], str(d.calls))
+    win.destroy()
+
+    d = Refusing(NET_CASES[0][1], refuse={"set_mode"})
+    win = window(d, app)
+    win.toast = lambda _t: None
+    win.only_net.set_active(True)
+    check("a refused “Only the network”: the switch is off again, full stays",
+          win.only_net.get_active() is False and d.calls == [("set_mode", ("network",))],
+          f"{win.only_net.get_active()} {d.calls}")
+    win.destroy()
+
+    d = Refusing({"armed": False, "enforcing": False, "state": "off"}, refuse={"arm"})
+    win = window(d, app)
+    win.toast = lambda _t: None
+    win.arm_switch.set_active(True)
+    check("a refused arm: the switch is off again", win.arm_switch.get_active() is False)
+    tick(win, "vpn", "work-ovpn")
+    check("a refused tick while off: nothing ticked but Off",
+          ticked(win) in ([], ["off"]), str(ticked(win)))
+    win.destroy()
+
+    # the answer arriving late: until it does the person's tick stays (it is
+    # what they asked for); once it is a refusal, it is put back
+    late = []
+    keep = worker.run
+    worker.run = lambda work, ok=None, bad=None: late.append((work, ok, bad))
+    try:
+        d = Refusing({"state": "protected", "exit_iface": "wg0"}, refuse={"arm"})
+        win = window(d, app)
+        win.toast = lambda _t: None
+        for job in late:          # the first look at the daemon
+            _now(*job)
+        late.clear()
+        tick(win, "vpn", "work-ovpn")
+        check("while the answer is on its way, the new tick shows",
+              ticked(win) == ["work-ovpn"], str(ticked(win)))
+        while late:
+            _now(*late.pop(0))
+        check("...and when it comes back refused, the old one is ticked again",
+              ticked(win) == ["wg-home"], str(ticked(win)))
+        win.destroy()
+    finally:
+        worker.run = keep
+
+
+def staged_and_nodes(app):
+    d = FakeDaemon({"state": "protected"}, config={"hardening": "strict"},
+                   pending={"hardening": "paranoid"})
+    win = window(d, app)
+    tags = {r.get_title(): labels(r, "ks-pill") for r in win._level_rows}
+    check("hardening: IN USE is the level in effect, the staged one says STAGED",
+          tags.get("Strict") == ["IN USE"] and tags.get("Paranoid") == ["STAGED"], str(tags))
+    d._pending = {}
+    win.refresh()
+    tags = {r.get_title(): labels(r, "ks-pill") for r in win._level_rows}
+    check("...discarded: no STAGED left", tags.get("Paranoid") == [], str(tags))
+    win.destroy()
+
+    d = FakeDaemon({"state": "protected"})
+    win = window(d, app)
+    d._nodes = [{"name": "m1", "ip": "192.168.50.9", "mac": "", "dns": "192.168.50.9"}]
+    win.refresh()
+    model = win._settings["trusted_node"].row.get_model()
+    shown_ = [model.get_string(i) for i in range(model.get_n_items())]
+    check("node picker: an edited address shows (the name alone did not change)",
+          "m1 (192.168.50.9)" in shown_, str(shown_))
     win.destroy()
 
 
@@ -682,14 +800,69 @@ def round_trip(app):
             time.sleep(0.2)
         win.refresh()
         check("network: the file goes — so does its entry", not rows(win, "net"))
-        win.destroy()
+
+        # the daemon goes away (an update restarts it) and comes back changed
+        tick(win, "vpn", "wg-home")
+        spin(lambda: d.status().get("armed"))
+        child.kill()
+        child.wait()
+        spin(lambda: win.hero_title.get_label() == "Daemon unavailable")
+        check("daemon gone: the window says so by itself, without a click",
+              win.hero_title.get_label() == "Daemon unavailable", win.hero_title.get_label())
+        check("...the header no longer claims what it said before",
+              "unknown" in win.header.kit_title.get_subtitle()
+              and "Protected" not in win.header.kit_title.get_subtitle(),
+              win.header.kit_title.get_subtitle())
+        check("...and nothing can be switched or applied meanwhile",
+              not win.arm_switch.get_sensitive() and not win.list_group.get_sensitive()
+              and not win.bar.get_sensitive())
+        said = []
+        keep_toast, win.toast = win.toast, said.append
+        change(win._settings["dns_search"], "~offline")
+        check("...a setting changed anyway is refused in the window, nothing sent",
+              said and "not running" in said[-1], str(said))
+        win.toast = keep_toast
+        child = subprocess.Popen([sys.executable, "-B", os.path.join(HERE, "lab.py"), "_serve", "fast"],
+                                 env=env)
+        spin(lambda: win.hero_title.get_label() not in ("Daemon unavailable", "Checking…"), 20)
+        check("it comes back: the window picks it up by itself, enabled again",
+              win.hero_title.get_label() != "Daemon unavailable" and win.list_group.get_sensitive()
+              and win.arm_switch.get_sensitive(), win.hero_title.get_label())
+        check("...showing the state the new daemon reports (armed, wg-home)",
+              bool(d.status().get("armed")) == win.arm_switch.get_active()
+              and ticked(win) == ["wg-home"], str(ticked(win)))
+        tick(win, "off")
+        child.kill()
+        child.wait()
+        spin(lambda: win._retry != 0)
+        win.present()                     # a real window, as the app shows it
+        spin(lambda: win.get_realized(), 5)
+        win.close()                       # as the window's close button does
+        spin(lambda: False, 2)            # the retry would have run here
+        check("closed while it retries: nothing runs after, nothing fails",
+              win._retry == 0 and win._name_watch == 0 and win._gone,
+              f"retry={win._retry} watch={win._name_watch} gone={win._gone}")
     finally:
         child.kill()
 
 
+def spin(cond, secs=10):
+    """Turn the main loop until cond() holds: name watches and timers need it."""
+    ctx = GLib.MainContext.default()
+    end = time.time() + secs
+    while time.time() < end:
+        while ctx.pending():
+            ctx.iteration(False)
+        if cond():
+            return True
+        time.sleep(0.05)
+    return cond()
+
+
 def run(app):
     print("== gui")
-    for part in (states, picks, notes, splits, pages_and_kit, round_trip):
+    for part in (states, picks, refusals, staged_and_nodes, notes, splits, pages_and_kit,
+                 round_trip):
         try:
             part(app)
         except Exception as e:  # noqa: BLE001 - one broken part must not hide the others

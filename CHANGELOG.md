@@ -3,6 +3,47 @@
 Releases of kiwi-killswitch. The newest is on top; its heading is the
 version in kiwi.manifest.
 
+## 0.3.2 — 2026-12-18
+
+- **On a Kiwi network gateway's LAN, the network's services that are limited
+  to some groups work again.** The gateway carried everything there, and it
+  sends its LAN's traffic on with its own address, so the network saw the
+  gateway instead of this computer: admin pages and other group-limited
+  services refused it. Now the network's connection stays up there for the
+  network's own addresses and name lookups only (never the default route),
+  and the gateway carries the Internet. The kill switch allows that
+  connection for the network's subnets and nothing else.
+- **A full or read-only `/run` no longer means no firewall.** Rulesets were
+  loaded from a file in `/run`, and when that file could not be written
+  nothing was loaded at all, the lockdown fallback included. nft now gets the
+  ruleset directly; the file is only a copy to read.
+- **A change that cannot be saved is refused, not reported as done.** With a
+  full or read-only disk, staging, Apply, Discard, nodes and "Only its
+  networks" said they had worked, and the change was gone after the next
+  restart. Now nothing changes and the reason is given. Arming still works on
+  a full disk; the status field `unsaved` says what a restart would lose.
+- **The command line keeps names exactly.** `list`, `config`, `split` and
+  `vpn` mangled names with apostrophes, parentheses or quotes (`split on`
+  saved a second entry under a quoted name). `set` and `vpn` now say
+  `applied` instead of `staged` when `instant_apply` is on, and `pending`
+  says `nothing staged`.
+- **Quick Settings says when the daemon is not running** ("Not running —
+  state unknown") instead of keeping its last answer, cannot be switched
+  meanwhile, and comes back by itself. Opening the menu reads your
+  connections again, so a new one shows up. Picking the network from Off
+  follows a changed default. With **Only its networks** on but the connection
+  still carrying everything, it no longer says "internet direct" (new status
+  field `split_route`).
+- **The app:** a refused choice is put back in the list and header; it opens
+  while the daemon is restarting and picks it up when it returns, with
+  nothing clickable meanwhile; it reads your connections again when it comes
+  to the front; the hardening page marks the level in effect as IN USE and a
+  staged one as STAGED; "No VPN" asks before applying other staged changes;
+  an edited node's address shows in the picker; a node keeps its name when
+  edited.
+- **Reinstalling restores an app icon chosen in Preferences**, or falls back
+  to the stock icon with a warning; it used to leave no icon.
+
 ## 0.3.1 — 2026-12-09
 
 - **A kiwi-hotspot works while the kill switch is armed.** Armed, the kill

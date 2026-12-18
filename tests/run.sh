@@ -16,7 +16,7 @@ set -u
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 all=(validate endpoints nm rulesets failclosed inject mgmt net6 arp classify fwd hotspot churn monitor dbus
      netfile netabsent netfull netgateway netnetwork netoff netbad netlocked netown netsettings ownsplit netfallback netdbus
-     ext gui)
+     ext install gui)
 groups=("$@")
 (( ${#groups[@]} )) || groups=("${all[@]}")
 
@@ -24,7 +24,23 @@ for t in unshare nft ip python3; do
     command -v "$t" >/dev/null 2>&1 || { echo "missing: $t" >&2; exit 2; }
 done
 
-ok=0 fail=0 broken=()
+# Can this runner build the lab at all? Each group needs a user + network +
+# mount namespace with its own sysfs, a loopback that comes up, and netlink
+# for nft. Without them every group fails in ways that look like broken code
+# (a restricted sandbox did exactly that), so say once what is missing and
+# stop with an exit code of its own.
+# shellcheck disable=SC2016  # expanded by the inner shell, on purpose
+if ! why="$(unshare -Urnm bash -c '
+        mount -t sysfs sysfs /sys 2>/dev/null || { echo "cannot mount sysfs in a namespace"; exit 1; }
+        ip link set lo up 2>/dev/null || { echo "cannot bring loopback up (netlink)"; exit 1; }
+        nft list ruleset >/dev/null 2>&1 || { echo "nft cannot talk to the kernel (netlink)"; exit 1; }
+    ' 2>&1)"; then
+    echo "lab setup failed: ${why:-cannot create a user + network + mount namespace}" >&2
+    echo "nothing was tested; this is the runner, not the code" >&2
+    exit 3
+fi
+
+ok=0 fail=0 broken=() skipped=()
 for g in "${groups[@]}"; do
     state="$(mktemp -d)"
     wrap=""
@@ -36,7 +52,8 @@ for g in "${groups[@]}"; do
         # the desktop lost /run/user/$UID/doc. The app runs in a user + network
         # namespace beside the real daemon (lab.py _serve), as `dbus` does.
         if ! command -v mutter >/dev/null 2>&1 || ! command -v dbus-run-session >/dev/null 2>&1; then
-            echo "== gui"; echo "  skip  (needs mutter and dbus-run-session)"; rm -rf "$state"; continue
+            echo "== gui"; echo "  skip  (needs mutter and dbus-run-session)"; rm -rf "$state"
+            skipped+=("gui"); continue
         fi
         base="/run/user/$(id -u)"; [[ -w $base ]] || base="$state"
         rt="$(mktemp -d "$base/ks-gui.XXXXXX")"; chmod 700 "$rt"
@@ -74,7 +91,8 @@ EOF
         if command -v dbus-run-session >/dev/null 2>&1; then
             wrap="dbus-run-session --"
         else
-            echo "== $g"; echo "  skip  (dbus-run-session not installed)"; continue
+            echo "== $g"; echo "  skip  (dbus-run-session not installed)"; rm -rf "$state"
+            skipped+=("$g"); continue
         fi
     fi
     # shellcheck disable=SC2016  # expanded by the inner shell, on purpose
@@ -95,6 +113,7 @@ EOF
 done
 
 echo
+(( ${#skipped[@]} )) && echo "skipped (missing tools, not tested): ${skipped[*]}"
 if (( ${#broken[@]} )); then
     echo "FAILED: ${broken[*]}   ($ok passed, $fail failed)"
     exit 1
