@@ -23,7 +23,14 @@ started on the LAN link.
 - Lab (`netgateway`): hand-back on the way into the tunnel, on the
   fallback and on the return, and the 0.3.3 leftover cleaned once and not
   again. 872 → 877 checks.
-- Not on hardware yet; kiwi-server's session has the recipe.
+- On hardware (kiwi-server's session, office-1 behind mango, the daemon
+  checked against the tag): with a session, only the network's tunnel
+  carries the resolver and `~.`; with no session for about 5 minutes, the
+  note appears and the uplink takes both, while the tunnel keeps its server
+  but no domains; with the session back, after about 50 s, the uplink is
+  NetworkManager's own again. Names resolved in each step. The one-time
+  cleanup of a 0.3.3 leftover ran only in the lab: on office-1 the leftover
+  was already gone before the update.
 
 ### 2026-12-18 — 0.3.3: names through the gateway while the network's tunnel has no session
 
