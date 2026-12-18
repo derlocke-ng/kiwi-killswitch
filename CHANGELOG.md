@@ -3,6 +3,25 @@
 Releases of kiwi-killswitch. The newest is on top; its heading is the
 version in kiwi.manifest.
 
+## 0.4.0 — 2026-12-18
+
+- **A Kiwi network with several masters.** Version 2 of the network's
+  policy file names every master, each with its own connection, VPN ranges,
+  resolvers and domains, and all of them may be up at once. The network's
+  machine agent decides which one carries traffic, by the default route;
+  the kill switch allows every master's connection out, so a switch between
+  them changes no rules and opens nothing. Each master's own domains go to
+  its own resolvers. With version 2 the kill switch changes none of the
+  masters' connections: they are the agent's. See [A network with several
+  masters](docs/network-masters.md).
+- **Home is recognised by the network's own check.** With version 2, a
+  gateway stands in for the masters only when the agent has checked that
+  LAN, on that network card, in its current connection. Unplugging,
+  reconnecting, resuming or joining other Wi-Fi ends that trust at once.
+  Until the agent has checked again, only its check may reach the LAN: as
+  root, to the address and port the file names.
+- Version 1 files work exactly as before.
+
 ## 0.3.6 — 2026-12-18
 
 - **The status says when the protected WireGuard connection has no

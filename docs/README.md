@@ -17,6 +17,7 @@ stand in for the VPN there.
 | [Commands and status](commands.md) | administrators | every command of `kiwi-killswitch` and every field of its status |
 | [Settings](settings.md) | administrators | every setting with its default and what it does |
 | [On a Kiwi network](network.md) | people on a Kiwi network, and whoever writes its policy | the network's policy file, its modes, locked computers |
+| [A network with several masters](network-masters.md) | whoever writes a network's policy | version 2 of the policy file: several masters, recognising home |
 | [Recovery](recovery.md) | everyone | how to get the network back when the kill switch blocks too much |
 | [Security](security.md) | administrators, security staff | how it blocks, hardening levels, DNS, what happens when something fails, control without a password |
 | [Limits](limits.md) | administrators, security staff | other firewalls, known limits, what it does not protect against, what is not tested yet |

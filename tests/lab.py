@@ -627,6 +627,196 @@ def t_netfull():
         peer.close()
 
 
+# A version 2 network: two masters, each with its own connection, ranges,
+# resolvers and domains (docs/network.md, "Version 2"); the lab gateway as its
+# gateway, with the agent's check on 10.9.0.2:443.
+POLICY2 = {"version": 2, "network": "home2", "modes": ["full", "network", "off"],
+           "default": "full", "locked": False,
+           "gateways": [{"name": "home gateway", "ip": "10.9.0.2",
+                         "macs": ["02:00:00:00:00:01"], "check": ["10.9.0.2:443"]}],
+           "masters": [
+               {"name": "a", "vpn": "kiwi-a", "mesh": ["10.99.0.0/16"],
+                "dns": ["10.99.0.1"], "domains": ["home"]},
+               {"name": "b", "vpn": "kiwi-b", "mesh": ["10.98.0.0/16"],
+                "dns": ["10.98.0.1"], "domains": ["b.home"]}]}
+ACTIVE7 = "/org/freedesktop/NetworkManager/ActiveConnection/7"
+
+
+def v2_world():
+    FAKE["calls"].clear()
+    FAKE["all"] = ["kiwi-a:wireguard", "kiwi-b:wireguard"]
+    FAKE["show"] = {("wireguard.peers", "kiwi-a"):
+                    "wireguard.peers:KA= allowed-ips=0.0.0.0/0 endpoint=10.9.0.2:51820",
+                    ("wireguard.peers", "kiwi-b"):
+                    "wireguard.peers:KB= allowed-ips=0.0.0.0/0 endpoint=10.9.0.2:51821"}
+    FAKE["active"] = []
+    for name, addr in (("kiwi-a", "10.99.0.7/16"), ("kiwi-b", "10.98.0.7/16")):
+        sh("ip", "link", "add", name, "type", "wireguard")
+        sh("ip", "addr", "add", addr, "dev", name)
+        sh("ip", "link", "set", name, "up")
+        FAKE["active"].append(f"{name}:wireguard:{name}")
+        FAKE["show"][("IP4.ADDRESS,IP6.ADDRESS,IP4.GATEWAY", name)] = f"IP4.ADDRESS[1]:{addr}"
+
+
+def v2_route(dev):
+    """The agent's switch: everything through `dev` (OpenVPN's def1 shape),
+    or through the LAN again with dev=""."""
+    for half in ("0.0.0.0/1", "128.0.0.0/1"):
+        sh("ip", "route", "del", half)
+        if dev:
+            sh("ip", "route", "add", half, "dev", dev)
+
+
+def t_netv2():
+    pol = ksd.NetworkPolicy.from_dict(POLICY2)
+    check("version 2: two masters parse; version 1's single fields say the whole network",
+          pol.version == 2 and [m["name"] for m in pol.masters] == ["a", "b"]
+          and pol.prefer == "a" and pol.vpn == "kiwi-a" and pol.verified is None
+          and pol.mesh == ["10.99.0.0/16", "10.98.0.0/16"] and pol.domains == ["home", "b.home"]
+          and pol.gateways[0]["check"] == ["10.9.0.2:443"])
+    again = ksd.NetworkPolicy.from_dict(pol.to_dict())
+    check("...and survive being kept as the last good policy", again.to_dict() == pol.to_dict())
+    A, B = POLICY2["masters"]
+    bad = {
+        "missing masters": {k: v for k, v in POLICY2.items() if k != "masters"},
+        "is not inside its mesh": dict(POLICY2, masters=[dict(A, dns=["10.98.0.1"]), B]),
+        "both claim": dict(POLICY2, masters=[A, dict(B, mesh=["10.99.128.0/17"],
+                                                     dns=["10.99.128.1"])]),
+        "a connection is listed twice": dict(POLICY2, masters=[A, dict(B, vpn="kiwi-a")]),
+        "a domain belongs to two masters": dict(POLICY2, masters=[A, dict(B, domains=["home"])]),
+        "is not one of the masters": dict(POLICY2, prefer="c"),
+        "is not one of the gateways": dict(POLICY2, verified={"gateway": "x", "device": "lan0",
+                                                             "activation": ACTIVE7}),
+        "is not a NetworkManager active connection": dict(POLICY2, verified={
+            "gateway": "home gateway", "device": "lan0", "activation": "/tmp/x"}),
+        "is not address:port": dict(POLICY2, gateways=[dict(POLICY2["gateways"][0],
+                                                            check=["gw.home:443"])]),
+        "more than 8": dict(POLICY2, masters=[dict(A, name=f"m{i}", vpn=f"c{i}",
+                                                   mesh=[f"10.{i}.0.0/16"], dns=[], domains=[])
+                                              for i in range(9)]),
+        "at least one network": dict(POLICY2, masters=[dict(A, mesh=[], dns=[]), B]),
+    }
+    for why, d in bad.items():
+        check(f"version 2 refused: {why}", why in raised(ksd.NetworkPolicy.from_dict, d),
+              raised(ksd.NetworkPolicy.from_dict, d))
+
+    peer = Peer()
+    try:
+        real = lan(peer)
+        v2_world()
+        v2_route("kiwi-a")
+        cfg, ks = fresh()
+        net_file(d=dict(POLICY2, gateways=[dict(POLICY2["gateways"][0], macs=[real])]))
+        ks.load_policy()
+        ks.follow_policy()
+        st, out = ks.status, chain("output")
+        check("full: both masters up, the agent routes through a — protected via kiwi-a",
+              cfg["armed"] and st["state"] == "protected" and st["exit_iface"] == "kiwi-a"
+              and st["network_exit"] == "a" and st["network_vpn"] == "kiwi-a"
+              and st["network_version"] == 2 and st["conflicts"] == "", str(st))
+        check("...the status names both masters",
+              st["network_masters"] == "a kiwi-a 10.99.0.0/16, b kiwi-b 10.98.0.0/16",
+              st["network_masters"])
+        exit_rule = [ln.strip() for ln in out.splitlines() if 'comment "exit"' in ln]
+        check("...both tunnels are exits: a switch between them needs no other rules",
+              len(exit_rule) == 1 and '"kiwi-a"' in exit_rule[0] and '"kiwi-b"' in exit_rule[0],
+              str(exit_rule))
+        got = probe(peer, [("ep-a", socket.AF_INET, "10.9.0.2")], port=51820) | \
+            probe(peer, [("ep-b", socket.AF_INET, "10.9.0.2"),
+                         ("leak", socket.AF_INET, "203.0.113.9")], port=51821)
+        check("...both masters' servers can be reached for their handshakes, nothing else",
+              got == {"ep-a", "ep-b"}, str(got))
+        check("...every name to a's resolver on its link, b's domain to b's resolver on b's",
+              resolvectl("dns", "kiwi-a", "10.99.0.1") and resolvectl("domain", "kiwi-a", "~.", "~home")
+              and resolvectl("dns", "kiwi-b", "10.98.0.1") and resolvectl("domain", "kiwi-b", "~b.home")
+              and resolvectl("default-route", "kiwi-b", "no"), str(FAKE["calls"]))
+        check("...and no connection is changed: version 2's are the agent's",
+              not nm("modify") and not nm("up") and not nm("down"))
+
+        FAKE["calls"].clear()
+        v2_route("kiwi-b")
+        ks.sync()
+        st, out2 = ks.status, chain("output")
+        check("the agent switches to b: protected via kiwi-b",
+              st["state"] == "protected" and st["exit_iface"] == "kiwi-b"
+              and st["network_exit"] == "b" and st["network_vpn"] == "kiwi-b", str(st))
+        check("...with the same exit rule as before",
+              [ln.strip() for ln in out2.splitlines() if 'comment "exit"' in ln] == exit_rule)
+        check("...every name now to b's resolver, and a keeps only its own domain (no ~.)",
+              resolvectl("domain", "kiwi-b", "~.", "~b.home") and resolvectl("dns", "kiwi-b", "10.98.0.1")
+              and resolvectl("domain", "kiwi-a", "~home") and resolvectl("dns", "kiwi-a", "10.99.0.1")
+              and resolvectl("default-route", "kiwi-a", "no"), str(FAKE["calls"]))
+        check("...and still no connection changed", not nm("modify") and not nm("up") and not nm("down"))
+
+        # home: the lab gateway with its real MAC — not trusted on that alone
+        v2_route("")
+        ks.sync()
+        st, out = ks.status, chain("output")
+        check("on the gateway's LAN without the agent's check: not trusted",
+              st["state"] != "trusted-node" and st["node"] == "", str(st))
+        check("...only the agent's check may go there: root, lan0, 10.9.0.2 tcp 443",
+              'meta skuid 0 oifname "lan0" ip daddr 10.9.0.2 tcp dport 443 accept' in out, out)
+        got = probe(peer, [("leak", socket.AF_INET, "203.0.113.9"), ("lan", socket.AF_INET, "10.9.0.2")],
+                    port=5353)
+        check("...and nothing else leaves on the LAN", not got, str(got))
+
+        FAKE["show"][("GENERAL.CON-PATH", "lan0")] = f"GENERAL.CON-PATH:{ACTIVE7}"
+        net_file(d=dict(POLICY2, gateways=[dict(POLICY2["gateways"][0], macs=[real])],
+                        verified={"gateway": "home gateway", "device": "lan0", "activation": ACTIVE7}))
+        ks.load_policy()
+        ks.sync()
+        st, out = ks.status, chain("output")
+        check("the agent checked lan0 in this activation: the gateway stands in",
+              st["state"] == "trusted-node" and st["node"] == "home gateway"
+              and st["exit_iface"] == "lan0" and st["network_exit"] == "home gateway", str(st))
+        check("...and the check hole is gone", "gateway check" not in out, out)
+        check("...both masters still carry their ranges beside it",
+              '"kiwi-a"' in out and '"kiwi-b"' in out)
+
+        FAKE["show"][("GENERAL.CON-PATH", "lan0")] = \
+            "GENERAL.CON-PATH:/org/freedesktop/NetworkManager/ActiveConnection/8"
+        ks.sync()
+        st, out = ks.status, chain("output")
+        check("a replug or a resume (a new activation): trust ends before the agent writes",
+              st["state"] != "trusted-node" and "gateway check" in out, str(st))
+        got = probe(peer, [("leak", socket.AF_INET, "203.0.113.9")])
+        check("...and nothing leaves on the LAN meanwhile", not got, str(got))
+
+        net_file(d=dict(POLICY2, gateways=[dict(POLICY2["gateways"][0], macs=[real])],
+                        verified={"gateway": "home gateway", "device": "lan1", "activation": ACTIVE7}))
+        FAKE["show"][("GENERAL.CON-PATH", "lan1")] = f"GENERAL.CON-PATH:{ACTIVE7}"
+        ks.load_policy()
+        ks.sync()
+        check("checked on another card: not trusted on this one",
+              ks.status["state"] != "trusted-node", str(ks.status))
+
+        v2_route("kiwi-a")
+        ks.request_mode("network")
+        st, out = ks.status, chain("output")
+        check("network mode: both masters' ranges only through the network",
+              st["state"] == "dns-only"
+              and 'ip daddr 10.99.0.0/16 oifname != { "kiwi-a", "kiwi-b" } counter' in out
+              and 'ip daddr 10.98.0.0/16 oifname != { "kiwi-a", "kiwi-b" } counter' in out, out)
+        check("...and both masters' resolvers allowed, for their own names",
+              "ip daddr 10.99.0.1 udp dport 53 accept" in out and "ip daddr 10.98.0.1 udp dport 53 accept" in out,
+              out)
+
+        net_file(d=dict(POLICY2, locked=True, gateways=[dict(POLICY2["gateways"][0], macs=[real])]))
+        ks.load_policy()
+        ks.follow_policy()
+        check("locked: either master's connection may be armed",
+              raised(ks.arm_network, "kiwi-b") == "", raised(ks.arm_network, "kiwi-b"))
+        check("...and no other", "protects kiwi-a and kiwi-b" in raised(ks.arm_network, "other"))
+        net_gone()
+        ks.load_policy()
+        ks.follow_policy()
+        ks.disarm()
+    finally:
+        for name in ("kiwi-a", "kiwi-b"):
+            sh("ip", "link", "del", name)
+        peer.close()
+
+
 def t_netgateway():
     peer = Peer()
     try:
@@ -1024,7 +1214,7 @@ def t_netbad():
 
     ksd.nft_drop_tables()
     cfg, ks = fresh()
-    net_file(version=2)
+    net_file(version=3)
     ks.load_policy()
     ks.follow_policy()
     check("a bad file with nothing good before it: as without a network, and says why",
@@ -1938,6 +2128,33 @@ def t_rulesets():
     check("...and a mesh with nothing usable in it gives the tunnel nothing",
           "kiwi-home" not in ks.fw.full(ev, cfg.settings(), []))
     sh("ip", "link", "del", "kiwi-home")
+    # a version 2 network: another master's tunnel beside the exit, and the
+    # agent's check of a gateway it has not verified yet (IPv4 and IPv6)
+    sh("ip", "link", "add", "kiwi-a", "type", "dummy")
+    sh("ip", "link", "add", "kiwi-b", "type", "dummy")
+    bad = 0
+    holes = [("nic0", "192.168.50.1", 443), ("nic0", "fd00:50::1", 8443)]
+    for hard in ksd.HARDENING_LEVELS:
+        for extra in ({}, {"strict_input": True, "mgmt_subnets": "192.168.0.0/16"}):
+            for ekw in ({"exit": "kiwi-a"}, {}):
+                cfg, ks = fresh(hardening=hard, **extra)
+                ev = mkev(eps=[("198.51.100.7", "udp", "51820"), ("198.51.100.8", "udp", "51821")],
+                          resolver="10.99.0.1", dns_link=ekw.get("exit", ""), **ekw)
+                ev.extra_exits, ev.check_holes = ["kiwi-b", "kiwi-a", 'x"y'], holes
+                text = ks.fw.full(ev, cfg.settings(), [])
+                want = ['meta skuid 0 oifname "nic0" ip daddr 192.168.50.1 tcp dport 443 accept',
+                        'meta skuid 0 oifname "nic0" ip6 daddr fd00:50::1 tcp dport 8443 accept']
+                if ekw:
+                    want.append('oifname { "kiwi-a", "kiwi-b" } accept comment "exit"')
+                if (not ksd.nft_apply(text) or not all(w in text for w in want)
+                        or 'x"y' in text or (not ekw and '"kiwi-b"' in text)):
+                    bad += 1
+                    print("    rejected:", hard, extra, ekw, LOG[-1][:200])
+    check("version 2: the other master's tunnel beside the exit, and the agent's check, "
+          "load at every level (and no other master opens anything while there is no exit)",
+          bad == 0)
+    sh("ip", "link", "del", "kiwi-a")
+    sh("ip", "link", "del", "kiwi-b")
     cfg, ks = fresh()
     for name, text in (("node mode, with a resolver", ks.fw.node(mkev(resolver="192.168.50.1"), {})),
                        ("node mode, no resolver", ks.fw.node(mkev(), {})),
@@ -2937,7 +3154,7 @@ GROUPS = {"validate": t_validate, "rulesets": t_rulesets, "failclosed": t_failcl
           "arp": t_arp, "classify": t_classify, "nm": t_nm, "fwd": t_fwd, "churn": t_churn,
           "monitor": t_monitor, "dbus": t_dbus, "install": t_install, "hotspot": t_hotspot,
           "netfile": t_netfile, "netabsent": t_netabsent, "netfull": t_netfull,
-          "netgateway": t_netgateway, "netnetwork": t_netnetwork, "netoff": t_netoff, "netbad": t_netbad, "netlocked": t_netlocked,
+          "netgateway": t_netgateway, "netv2": t_netv2, "netnetwork": t_netnetwork, "netoff": t_netoff, "netbad": t_netbad, "netlocked": t_netlocked,
           "netown": t_netown, "netsettings": t_netsettings, "ownsplit": t_ownsplit,
           "netfallback": t_netfallback, "netdbus": t_netdbus, "ext": t_ext}
 

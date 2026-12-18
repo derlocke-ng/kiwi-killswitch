@@ -5,6 +5,31 @@ as the code.
 
 ## Done
 
+### 2026-12-18 — version 2 of network.json: several masters
+
+kiwi-server's machine agent (its backlog 196) switches between a network's
+masters when the computer changes place; the owner asked for the kill
+switch's side. Draft: design/network-v2.md; contract:
+docs/network-masters.md.
+
+- `NetworkPolicy._from_v2`: `masters` (1–8; name, vpn, mesh, dns inside its
+  own mesh, domains; nothing shared between two), optional `prefer` and
+  `verified`, a gateway's optional `check`. Version 1 parsing split into
+  helpers, unchanged; a bad v2 file is refused like a bad v1 file.
+- `KillSwitch._v2_view` / `_v2_finish`: the master in use is the one the
+  kernel's default route uses (the agent decides it there); every master's
+  tunnel is an exit (`ev.extra_exits`), so switching needs no rule change;
+  other masters' endpoints allowed; their domains to their resolvers on
+  their links (`ev.dns_extra`, Dns.apply keeps them served). No NetConn
+  call for v2. Status: `network_version`, `network_masters`, `network_exit`.
+- Home: a gateway counts only with `verified` = its name, the card, and the
+  card's NetworkManager activation path (`Net.active_path`, new on every
+  replug, resume or Wi-Fi). Until then the agent's `check` address:port is
+  open for root on that card (`Firewall._check_rules`, netdev for paranoid).
+- Lab: `netv2` (36 checks), version 2 shapes in `rulesets`; `netbad` now
+  uses version 3 as its unknown version. Not on hardware yet: needs the
+  agent's side on kiwi2.
+
 ### 2026-12-18 — the Kiwi tools under the kill switch, and a VPN that died quietly
 
 - Compatibility run on the dev VM with 0.3.5 and kiwi-proxy 0.30.0, kiwi-fox
