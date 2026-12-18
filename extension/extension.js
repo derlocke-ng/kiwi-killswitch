@@ -58,8 +58,14 @@ function legacyState(st) {
     return st.exit_iface ? 'protected' : 'blocking';
 }
 
-const KillSwitchToggle = GObject.registerClass(
-class KillSwitchToggle extends QuickSettings.QuickMenuToggle {
+const KillSwitchToggle = GObject.registerClass({
+    Properties: {
+        // whether the panel shows the icon: while it is on, and while nobody
+        // can say whether it is (the service is not running)
+        'in-panel': GObject.ParamSpec.boolean('in-panel', '', '',
+            GObject.ParamFlags.READWRITE, false),
+    },
+}, class KillSwitchToggle extends QuickSettings.QuickMenuToggle {
     _init() {
         super._init({
             title: _('Kill Switch'),
@@ -82,6 +88,13 @@ class KillSwitchToggle extends QuickSettings.QuickMenuToggle {
 
         this.connect('clicked', () => this._onClicked());
         this.connect('destroy', () => this._onDestroy());
+        // The daemon signals changes to what it enforces, not to your list of
+        // connections (one added in GNOME Settings while off said nothing),
+        // so the list is read again whenever the menu opens.
+        this.menu.connect('open-state-changed', (_m, open) => {
+            if (open)
+                this._refresh();
+        });
 
         // live updates: the daemon emits Changed when its answer changes
         this._sigId = Gio.DBus.system.signal_subscribe(
@@ -120,7 +133,11 @@ class KillSwitchToggle extends QuickSettings.QuickMenuToggle {
         const locked = Boolean(st.network_locked);
         const mode = String(st.network_mode || '');
         const own = locked ? [] : vpns.filter(([name]) => name !== st.network_vpn);
-        if (this._same(['net', st.network, modes, mode, locked, own, st.vpn, st.split]))
+        // network_default is in the key: from Off, picking the network means
+        // its default, and a new default with nothing else changed left the
+        // entry asking for the old one
+        if (this._same(['net', st.network, modes, mode, locked, own, st.vpn, st.split,
+            st.network_default]))
             return;
         this.menu.setHeader('network-vpn-symbolic', _('Kiwi Kill Switch'), '');
         this._vpns.removeAll();
@@ -204,6 +221,19 @@ class KillSwitchToggle extends QuickSettings.QuickMenuToggle {
         }
     }
 
+    // The service is not answering: it was stopped, is restarting (an update
+    // does that) or crashed. What the firewall does meanwhile is whatever it
+    // last loaded — so say that nobody can tell, and offer nothing to pick.
+    _buildGone() {
+        if (this._same(['gone']))
+            return;
+        this.menu.setHeader('network-vpn-symbolic', _('Kiwi Kill Switch'), '');
+        this._vpns.removeAll();
+        const item = new PopupMenu.PopupMenuItem(_('The kill switch service is not running'));
+        item.setSensitive(false);
+        this._vpns.addMenuItem(item);
+    }
+
     _openSettings() {
         try {
             Gio.Subprocess.new(['kiwi-killswitch-settings'], Gio.SubprocessFlags.NONE);
@@ -269,14 +299,22 @@ class KillSwitchToggle extends QuickSettings.QuickMenuToggle {
 
     _render(st, vpns) {
         if (st === null) {
-            this.subtitle = _('daemon off');
-            this.iconName = 'changes-allow-symbolic';
-            this._buildVpnList([], '');
+            // Not "off": the rules it last loaded may well still be blocking.
+            // Not clickable either: there is nobody to ask.
+            this.checked = false;
+            this.reactive = false;
+            this.in_panel = true;
+            this.iconName = 'dialog-question-symbolic';
+            this.subtitle = _('Not running — state unknown');
+            this._buildGone();
             return;
         }
         const state = st.state ?? legacyState(st);
-        if (!this._busy)
+        if (!this._busy) {
             this.checked = state !== 'off';
+            this.reactive = true;
+        }
+        this.in_panel = state !== 'off';
         if (st.network)
             this._buildModeList(st, vpns);
         else
@@ -313,8 +351,16 @@ class KillSwitchToggle extends QuickSettings.QuickMenuToggle {
             this.iconName = 'changes-allow-symbolic';
             if (st.network_mode === 'network')
                 sub = _('Only %s — internet direct').replace('%s', st.network);
-            else if (st.mode === 'split')
+            else if (st.mode === 'split' && st.split_route === 'everything')
+                // the switch is on, but the connection is still the default
+                // route: everything goes through it, and direct if it drops
+                sub = _('%s carries everything — no kill switch').replace('%s', st.vpn);
+            else if (st.mode === 'split' && st.split_route)
+                // its networks through it (or blocked until it is up), the
+                // Internet direct either way
                 sub = _('Only %s’s networks — internet direct').replace('%s', st.vpn);
+            else if (st.mode === 'split')    // a daemon that does not say which
+                sub = _('Only %s’s networks').replace('%s', st.vpn);
             else
                 sub = _('DNS only — not protected');
             break;
@@ -351,7 +397,7 @@ class Indicator extends QuickSettings.SystemIndicator {
         this._indicator = this._addIndicator();
         this._indicator.icon_name = 'changes-allow-symbolic';
         this._toggle = new KillSwitchToggle();
-        this._toggle.bind_property('checked', this._indicator, 'visible',
+        this._toggle.bind_property('in-panel', this._indicator, 'visible',
             GObject.BindingFlags.SYNC_CREATE);
         this._toggle.bind_property('icon-name', this._indicator, 'icon-name',
             GObject.BindingFlags.SYNC_CREATE);

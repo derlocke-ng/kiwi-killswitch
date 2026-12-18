@@ -5,6 +5,49 @@ as the code.
 
 ## Done
 
+### 2026-12-18 — 0.3.2: the fix plan of 2026-12-18 worked through, and the gateway report
+
+Every item of the plan, each reproduced by a test first. 767 checks before,
+850 after (`tests/run.sh`).
+
+- Saves: `Config.save()` records whether the file was replaced (`last_save`)
+  and a sticky `unsaved` reason; `Config.change()` makes requested edits all
+  or nothing. Arm, Disarm and SetMode are never refused for a full disk. Lab:
+  monkeypatched `os.replace` / folder fsync in `failclosed`, and the real
+  service on a read-only bind mount in `dbus`.
+- Found on the way: `nft_apply` gave up when it could not write
+  `/run/kiwi-killswitch.nft`, so a full or read-only `/run` loaded no
+  ruleset at all, the lockdown included. nft reads stdin now.
+- CLI: one embedded PyGObject helper (`python3 -I`) for every call; no more
+  sed over gdbus's GVariant text or gdbus's argument parser. `netdbus` round
+  trips apostrophes, parentheses, quotes, commas and backslashes.
+- GTK: `_reconcile_list` puts ticks and the network switch back when the
+  answer is unchanged; `_on_only_net` ignores values equal to the daemon's
+  (an `Adw.SwitchRow` notifies after the refresh that set it). Name watch,
+  `_offline`, no blocking check at launch. Teardown hooks `unrealize` and
+  `close-request`: GTK 4 emits `destroy` only at dispose, which never came
+  while Python held the window, so the old unsubscribe never ran.
+- Extension: `in-panel` property for the panel icon, unknown state when the
+  name is gone, refresh on menu open, `network_default` in the menu key,
+  `split_route` wording. `ext` runs a second gjs pass with no daemon until it
+  prints WAITING.
+- Installer: a custom icon missing after a plain uninstall is made again by
+  the kit's own `icon.apply`; group `install`. `tests/run.sh` checks it can
+  build a namespace first (exit 3 when not) and lists skipped groups.
+- Owner's report, 2026-12-18: on a gateway's LAN in `full`, group-limited
+  services failed. kiwi-server's session: groups are VPN subnets, enforced by
+  source address (masters' firewalls, nodes' nginx); a gateway MASQUERADEs
+  LAN clients to its own VPN address. Fix agreed with it (option a): NetConn
+  keeps the network's connection up on a gateway's LAN with never-default,
+  `Eval.mesh_tun`, the full ruleset accepts it for `mesh` only, DNS on its
+  link when the resolvers are in the mesh. Lab: `netgateway`, `rulesets`.
+  Not run on hardware: the dev VM did not answer (no ARP reply) that day.
+- kiwi-server (asked its session, 2026-12-18): nothing there parses the CLI
+  or calls D-Bus; its agent writes `network.json` (`clientagent.py`,
+  `killswitch_policy()`); 38 policies from that code, own and managed, pass
+  `NetworkPolicy.parse`. Open on its side: two masters give a desktop two
+  connections, the file names one (a version 2 question).
+
 ### 2026-11-28 — 0.3.0: a Kiwi network's policy
 
 kiwi-killswitch enforces a Kiwi network's per-computer policy, which

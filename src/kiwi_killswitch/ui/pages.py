@@ -43,14 +43,13 @@ class Pages:
 
         # the trusted node to pick from: the nodes there are now
         names = [""] + [n.get("name", "") for n in self._nodes]
+        # the labels, not just the names: a node whose address was edited kept
+        # its old address in the picker
+        labels = ["None"] + [f"{n.get('name')} ({n.get('ip')})" for n in self._nodes]
         trusted = self._settings["trusted_node"]
-        if trusted.values != names:
-            trusted.values = names
-            trusted.row.set_model(
-                Gtk.StringList.new(
-                    ["None"] + [f"{n.get('name')} ({n.get('ip')})" for n in self._nodes]
-                )
-            )
+        if trusted.values != names or getattr(trusted, "labels", None) != labels:
+            trusted.values, trusted.labels = names, labels
+            trusted.row.set_model(Gtk.StringList.new(labels))
         cur = self._val("trusted_node")
         trusted.row.set_selected(names.index(cur) if cur in names else 0)
         auto = self._val("auto_node", "0") == "1"
@@ -200,6 +199,12 @@ class Pages:
             ("dns", "Resolver on This Node"),
         ):
             r = Adw.EntryRow(title=title, text=str(node.get(key, "")))
+            if key == "name" and node:
+                # A node is saved under its name: a new name here was saved as
+                # a second node beside the old one, or over another node of
+                # that name. To rename one, add it anew and remove the old.
+                r.set_editable(False)
+                r.set_tooltip_text("A node keeps its name. To rename it, add a new one.")
             fields[key] = r
             box.append(r)
         dialog = Adw.AlertDialog(
@@ -215,8 +220,14 @@ class Pages:
         dialog.set_close_response("cancel")
 
         def done(_d, response) -> None:
-            if response == "save":
-                self.save_node({k: w.get_text().strip() for k, w in fields.items()})
+            if response != "save":
+                return
+            entry = {k: w.get_text().strip() for k, w in fields.items()}
+            if not node and any(n.get("name") == entry["name"] for n in self._nodes):
+                # saving would quietly replace that node
+                self.toast(f"There is already a node called {entry['name']} — edit that one")
+                return
+            self.save_node(entry)
 
         dialog.connect("response", done)
         dialog.present(self)
@@ -309,10 +320,14 @@ class Pages:
         return _page("hardening", "Hardening", g, self.levels_group, c)
 
     def _fill_hardening(self) -> None:
-        cur = self._val("hardening")
-        if cur == self._levels_key:
+        # "In use" is what is in effect, never a staged pick: with Paranoid
+        # staged and Strict enforced the page used to badge Paranoid "IN USE".
+        cur = str(self._cfg.get("hardening", ""))
+        staged = str(self._pend.get("hardening", ""))
+        staged = staged if staged and staged != cur else ""
+        if (cur, staged) == self._levels_key:
             return
-        self._levels_key = cur
+        self._levels_key = (cur, staged)
         for row in self._level_rows:
             self.levels_group.remove(row)
         self._level_rows = []
@@ -332,6 +347,12 @@ class Pages:
                 tag = Gtk.Label(label="IN USE", valign=Gtk.Align.CENTER)
                 tag.add_css_class("ks-pill")
                 tag.add_css_class("now")
+                row.add_suffix(tag)
+            elif value == staged:
+                tag = Gtk.Label(label="STAGED", valign=Gtk.Align.CENTER,
+                                tooltip_text=view.STAGED)
+                tag.add_css_class("ks-pill")
+                tag.add_css_class("off")
                 row.add_suffix(tag)
             self.levels_group.add(row)
             self._level_rows.append(row)

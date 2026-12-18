@@ -247,11 +247,21 @@ EOW
     install -Dm644 "$SRC/data/kiwi-killswitch.desktop" \
         "$data/applications/$APP_ID.desktop"
     # one scalable icon rather than a pile of bitmaps, as kiwi-updater does
-    if custom_icon; then
+    local icon="$data/icons/hicolor/scalable/apps/$APP_ID.svg"
+    if custom_icon && [[ -f $icon ]]; then
         say "kept the app icon chosen in Preferences"
+    elif custom_icon && PYTHONPATH="$APP_LIB" python3 -P -c '
+import sys
+from kiwi_killswitch import INFO
+from kiwi_killswitch.kit import icon
+from kiwi_killswitch.kit.settings import Store
+sys.exit(1 if icon.apply(INFO, Store(INFO, {})) else 0)' 2>/dev/null; then
+        # a plain uninstall removes the icon and keeps the choice, so after a
+        # reinstall the launcher had none at all while this said "kept"
+        say "made the app icon chosen in Preferences again"
     else
-        install -Dm644 "$SRC/data/kiwi-killswitch.svg" \
-            "$data/icons/hicolor/scalable/apps/$APP_ID.svg"
+        custom_icon && warn "the app icon chosen in Preferences cannot be made (its file is gone?) — the stock icon instead"
+        install -Dm644 "$SRC/data/kiwi-killswitch.svg" "$icon"
     fi
     command -v gtk-update-icon-cache >/dev/null 2>&1 && \
         gtk-update-icon-cache -qtf "$data/icons/hicolor" 2>/dev/null || true

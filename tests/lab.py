@@ -12,6 +12,7 @@ resolved or systemd — and nothing here needs root.
 Every test is named for the failure it guards against. Each of those failures
 happened; see design/TODO.md.
 """
+import errno
 import importlib.machinery
 import importlib.util
 import itertools
@@ -589,13 +590,61 @@ def t_netgateway():
               and st["exit_iface"] == "lan0" and st["detail"] == "protected by home gateway", str(st))
         got = probe(peer, [("internet", socket.AF_INET, "203.0.113.9")])
         check("...it stands in for the VPN: traffic goes to it", "internet" in got, str(got))
-        check("...kiwi-home is not forced up on its LAN", not nm("up"), str(nm("up")))
-        check("...nor left to start by itself: autoconnect off while the gateway stands in "
-              "(on the test box NetworkManager started it the moment autoconnect was set)",
-              NM["kiwi-home"]["connection.autoconnect"] == "no", str(NM["kiwi-home"]))
-        check("...every name goes to the network's resolver through the gateway",
+        # The mesh keeps this computer's own address: services the network
+        # limits to some groups (admin pages …) refused it through the
+        # gateway, which masquerades its LAN clients to its own address.
+        mods = [c for c in nm("modify")]
+        check("...kiwi-home is still brought up there, for the mesh only: never the "
+              "default route, and set so in the same change that lets it start",
+              len(nm("up")) == 1 and NM["kiwi-home"]["ipv4.never-default"] == "yes"
+              and NM["kiwi-home"]["connection.autoconnect"] == "yes"
+              and all(c.index("ipv4.never-default") < c.index("connection.autoconnect")
+                      for c in mods if "connection.autoconnect" in c and "ipv4.never-default" in c),
+              f"{nm('up')} {NM['kiwi-home']} {mods}")
+        check("...until it is up, every name goes to the network's resolver through the gateway",
               resolvectl("dns", "lan0", "10.99.0.1") and resolvectl("domain", "lan0", "~.", "~home")
               and st["dns_path"] == "network")
+
+        tunnel_up()                                   # NetworkManager brought it up
+        FAKE["calls"].clear()
+        ks.sync()
+        st = ks.status
+        check("kiwi-home up beside the gateway: the gateway is still the exit, and the "
+              "status says the network goes through kiwi-home",
+              st["state"] == "trusted-node" and st["exit_iface"] == "lan0"
+              and st["detail"] == "protected by home gateway, home through kiwi-home", str(st))
+
+        def sent(addr, port=9):
+            s_ = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                s_.sendto(b"x", (addr, port))
+                return True
+            except OSError as e:
+                # EPERM is our output chain; anything else (WireGuard with no
+                # peer in the lab answers ENOKEY) happened after it let it go
+                return e.errno != errno.EPERM
+            finally:
+                s_.close()
+        check("...the mesh leaves through kiwi-home (this computer's own VPN address)",
+              Net.route_dev("10.99.0.5") == "kiwi-home" and sent("10.99.0.5"),
+              Net.route_dev("10.99.0.5"))
+        got = probe(peer, [("internet", socket.AF_INET, "203.0.113.9")])
+        check("...the Internet still goes to the gateway", "internet" in got, str(got))
+        check("...lookups go to the network's resolver through kiwi-home too",
+              resolvectl("dns", "kiwi-home", "10.99.0.1") and ks.status["dns_path"] == "network")
+        sh("ip", "route", "add", "203.0.113.0/24", "dev", "kiwi-home")
+        check("...and kiwi-home carries nothing else: the Internet sent into it is dropped",
+              not sent("203.0.113.9"))
+        sh("ip", "route", "del", "203.0.113.0/24", "dev", "kiwi-home")
+        out = chain("output")
+        check("...in the rules: the mesh through kiwi-home, nothing more",
+              'oifname "kiwi-home" ip daddr 10.99.0.0/16 accept' in out
+              and 'oifname { "lo", "lan0", "kiwi-home" }' in out.replace("\n", " "), out)
+        tunnel_down()
+        ks.sync()
+        check("kiwi-home down again: the gateway alone, as before",
+              ks.status["detail"] == "protected by home gateway"
+              and "kiwi-home" not in chain("output"), ks.status["detail"])
 
         FAKE["calls"].clear()
         net_file(gateways=[dict(POLICY["gateways"][0])])       # two MACs, neither the real one
@@ -605,8 +654,9 @@ def t_netgateway():
               ks.status["state"] == "blocking" and ks.status["node"] == "", str(ks.status))
         got = probe(peer, [("internet", socket.AF_INET, "203.0.113.9")])
         check("...nothing leaves", not got, str(got))
-        check("...and now kiwi-home is asked to come up, and may start by itself again",
-              len(nm("up")) == 1 and NM["kiwi-home"]["connection.autoconnect"] == "yes")
+        check("...and now kiwi-home is the full tunnel again: the default route",
+              NM["kiwi-home"]["ipv4.never-default"] == "no"
+              and NM["kiwi-home"]["connection.autoconnect"] == "yes", str(NM["kiwi-home"]))
 
         net_file(gateways=[dict(POLICY["gateways"][0], macs=[real, "02:00:00:00:00:01"])])
         ks.load_policy()
@@ -631,7 +681,9 @@ def t_netgateway():
                            ("internet", socket.AF_INET, "203.0.113.9")])
         check("...the mesh reaches the gateway, the Internet goes direct",
               got == {"mesh", "internet"}, str(got))
-        check("...and kiwi-home is still not forced up", not nm("up"), str(nm("up")))
+        check("...and kiwi-home is brought up here too, for the mesh (never the default)",
+              NM["kiwi-home"]["ipv4.never-default"] == "yes" and NM["kiwi-home"]["connection.autoconnect"] == "yes",
+              str(NM["kiwi-home"]))
     finally:
         peer.close()
 
@@ -1268,6 +1320,8 @@ def t_ownsplit():
         got = probe(peer, [("leak", socket.AF_INET, "10.51.0.9"), ("internet", socket.AF_INET, "203.0.113.9")])
         check("corp down: its networks are blocked, not sent onto the LAN; the Internet still direct",
               got == {"internet"} and "waiting for corp" in ks.status["detail"], str(got))
+        check("...status says so in one word too: split_route waiting",
+              ks.status["split_route"] == "waiting", ks.status["split_route"])
         check("...its networks are still known from the saved connection",
               ks.status["split_subnets"].split() == ["10.50.0.0/16", "10.51.0.0/16"])
         corp_up()
@@ -1282,6 +1336,8 @@ def t_ownsplit():
         svc._dispatch("WriteSplit", V("(a{ss})", ({"vpn": "corp", "subnets": "", "domains": ""},)))
         check("...and emptied, the connection's own again",
               ks.status["split_subnets"].split() == ["10.50.0.0/16", "10.51.0.0/16"])
+        check("...split_route networks: its networks through it, the Internet direct",
+              ks.status["split_route"] == "networks", ks.status["split_route"])
         rows = svc._dispatch("ListSplit", None).unpack()[0]
         check("ListSplit names what is remembered",
               rows == [{"vpn": "corp", "split": "1", "subnets": "", "domains": ""}], str(rows))
@@ -1290,7 +1346,8 @@ def t_ownsplit():
         svc._dispatch("Apply", None)
         check("per connection: another of your connections is still a full kill switch",
               ks.status["mode"] == "full" and ks.status["split"] is False
-              and ks.status["split_subnets"] == "", str(ks.status))
+              and ks.status["split_subnets"] == "" and ks.status["split_route"] == "",
+              str(ks.status))
         svc._dispatch("SetPending", V("(ss)", ("vpn", "corp")))
         svc._dispatch("Apply", None)
         check("...and back to corp, its choice is remembered", ks.status["mode"] == "split")
@@ -1299,8 +1356,8 @@ def t_ownsplit():
         sh("ip", "route", "add", "128.0.0.0/1", "dev", "corp")
         ks.sync()
         check("a VPN that carries everything with “Only its networks” on: said plainly",
-              ks.status["state"] == "dns-only" and "carries everything" in ks.status["detail"],
-              ks.status["detail"])
+              ks.status["state"] == "dns-only" and "carries everything" in ks.status["detail"]
+              and ks.status["split_route"] == "everything", ks.status["detail"])
         sh("ip", "route", "del", "0.0.0.0/1", "dev", "corp")
         sh("ip", "route", "del", "128.0.0.0/1", "dev", "corp")
 
@@ -1383,7 +1440,10 @@ def t_netdbus():
     """The real Service on a private bus, with a network that locks it."""
     net_world()
     net_file(locked=True, modes=["full", "network", "off"])
-    child = subprocess.Popen([sys.executable, "-B", __file__, "_serve", "fast"])
+    # names that the CLI's old sed parsing mangled; nmcli -t escapes : and \\
+    child = subprocess.Popen([sys.executable, "-B", __file__, "_serve", "fast"],
+                             env=dict(os.environ, LAB_VPNS="it's corp:vpn,My VPN (home):wireguard,"
+                                                           "back\\\\slash:wireguard"))
     dest, obj = ksd.BUS_NAME, ksd.OBJ_PATH
 
     def call(method, *args):
@@ -1480,6 +1540,62 @@ def t_netdbus():
               rc == 0 and "network" not in out and "state = " in out, out)
         rc, out, err = cli("mode")
         check("...CLI mode says so", rc == 1 and "not on a Kiwi network" in err, err)
+
+        # names travel exactly, both ways (they used to be parsed out of
+        # gdbus's printed GVariant text with sed)
+        rc, out, err = cli("list")
+        check("CLI list: names exactly as NetworkManager has them",
+              rc == 0 and "it's corp, vpn, no" in out and "My VPN (home), wireguard, no" in out
+              and "back\\slash, wireguard, no" in out, out + err)
+        rc, out, err = cli("pending")
+        check("CLI pending with nothing staged says so plainly",
+              rc == 0 and out == "nothing staged", out + err)
+        for name in ("it's corp", "My VPN (home)", "back\\slash", "'quoted'", "a, b"):
+            rc, out, err = cli("vpn", name)
+            pend = call("GetPending")[1]
+            cli("apply")
+            got = subprocess.run(["bash", os.path.join(HERE, "..", "bin", "kiwi-killswitch"), "config"],
+                                 capture_output=True, text=True,
+                                 env=dict(os.environ, KIWI_KILLSWITCH_BUS="--session")).stdout
+            check(f"CLI vpn {name!r}: staged, applied and shown exactly",
+                  rc == 0 and f"staged vpn={name}" in out and f"vpn = {name}\n" in got,
+                  f"{rc} {out} {err} | {pend} | {got[:200]}")
+        cli("vpn", "it's corp")
+        cli("apply")
+        rc, out, err = cli("split", "on")
+        rows = call("ListSplit")[1]
+        check("CLI split on, no name: the protected connection's own entry, not a quoted copy",
+              rc == 0 and "it's corp: only its networks on" in out
+              and rows.count("'vpn'") == 1 and '"it\'s corp"' in rows and "\\\"it" not in rows,
+              f"{out} {err} | {rows}")
+        rc, out, err = cli("split", "on", "it's corp")
+        check("...the explicit name addresses the same single entry",
+              rc == 0 and call("ListSplit")[1].count("'vpn'") == 1, call("ListSplit")[1])
+        cli("split", "domains", "~corp.example")
+        cli("split", "off")
+        rc, out, err = cli("split")
+        check("CLI split off, no name: the same one entry, now full (its domains kept)",
+              "vpn=it's corp  full" in out and out.count("vpn=") == 1, out)
+        cli("split", "forget")
+        check("CLI split forget, no name: gone", "@aa{ss} []" in call("ListSplit")[1],
+              call("ListSplit")[1])
+        cli("set", "instant_apply", "1")
+        cli("apply")
+        rc, out, err = cli("set", "dns_search", "~lab")
+        check("CLI set with instant_apply on says applied, not staged",
+              rc == 0 and out.startswith("applied dns_search=~lab")
+              and "'dns_search': '~lab'" in call("GetConfig")[1], out + err)
+        rc, out, err = cli("set", "instant_apply", "0")
+        check("...and turning it off is applied at once too (it was on)",
+              rc == 0 and out.startswith("applied instant_apply=0"), out + err)
+        rc, out, err = cli("set", "dns_search", "")
+        check("...after which the next edit is staged again",
+              rc == 0 and out.startswith("staged dns_search=") and "dns_search" in call("GetPending")[1],
+              out + err)
+        cli("revert")
+        rc, out, err = cli("set", "allow_in_ports", "22 99999")
+        check("CLI set refused: the daemon's reason on stderr, no D-Bus error name, exit 1",
+              rc == 1 and "not a port" in err and "GDBus" not in err and out == "", f"{rc} {out} {err}")
         rc, out = subprocess.getstatusoutput(
             f"gdbus introspect --session -d {dest} -o {obj} | grep -cE '(SetMode|WriteSplit|ListSplit)\\('")
         check("introspection lists SetMode, WriteSplit, ListSplit", out.strip() == "3", out)
@@ -1524,6 +1640,26 @@ def t_ext():
             RESULTS["ok" if ln.startswith("  ok") else "fail"] += 1
         check("the extension ran to the end under gjs", "END" in r.stdout.splitlines(),
               (r.stderr or r.stdout)[-800:])
+        child.kill()
+        child.wait()
+
+        # the service gone, then back: started only once the toggle has said so
+        net_file(locked=False, modes=["full", "network", "off"])
+        g = subprocess.Popen(["gjs", "-m", os.path.join(HERE, "extension_smoke.js"), ext, "gone"],
+                             env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        out = []
+        for ln in g.stdout:
+            out.append(ln.rstrip("\n"))
+            if ln.startswith("WAITING"):
+                child = subprocess.Popen([sys.executable, "-B", __file__, "_serve", "fast"],
+                                         env=dict(os.environ, LAB_VPNS="own-wg:wireguard,kiwi-home:wireguard"))
+        g.wait(timeout=60)
+        for ln in out:
+            if ln.startswith(("  ok", "  FAIL")):
+                print(ln)
+                RESULTS["ok" if ln.startswith("  ok") else "fail"] += 1
+        check("...and the service-gone run ran to the end", "END" in out,
+              (g.stderr.read() or "\n".join(out))[-800:])
     finally:
         child.kill()
 
@@ -1596,6 +1732,24 @@ def t_rulesets():
             bad += 1
             print("    rejected:", hard, ename, eps, res, extra, LOG[-1][:200])
     check(f"all {n} full rulesets load", bad == 0, f"{bad} rejected")
+    # a Kiwi network's gateway as the exit with the network's tunnel beside it
+    sh("ip", "link", "add", "kiwi-home", "type", "dummy")
+    bad = 0
+    for hard in ksd.HARDENING_LEVELS:
+        for extra in ({}, {"strict_input": True, "allow_lan": True, "mgmt_subnets": "192.168.0.0/16"}):
+            cfg, ks = fresh(hardening=hard, **extra)
+            ev = mkev(exit="nic0", tunnel=False, node={"name": "gw", "ip": "192.168.50.1"},
+                      resolver="10.99.0.1", dns_link="kiwi-home")
+            ev.mesh_tun, ev.mesh = "kiwi-home", ["10.99.0.0/16", "fd00:99::/64"]
+            text = ks.fw.full(ev, cfg.settings(), [])
+            if not ksd.nft_apply(text) or 'oifname "kiwi-home" ip6 daddr fd00:99::/64 accept' not in text:
+                bad += 1
+                print("    rejected:", hard, extra, LOG[-1][:200])
+    check("with a gateway exit and the network's tunnel beside it, every level loads", bad == 0)
+    ev.mesh = ["junk", ""]
+    check("...and a mesh with nothing usable in it gives the tunnel nothing",
+          "kiwi-home" not in ks.fw.full(ev, cfg.settings(), []))
+    sh("ip", "link", "del", "kiwi-home")
     cfg, ks = fresh()
     for name, text in (("node mode, with a resolver", ks.fw.node(mkev(resolver="192.168.50.1"), {})),
                        ("node mode, no resolver", ks.fw.node(mkev(), {})),
@@ -1735,6 +1889,98 @@ def t_failclosed():
           rc == 0 and "policy drop" in chain("output"))
     check("saving never raises, even with nowhere to write",
           _save_to_nowhere() is False)
+    _t_save_failures()
+
+    ksd.nft_drop_tables()
+    cfg, ks = fresh()
+    keep = ksd.nft_apply.__defaults__
+    ksd.nft_apply.__defaults__ = ("/proc/nope/run.nft",)
+    try:
+        ks.arm()
+    finally:
+        ksd.nft_apply.__defaults__ = keep
+    check("a /run that cannot be written still gets a ruleset loaded (it used to be none)",
+          ks.status["enforcing"] and "policy drop" in chain("output"), str(ks.status))
+    ks.disarm()
+
+
+def _t_save_failures():
+    """A change that cannot be saved is refused and undone — not reported as
+    done and then lost at the next restart (it used to be: SetPending and
+    Apply both returned success, and a reload showed the old value)."""
+    cfg, ks = fresh()
+    svc = ksd.Service.__new__(ksd.Service)
+    svc.cfg, svc.ks, svc.conn = cfg, ks, None
+    V = ksd.GLib.Variant
+    real_replace, real_fsync = os.replace, os.fsync
+
+    def broken_replace(src, dst):
+        if dst == ksd.CONFIG_JSON:
+            raise OSError(30, "Read-only file system")
+        return real_replace(src, dst)
+
+    def broken_dirsync(fd):
+        import stat as st
+        if st.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError(5, "Input/output error")
+        return real_fsync(fd)
+
+    svc._dispatch("SetPending", V("(ss)", ("dns_search", "~home")))
+    os.replace = broken_replace
+    try:
+        try:
+            svc._dispatch("SetPending", V("(ss)", ("dns_search", "~work")))
+            err = ""
+        except ValueError as e:
+            err = str(e)
+        check("SetPending that cannot be saved is refused, with the reason",
+              "could not save" in err and "Read-only" in err, err)
+        check("...and the earlier staged value is still the staged one",
+              cfg["pending"].get("dns_search") == "~home", str(cfg["pending"]))
+        for method, args in (("Apply", None), ("Revert", None),
+                             ("WriteNode", V("(a{ss})", ({"name": "n", "ip": "10.0.0.1",
+                                                          "mac": "", "dns": ""},))),
+                             ("WriteSplit", V("(a{ss})", ({"vpn": "wg-home", "split": "1"},)))):
+            try:
+                svc._dispatch(method, args)
+                ok = False
+            except ValueError as e:
+                ok = "could not save" in str(e)
+            check(f"{method} that cannot be saved is refused", ok)
+        check("...and nothing moved in memory: staged, effective, nodes, splits",
+              cfg["pending"] == {"dns_search": "~home"} and cfg["dns_search"] == ""
+              and cfg["nodes"] == [] and cfg["split"] == {},
+              str((cfg["pending"], cfg["dns_search"], cfg["nodes"], cfg["split"])))
+        check("...and memory agrees with what a restart reads",
+              ksd.Config()["pending"] == cfg["pending"] and ksd.Config()["dns_search"] == "")
+        check("refused edits leave no 'unsaved' warning (nothing differs from the disk)",
+              cfg.unsaved == "", cfg.unsaved)
+        ks.arm()
+        check("arming is never refused for a full disk, it still enforces",
+              ks.status["armed"] and ks.status["enforcing"], str(ks.status))
+        st_ = dict(svc._dispatch("GetStatus", None).unpack()[0])
+        check("...and the status says the armed state will not survive a restart",
+              "could not be saved" in st_.get("unsaved", ""), str(st_.get("unsaved")))
+    finally:
+        os.replace = real_replace
+    svc._dispatch("Apply", None)
+    st_ = dict(svc._dispatch("GetStatus", None).unpack()[0])
+    check("with writes back, the staged batch applies and the warning clears",
+          cfg["dns_search"] == "~home" and st_.get("unsaved") == ""
+          and ksd.Config()["dns_search"] == "~home" and ksd.Config()["armed"] is True,
+          str(st_.get("unsaved")))
+    os.fsync = broken_dirsync
+    try:
+        svc._dispatch("SetPending", V("(ss)", ("dns_search", "~lab")))
+        check("a folder sync failing AFTER the rename keeps the change (it is in the file)",
+              ksd.Config()["pending"].get("dns_search") == "~lab")
+        check("...and says its durability is uncertain",
+              "power cut" in cfg.unsaved, cfg.unsaved)
+    finally:
+        os.fsync = real_fsync
+    svc._dispatch("Revert", None)
+    check("...until the next save lands fully", cfg.unsaved == "" and ksd.Config()["pending"] == {})
+    ks.disarm()
 
 
 def _save_to_nowhere():
@@ -2373,6 +2619,27 @@ def t_dbus():
         rc, out = subprocess.getstatusoutput(
             f"gdbus introspect --session -d {dest} -o {obj} | grep -cE '^ +(Arm|GetStatus|Changed)\\('")
         check("introspection lists the interface", out.strip() == "3", out)
+
+        # the real service with its folder really read-only
+        sh("mount", "--bind", SCR, SCR)
+        sh("mount", "-o", "remount,bind,ro", SCR)
+        try:
+            rc, out = call("SetPending", "dns_search", "~ro")
+            check("read-only disk: SetPending fails with the reason",
+                  rc != 0 and "could not save" in out and "Read-only" in out, out)
+            check("...and staged nothing", "~ro" not in call("GetPending")[1])
+            check("...Arm still arms", call("Arm", "")[0] == 0
+                  and "'enforcing': <true>" in call("GetStatus")[1])
+            check("...and the status warns it would not survive a restart",
+                  "could not be saved" in call("GetStatus")[1])
+        finally:
+            sh("mount", "-o", "remount,bind,rw", SCR)
+        rc, out = call("SetPending", "dns_search", "~rw")
+        check("writable again: the same edit is accepted and saved",
+              rc == 0 and ksd.Config()["pending"].get("dns_search") == "~rw", out)
+        check("...and the warning is gone", "'unsaved': <''>" in call("GetStatus")[1])
+        call("Revert")
+        call("Disarm")
     finally:
         child.kill()
 
@@ -2392,10 +2659,71 @@ def serve(fast=False):
     GLib.MainLoop().run()
 
 
+def t_install():
+    """The user half of install.sh in a throwaway home: the app icon through
+    install, a choice in Preferences, update, uninstall, reinstall and purge.
+    A plain uninstall removes the icon and keeps the choice; the reinstall
+    used to say "kept" and leave the launcher with no icon at all."""
+    home = os.path.join(SCR, "home")
+    stub = os.path.join(SCR, "stubs")
+    os.makedirs(stub, exist_ok=True)
+    for c in ("gnome-extensions", "gtk-update-icon-cache", "update-desktop-database"):
+        with open(os.path.join(stub, c), "w") as fh:
+            fh.write("#!/bin/sh\nexit 0\n")
+        os.chmod(os.path.join(stub, c), 0o755)
+    env = dict(os.environ, HOME=home, XDG_DATA_HOME=f"{home}/.local/share",
+               XDG_CONFIG_HOME=f"{home}/.config", PATH=f"{stub}:{os.environ['PATH']}",
+               KIWI_SCOPE="user", KIWI_GUI="1")
+    repo = os.path.join(HERE, "..")
+    icon = f"{home}/.local/share/icons/hicolor/scalable/apps/eu.kiwinetwork.KiwiKillSwitch.svg"
+    choice = f"{home}/.config/kiwi-killswitch/settings.json"
+    stock = open(os.path.join(repo, "data", "kiwi-killswitch.svg")).read()
+
+    def inst(*a):
+        r = subprocess.run(["bash", os.path.join(repo, "install.sh"), *a], env=env,
+                           capture_output=True, text=True, cwd=repo)
+        return r.returncode, r.stdout + r.stderr
+
+    def now():
+        if not os.path.exists(icon):
+            return "missing"
+        return "stock" if open(icon).read() == stock else "custom"
+
+    rc, out = inst("install")
+    check("install: the stock icon", rc == 0 and now() == "stock", out[-300:])
+    os.makedirs(os.path.dirname(choice), exist_ok=True)
+    with open(choice, "w") as fh:
+        json.dump({"kit.icon_style": "night"}, fh)
+    r = subprocess.run([sys.executable, "-P", "-c",
+                        "from kiwi_killswitch import INFO; from kiwi_killswitch.kit import icon; "
+                        "from kiwi_killswitch.kit.settings import Store; "
+                        "print(icon.apply(INFO, Store(INFO, {})) or 'ok')"],
+                       env=dict(env, PYTHONPATH=f"{home}/.local/lib/kiwi-killswitch"),
+                       capture_output=True, text=True)
+    check("a style chosen in Preferences is written by the app", now() == "custom", r.stdout + r.stderr)
+    rc, out = inst("update")
+    check("update keeps it", rc == 0 and now() == "custom" and "kept the app icon" in out, out[-300:])
+    rc, out = inst("uninstall")
+    check("uninstall removes the icon and keeps the choice",
+          now() == "missing" and os.path.exists(choice), out[-300:])
+    rc, out = inst("install")
+    check("reinstall makes the chosen icon again (it used to leave none)",
+          rc == 0 and now() == "custom" and "made the app icon" in out, out[-300:])
+    with open(choice, "w") as fh:
+        json.dump({"kit.icon_file": "gone.svg"}, fh)
+    os.remove(icon)
+    rc, out = inst("install")
+    check("a chosen file that is gone: the stock icon, and a warning",
+          rc == 0 and now() == "stock" and "cannot be made" in out, out[-300:])
+    rc, out = inst("uninstall", "--purge")
+    check("purge: the icon and the choice both go",
+          now() == "missing" and not os.path.exists(os.path.dirname(choice)), out[-300:])
+
+
 GROUPS = {"validate": t_validate, "rulesets": t_rulesets, "failclosed": t_failclosed,
           "inject": t_inject, "mgmt": t_mgmt, "endpoints": t_endpoints, "net6": t_net6,
           "arp": t_arp, "classify": t_classify, "nm": t_nm, "fwd": t_fwd, "churn": t_churn,
-          "monitor": t_monitor, "dbus": t_dbus, "hotspot": t_hotspot,
+          "monitor": t_monitor, "dbus": t_dbus, "install": t_install, "hotspot": t_hotspot,
           "netfile": t_netfile, "netabsent": t_netabsent, "netfull": t_netfull,
           "netgateway": t_netgateway, "netnetwork": t_netnetwork, "netoff": t_netoff, "netbad": t_netbad, "netlocked": t_netlocked,
           "netown": t_netown, "netsettings": t_netsettings, "ownsplit": t_ownsplit,

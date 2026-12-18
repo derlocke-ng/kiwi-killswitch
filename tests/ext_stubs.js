@@ -99,6 +99,16 @@ class Menu {
     constructor() {
         this.header = null;
         this.items = [];
+        this._open = [];
+    }
+
+    connect(signal, cb) {
+        if (signal === 'open-state-changed')
+            this._open.push(cb);
+    }
+
+    open() {            // what opening the menu does
+        this._open.forEach(cb => cb(this, true));
     }
 
     setHeader(icon, title, subtitle = '') {

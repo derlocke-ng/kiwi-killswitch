@@ -50,6 +50,12 @@ class FakeDaemon:
     def watch(self, cb):
         return None
 
+    def watch_name(self, appeared, vanished):
+        return 0                            # no bus: the window looks once by itself
+
+    def unwatch_name(self, watch_id):
+        return None
+
     def __getattr__(self, name):            # set_pending, apply, arm, set_mode, ...
         return lambda *a, **k: self.calls.append((name, a))
 

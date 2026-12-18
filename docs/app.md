@@ -22,6 +22,11 @@ protected. It says it in one word and one colour: green "Protected", red
 switch", grey "Not protecting" or "Only the network". The switch on the card
 turns the kill switch on and off.
 
+When the daemon does not answer, for example while an update restarts it,
+the card says "Daemon unavailable", the title bar says the state is unknown,
+and nothing can be switched or applied until it is back. The window picks it
+up again by itself.
+
 Below it, the list "Protected Connection" has one entry per choice, the one in
 force ticked. Ticking another entry switches to it at once, as in Quick
 Settings:
@@ -30,7 +35,7 @@ Settings:
 |---|---|
 | "home (Kiwi network)" | Only on a computer in a Kiwi network: the network's connection with the network's settings, mode `full`. Under it, the switch "Only the network" chooses mode `network` (when the network offers both modes), and "Settings from home" shows what the network's file decides (read only). |
 | one of your VPN connections | Protects that connection with your own settings (mode `own` on a Kiwi network). The label on the right says PROTECTING, CONNECTED or OFF. The row opens to "Only its networks" (see below). |
-| "No VPN (a trusted node only)" | Shown when you have a trusted kiwi-node. Only the node protects you, on its network; anywhere else everything is blocked. |
+| "No VPN (a trusted node only)" | Shown when you have a trusted kiwi-node. Only the node protects you, on its network; anywhere else everything is blocked. It takes effect through Apply: when other changes are staged, the app asks first whether to apply them too. |
 | Off | Turns the kill switch off. |
 
 You connect and disconnect your own VPN connections in GNOME Settings; the

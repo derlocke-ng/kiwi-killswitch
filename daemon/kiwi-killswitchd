@@ -24,6 +24,8 @@ rules here look redundant and are not (see the INVARIANT comments).
 """
 import argparse
 import base64
+import contextlib
+import copy
 import errno
 import hashlib
 import http.client
@@ -245,13 +247,19 @@ def log_once(key, msg):
 
 
 def nft_apply(ruleset, path=RUNTIME_RULESET):
+    """Load one ruleset as one transaction. The copy at `path` is only for
+    people to read; nft gets the text on stdin.
+
+    It used to load from that file and give up when the file could not be
+    written — so a full or read-only /run meant no ruleset at all, the
+    lockdown fallback included, since it takes the same path. Enforcement
+    must not depend on a writable folder."""
     try:
         with open(path, "w") as fh:
             fh.write(ruleset)
     except OSError as e:
-        log(f"cannot write {path}: {e}")
-        return False
-    r = run(["nft", "-f", path])
+        log(f"cannot keep a copy of the ruleset in {path}: {e}")
+    r = run(["nft", "-f", "-"], input=ruleset)
     if r.returncode != 0:
         log(f"nft error: {r.stderr.strip()}")
     return r.returncode == 0
@@ -946,6 +954,13 @@ class Config:
         # True when a config file existed but could not be read. Sticky until
         # the user disarms: it is what the status line explains itself with.
         self.unreadable = False
+        # Whether the last save() replaced the file (None: none tried yet), and
+        # why what is in effect may not be what is on disk ("" when it is).
+        # The second is sticky until a save fully lands: a change that only
+        # lives in memory is gone at the next restart, and the person has to
+        # be able to see that before it happens, not after.
+        self.last_save = None
+        self.unsaved = ""
         self.load()
 
     @staticmethod
@@ -1020,13 +1035,18 @@ class Config:
             pass
 
     def save(self):
-        """Persist atomically and durably. Never raises.
+        """Persist atomically and durably. Never raises. True when the file
+        was replaced.
 
         rename() alone is atomic but not durable: without the fsync a power
         cut can leave the NEW name pointing at an empty file, which is exactly
         the unreadable-config case load() has to fail closed on. And a full
         disk must not be able to throw out of the middle of an arm — the
-        firewall matters more than the file."""
+        firewall matters more than the file.
+
+        A failure is recorded, not just logged (last_save, unsaved): the
+        D-Bus methods that change settings on request undo the change and
+        refuse, so nobody is told "saved" about something a restart loses."""
         try:
             os.makedirs(STATE_DIR, exist_ok=True)
             self._keep_backup()
@@ -1037,15 +1057,50 @@ class Config:
                 os.fsync(fh.fileno())
             os.chmod(tmp, 0o644)
             os.replace(tmp, CONFIG_JSON)
+        except OSError as e:
+            log(f"CANNOT SAVE the configuration: {e}")
+            self.last_save = False
+            self.unsaved = f"settings could not be saved ({e.strerror or e})"
+            return False
+        self.last_save = True
+        try:
             dfd = os.open(STATE_DIR, os.O_RDONLY)
             try:
                 os.fsync(dfd)
             finally:
                 os.close(dfd)
-            return True
         except OSError as e:
-            log(f"CANNOT SAVE the configuration: {e}")
-            return False
+            # The new file is in place — reading it back gives the change —
+            # but the rename itself may not survive a power cut.
+            log(f"saved the configuration, but could not sync its folder: {e}")
+            self.unsaved = f"settings saved, but may not survive a power cut ({e.strerror or e})"
+            return True
+        if self.unsaved:
+            log("configuration saved again")
+        self.unsaved = ""
+        return True
+
+    @contextlib.contextmanager
+    def change(self, what):
+        """A change somebody asked for, all or nothing: if it cannot be saved
+        it is undone and refused, so what the person is told, what is in
+        effect and what a restart brings back are the same thing.
+
+        Only for requested edits (staging, applying, nodes, splits). Arming
+        and disarming save too, but they are never refused for a full disk —
+        the firewall matters more than the file — and `unsaved` in the status
+        says what a restart would lose."""
+        before, was_unsaved = copy.deepcopy(self.data), self.unsaved
+        self.last_save = None
+        try:
+            yield
+        except BaseException:
+            self.data, self.unsaved = before, was_unsaved
+            raise
+        if self.last_save is False:
+            why = self.unsaved.partition("(")[2].rstrip(")") or "write failed"
+            self.data, self.unsaved = before, was_unsaved
+            raise ValueError(f"could not save {what} ({why}) — nothing was changed")
 
     def __getitem__(self, k):
         return self.data.get(k, DEFAULTS.get(k))
@@ -1856,6 +1911,10 @@ class Eval:
         self.vpn_iface = ""         # the protected connection's live tunnel
         self.gw_node = None         # a network gateway (or node) that matched
         self.gw_dev = ""            # ...and the uplink it was found on
+        # A Kiwi network's gateway is the exit, and the network's own tunnel is
+        # up beside it: the mesh goes through the tunnel (see NetConn)
+        self.mesh_tun = ""
+        self.mesh = []
 
 
 class Situation:
@@ -2005,6 +2064,10 @@ class Situation:
         if ev.exit_is_tunnel:
             ev.node = node = None
             ev.node_not_preferred = False
+        elif (self.policy is not None and ev.complete and ev.vpn_iface
+              and ev.vpn_iface != ev.exit_iface and Net.is_tunnel(ev.vpn_iface)):
+            ev.mesh_tun = ev.vpn_iface
+            ev.mesh = [m for m in self.policy.mesh if norm_subnet(m)]
         # nothing selected and no node -> complete stays False -> block, which
         # is the correct answer, not an error
 
@@ -2021,7 +2084,14 @@ class Situation:
             rs = Net.conn_dns(self.policy.vpn)
         rs = [r for r in rs if is_literal_ip(r)]
         if ev.exit_iface and rs:
-            ev.resolver, ev.resolvers, ev.dns_link = rs[0], rs, ev.exit_iface
+            # resolved sends a link's lookups out of that link: beside a
+            # gateway, the tunnel's link keeps them inside this computer's
+            # own tunnel (its group decides what the resolvers answer, too),
+            # when they are in the mesh it carries
+            mesh = [ipaddress.ip_network(m) for m in ev.mesh]
+            inside = all(any(ipaddress.ip_address(r) in m for m in mesh) for r in rs)
+            link = ev.mesh_tun if ev.mesh_tun and inside else ev.exit_iface
+            ev.resolver, ev.resolvers, ev.dns_link = rs[0], rs, link
             ev.dns_path = "network" if self.policy.dns else "tunnel"
         else:
             ev.dns_path = "blocked"
@@ -2114,11 +2184,12 @@ class Firewall:
         return out
 
     @staticmethod
-    def _subnet_rules(subnets, comment, sel="daddr", tail=""):
+    def _subnet_rules(subnets, comment, sel="daddr", tail="", oif=""):
         out = []
+        pre = f'oifname "{oif}" ' if oif and valid_iface(oif) else ""
         for sn in dict.fromkeys(n for n in map(norm_subnet, subnets) if n):
             fam = "ip6" if is_ipv6(sn) else "ip"
-            out.append(f'    {fam} {sel} {sn} {tail}accept comment "{comment}"')
+            out.append(f'    {pre}{fam} {sel} {sn} {tail}accept comment "{comment}"')
         return out
 
     def _endpoint_rules(self, eps, comment):
@@ -2178,6 +2249,11 @@ class Firewall:
     # ---- the full fail-closed ruleset ----
     def full(self, ev, p, doh_ips):
         exits = [ev.exit_iface] if (ev.complete and valid_iface(ev.exit_iface)) else []
+        # beside a gateway exit, the network's tunnel — for the mesh only
+        mtun = ev.mesh_tun if (exits and valid_iface(ev.mesh_tun)) else ""
+        mesh = subnets_of(" ".join(ev.mesh)) if mtun else []
+        if not mesh:
+            mtun = ""
         bypass = subnets_of(p["bypass_subnets"])
         if truthy(p["allow_lan"]):
             bypass += Net.lan_subnets()
@@ -2199,9 +2275,12 @@ class Firewall:
              # binary is not in the Silverblue/Bluefin image, so any code path
              # depending on it is a silent no-op. Pinning fails closed either way.
              "    ct state established,related oifname %s accept"
-             % self._set(["lo"] + exits)]
+             % self._set(["lo"] + exits + ([mtun] if mtun else []))]
         if exits:
             o.append(f'    oifname {self._set(exits)} accept comment "exit"')
+        if mtun:
+            o += self._subnet_rules(mesh, "mesh through the network's tunnel",
+                                    tail="", sel="daddr", oif=mtun)
         # the selected VPN's server, over whatever uplink exists — the handshake
         # has to work before the tunnel it is building exists
         o += self._endpoint_rules(ev.endpoints, "vpn endpoint")
@@ -2242,11 +2321,11 @@ class Firewall:
             # off by default: inbound acceptance is not a real-IP egress vector,
             # and scoping it raises the lockout risk on a remote box
             o.append("    ct state established,related iifname %s accept"
-                     % self._set(["lo"] + exits))
+                     % self._set(["lo"] + exits + ([mtun] if mtun else [])))
         else:
             o.append("    ct state established,related accept")
         if exits:
-            o.append(f'    iifname {self._set(exits)} accept comment "exit"')
+            o.append(f'    iifname {self._set(exits + ([mtun] if mtun else []))} accept comment "exit"')
         for prt in ports_of(p["allow_in_ports"]):
             o.append(f'    tcp dport {prt} accept comment "mgmt port"')
         o += self._subnet_rules(mgmt, "mgmt", sel="saddr")
@@ -2278,6 +2357,9 @@ class Firewall:
             if exits:
                 o += [f'    oifname {self._set(exits)} accept comment "forward via exit"',
                       f'    iifname {self._set(exits)} ct state established,related accept']
+            if mtun:
+                o += self._subnet_rules(mesh, "mesh through the network's tunnel", oif=mtun)
+                o.append(f'    iifname "{mtun}" ct state established,related accept')
             o += self._subnet_rules(bypass, "bypass")
             # ...and the way back. Without it a guest could SEND to an allowed
             # network and never hear the answer. Established only, and only
@@ -2679,16 +2761,20 @@ class NetConn:
 
     | mode    | never-default | dns-search | routes | autoconnect | up/down |
     |---------|---------------|------------|--------|-------------|---------|
-    | full    | no            | ~domains   | +mesh  | yes / no ¹  | up ¹    |
-    | network | yes           | ~domains   | +mesh  | yes / no ¹  | up ¹    |
+    | full    | no / yes ¹    | ~domains   | +mesh  | yes         | up      |
+    | network | yes           | ~domains   | +mesh  | yes         | up      |
     | off     | (left)        | (left)     | (left) | no          | down    |
     | own     | (left)        | (left)     | (left) | no          | down    |
 
-    ¹ On a gateway's LAN the gateway stands in, so the tunnel is not brought
-    up and autoconnect is off. Not bringing it up is not enough: NetworkManager
-    starts an autoconnect profile the moment that flag is set, which is how a
-    tunnel came up next to the gateway on the test box. One that is already
-    up is left alone. The mesh routes are needed because a full-tunnel peer
+    ¹ On a gateway's LAN the gateway carries the Internet, but the mesh still
+    goes through this computer's own tunnel. The network decides who may
+    reach what by the VPN address a device has (its group: admin pages, apps
+    limited to some groups), and a gateway masquerades its LAN clients to its
+    own address — so with the tunnel left down there, every group-limited
+    service refused this computer. The tunnel is never the default route
+    there; never-default is set in the same change as autoconnect, so
+    NetworkManager, which starts an autoconnect profile the moment that flag
+    is set, never starts it as a full tunnel. The mesh routes are needed because a full-tunnel peer
     (AllowedIPs 0.0.0.0/0) with never-default set gets NO peer route from
     NetworkManager at all, so network mode would route nothing through it.
     (Where lookups go is not left to dns-search: the daemon steers resolved
@@ -2757,12 +2843,12 @@ class NetConn:
             if have.get("connection.autoconnect") != "no":
                 changes += ["connection.autoconnect", "no"]
         else:
-            nd = "no" if mode == "full" else "yes"
-            auto = "no" if on_gateway else "yes"
-            if have.get("connection.autoconnect") != auto:
-                changes += ["connection.autoconnect", auto]
+            nd = "no" if mode == "full" and not on_gateway else "yes"
+            # never-default before autoconnect, in the one modify: see above
             if have.get("ipv4.never-default") != nd:
                 changes += ["ipv4.never-default", nd]
+            if have.get("connection.autoconnect") != "yes":
+                changes += ["connection.autoconnect", "yes"]
             search = sorted("~" + d for d in pol.domains)
             if self._search(have.get("ipv4.dns-search")) != search:
                 changes += ["ipv4.dns-search", ",".join(search)]
@@ -2817,7 +2903,7 @@ class NetConn:
             self._asked_up = time.monotonic()
             run(["nmcli", "-w", "0", "connection", "up", "id", name])
             log(f"network: {name} re-activated for {mode}")
-        elif not active and not on_gateway:
+        elif not active:
             wait = self.UP_EVERY - (time.monotonic() - self._asked_up)
             if wait <= 0:
                 self._asked_up = time.monotonic()
@@ -2899,7 +2985,11 @@ class KillSwitch:
         # set for it, and what is routed and asked through it right now
         entry = self.cfg["split"].get(str(self.cfg["vpn"]), {})
         now = getattr(self, "_split_now", None) or ("", "")
-        f.update(split=bool(entry.get("split")), split_subnets=now[0], split_domains=now[1])
+        f.update(split=bool(entry.get("split")), split_subnets=now[0], split_domains=now[1],
+                 # "Only its networks" in force: waiting (its tunnel is not up),
+                 # networks (as asked) or everything (it is still the default
+                 # route); "" otherwise
+                 split_route=getattr(self, "_split_route", ""))
         return f
 
     # ---- "Only its networks" for the person's own connections ----
@@ -2920,15 +3010,16 @@ class KillSwitch:
         name = entry["vpn"]
         cur = dict(self.cfg["split"].get(name, {}))
         cur.update({k: v for k, v in entry.items() if k != "vpn"})
-        if not (cur.get("split") or cur.get("subnets") or cur.get("domains")):
-            self.cfg["split"].pop(name, None)
-        else:
-            if name not in self.cfg["split"] and len(self.cfg["split"]) >= MAX_SPLIT:
-                raise ValueError(f"no more than {MAX_SPLIT} connections can be remembered")
-            self.cfg["split"][name] = {"split": bool(cur.get("split")),
-                                       "subnets": str(cur.get("subnets", "")),
-                                       "domains": str(cur.get("domains", ""))}
-        self.cfg.save()
+        with self.cfg.change(f"the choice for {name}"):
+            if not (cur.get("split") or cur.get("subnets") or cur.get("domains")):
+                self.cfg["split"].pop(name, None)
+            else:
+                if name not in self.cfg["split"] and len(self.cfg["split"]) >= MAX_SPLIT:
+                    raise ValueError(f"no more than {MAX_SPLIT} connections can be remembered")
+                self.cfg["split"][name] = {"split": bool(cur.get("split")),
+                                           "subnets": str(cur.get("subnets", "")),
+                                           "domains": str(cur.get("domains", ""))}
+            self.cfg.save()
         log(f"split: {name} — only its networks {'on' if cur.get('split') else 'off'}")
         if self.cfg["armed"]:
             self.sync()
@@ -3385,6 +3476,7 @@ class KillSwitch:
         saved, no table had been loaded, the status still read "disarmed", and
         the next start crashed on the same input: fail-open, and silent."""
         self._split_now = None
+        self._split_route = ""
         try:
             mode = self.network_mode()
             # `own` is the kill switch as without a network: the person's own
@@ -3457,6 +3549,10 @@ class KillSwitch:
             # "dns-only", as for a network's `network` mode: the word every
             # front-end shows as "not protected" — this is not a kill switch
             state = "dns-only"
+            # the same three cases as one word, so a front-end does not have
+            # to read the detail to know whether the Internet goes direct
+            self._split_route = ("waiting" if not exits
+                                 else "everything" if ev.live == tun else "networks")
             if not exits:
                 detail = (f"only {vpn}'s networks: waiting for {vpn} — its networks "
                           f"({nets}) are blocked until it is up, the Internet goes direct")
@@ -3603,6 +3699,8 @@ class KillSwitch:
             state = "trusted-node"
             detail = (f"protected by {ev.node.get('name', '')}" if pol is not None
                       else f"trusted node {ev.node.get('name', '')}")
+            if pol is not None and ev.mesh_tun:
+                detail += f", {pol.network} through {pol.vpn}"
             if ev.node_not_preferred:
                 state = "blocking"
                 detail += (" — but the system is routing through another uplink, "
@@ -3707,6 +3805,7 @@ class KillSwitch:
         self._aux("dns", self.dns.clear)
         self._aux("mgmt", self._del_mgmt_routes)
         self._split_now = None          # nothing is routed or asked through it now
+        self._split_route = ""
         self._status_disarmed()
 
     def _status_disarmed(self):
@@ -4043,13 +4142,16 @@ class Service:
                 self.ks._arm_deadman()
             return None
         if method == "Apply":
-            if cfg.promote(self.ks.refuse_setting):
+            with cfg.change("the staged changes"):
+                moved = cfg.promote(self.ks.refuse_setting)
+            if moved:
                 self._promoted()
             self._emit_changed()
             return None
         if method == "Revert":
-            cfg["pending"] = {}
-            cfg.save()
+            with cfg.change("the discard"):
+                cfg["pending"] = {}
+                cfg.save()
             self._emit_changed()
             return None
         if method == "Confirm":
@@ -4066,6 +4168,8 @@ class Service:
                     s["state"] = "unprotected"
                     s["detail"] = "NOT PROTECTED — ruleset missing, re-asserting"
             s["pending"] = len(cfg["pending"])
+            # "" when what is in effect is also what a restart brings back
+            s["unsaved"] = cfg.unsaved
             var = {}
             for k, v in s.items():
                 if isinstance(v, bool):
@@ -4084,10 +4188,13 @@ class Service:
             why = self.ks.refuse_setting(key, val)
             if why:
                 raise ValueError(why)
-            cfg.set_pending(key, val)
-            if truthy(cfg["instant_apply"]):
-                if cfg.promote(self.ks.refuse_setting):
-                    self._promoted()
+            moved = False
+            with cfg.change(f"{key}"):
+                cfg.set_pending(key, val)
+                if truthy(cfg["instant_apply"]):
+                    moved = cfg.promote(self.ks.refuse_setting)
+            if moved:
+                self._promoted()
             self._emit_changed()
             return None
         if method == "WriteSplit":
@@ -4111,17 +4218,19 @@ class Service:
             return GLib.Variant("(aa{ss})", (nodes,))
         if method == "WriteNode":
             entry = clean_node(params.unpack()[0])
-            cfg["nodes"] = [n for n in cfg["nodes"]
-                            if n.get("name") != entry["name"]] + [entry]
-            cfg.save()
+            with cfg.change(f"node {entry['name']}"):
+                cfg["nodes"] = [n for n in cfg["nodes"]
+                                if n.get("name") != entry["name"]] + [entry]
+                cfg.save()
             if cfg["armed"]:
                 self.ks.sync()
             self._emit_changed()
             return None
         if method == "DeleteNode":
             name = params.unpack()[0]
-            cfg["nodes"] = [n for n in cfg["nodes"] if n.get("name") != name]
-            cfg.save()
+            with cfg.change(f"the removal of node {name}"):
+                cfg["nodes"] = [n for n in cfg["nodes"] if n.get("name") != name]
+                cfg.save()
             if cfg["armed"]:
                 self.ks.sync()
             self._emit_changed()

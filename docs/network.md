@@ -64,17 +64,21 @@ The person's own `own` comes on top of them.
 
 | mode | what the kill switch does | what it does with the network's connection |
 |---|---|---|
-| `full` | Everything goes through the VPN. The kill switch is fail-closed: traffic leaves only through the network's connection, and every name is looked up at the network's resolvers inside it. If the connection is down, everything is blocked. On the LAN of one of the network's gateways, recognised by its IP address and one of its MAC addresses, that gateway stands in for the connection. | It becomes the default route, the mesh subnets are routed through it, and it connects by itself. |
+| `full` | Everything goes through the VPN. The kill switch is fail-closed: traffic leaves only through the network's connection, and every name is looked up at the network's resolvers inside it. If the connection is down, everything is blocked. On the LAN of one of the network's gateways, recognised by its IP address and one of its MAC addresses, that gateway carries the Internet instead, and the network's own addresses still go through the connection. | It becomes the default route, the mesh subnets are routed through it, and it connects by itself. On a gateway's LAN it is not the default route. |
 | `network` | Only the network goes through the VPN. The mesh subnets go through the connection, or through a gateway on its LAN, and are blocked on every other interface, so they cannot leak onto a foreign LAN while the connection is down. Every name is still looked up at the network's resolvers (they carry the network's blocklist), and other resolvers cannot be reached. Everything else uses the local network as usual. | It is never the default route, the mesh subnets are routed through it, and it connects by itself. |
 | `own` | The kill switch exactly as without a network: the person's own VPN (any of their connections, OpenVPN or WireGuard), their trusted nodes and their DNS settings. The network's connection, gateways and resolvers are not used. | It is brought down once (unless it is the connection the person picked), and it no longer connects by itself. |
 | `off` | The kill switch is off and changes nothing. | It is brought down once, and it no longer connects by itself. |
 
 In `full` and `network` the kill switch also brings the connection up when it
-is down, at most every 30 seconds. On the LAN of one of the network's gateways
-it does not: the gateway stands in, so the connection is not brought up and
-does not connect by itself either (one that is already up stays up). In
-`network` mode, lookups are blocked until the connection (or a gateway) is
-there.
+is down, at most every 30 seconds, also on the LAN of one of the network's
+gateways. There the gateway carries the Internet, but the network's own
+addresses and its name lookups go through the connection, so this computer
+keeps its own VPN address. The network decides by that address what a device
+may reach (its group), and a gateway sends its LAN's traffic on with its own
+address, so through the gateway alone, services limited to some groups, such
+as the network's admin pages, refuse this computer. Until the connection is
+up, the network's addresses go through the gateway. In `network` mode,
+lookups are blocked until the connection (or a gateway) is there.
 
 **`network` is not leak protection.** Traffic outside the network leaves with
 your real address. Quick Settings and the app never show it as protected.

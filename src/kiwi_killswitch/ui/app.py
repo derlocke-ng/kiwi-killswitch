@@ -29,11 +29,13 @@ class App(Adw.Application):
     def do_activate(self) -> None:  # noqa: N802
         win = self.get_active_window()
         if not win:
+            # No asking the daemon first: that blocked the window behind a
+            # round trip, and a daemon that was merely restarting (an update)
+            # ended the app with an error. The window says what it can reach
+            # and picks the daemon up when it appears.
             try:
                 daemon = Daemon()
-                if not daemon.available():
-                    raise RuntimeError("kiwi-killswitchd is not running")
-            except Exception as e:  # noqa: BLE001
+            except Exception as e:  # noqa: BLE001 - no system bus at all
                 dialog = Adw.AlertDialog(
                     heading="Kill switch daemon unavailable",
                     body=f"{e}\n\nStart it with:\nsudo systemctl enable --now kiwi-killswitchd",
