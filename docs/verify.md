@@ -418,6 +418,37 @@ port. Then, in this order:
 The extension and the app are not part of it: look at them in a GNOME session
 while a policy is in place.
 
+## 21. A network with several masters
+
+`tests/hw-masters.sh` checks version 2 of the policy file
+([A network with several masters](network-masters.md)) with the installed
+daemon, on a **test** machine, as root:
+
+```bash
+sudo tests/hw-masters.sh <a wireguard connection> <another, with a different server>
+```
+
+It refuses to run in the same cases as section 20. It clones both
+connections (each with a listen port of its own), pins both servers to the
+current uplink, and plays the network's agent:
+
+1. One master is the default route, the other carries only its range. The
+   status names the first; the Internet sees its address; the other has a
+   WireGuard session; every name goes to the first's resolver and the
+   other's domain to its own; both are exits in one rule.
+2. The agent switches masters. The Internet sees the other address, the exit
+   rule is unchanged, names follow, and an outgoing capture on every network
+   card finds nothing but the masters' own packets and what you allow
+   (SSH, your management and always-allowed networks).
+3. No master is the default route. The LAN's gateway is not trusted on its
+   address and MAC alone; only the agent's check is open. With the agent's
+   record for this card and activation it stands in. The card is then
+   re-activated (unless the SSH session runs over it), and the trust ends at
+   once.
+
+On every exit the policy, the clones, the pinned routes and the safety net
+are removed, and the switch is left armed or disarmed as it was found.
+
 ## Recovery
 
 If a check locks you out, [Recovery](recovery.md) has every way back, from

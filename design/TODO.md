@@ -27,8 +27,16 @@ docs/network-masters.md.
   replug, resume or Wi-Fi). Until then the agent's `check` address:port is
   open for root on that card (`Firewall._check_rules`, netdev for paranoid).
 - Lab: `netv2` (36 checks), version 2 shapes in `rulesets`; `netbad` now
-  uses version 3 as its unknown version. Not on hardware yet: needs the
-  agent's side on kiwi2.
+  uses version 3 as its unknown version.
+- On the dev VM with 0.4.0 installed by kiwi (hashes equal the tag):
+  `tests/hw-network.sh` 76/76 (version 1 unchanged), and the new
+  `tests/hw-masters.sh` 27/27 with two real WireGuard masters: switch with
+  an identical exit rule and an empty leak capture, names following, the
+  gateway trusted only with the agent's record, and a re-activation of the
+  card ending it at once. The first run's one failure was the capture
+  counting Tailscale's NAT-PMP to the libvirt router, which lies in the VM's
+  management range: allowed on purpose, so the capture now leaves out what
+  the person allows. Not yet with kiwi-server's agent writing the file.
 
 ### 2026-12-18 — the Kiwi tools under the kill switch, and a VPN that died quietly
 
