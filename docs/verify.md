@@ -376,8 +376,15 @@ port. Then, in this order:
    of two, plus a wrong-MAC, a locked and a broken variant.
 4. Each check prints PASS or FAIL:
    - `off`: nothing loaded; the address the Internet sees is noted.
-   - `full` on the gateway's LAN: state `trusted-node`, `ks-hw-net` not up
-     and not set to connect by itself.
+   - `full` on the gateway's LAN: state `trusted-node`; `ks-hw-net` comes up
+     beside the gateway, never as the default route; the mesh goes into it
+     and the Internet to the gateway, and a transfer gets through. With the
+     tunnel's server blocked by the test (no WireGuard session), the status
+     says so and every name goes through the gateway; once the server is
+     reachable again, names go back into `ks-hw-net` and the LAN interface
+     has NetworkManager's own DNS settings again. Last, the daemon is
+     restarted with the LAN interface left as 0.3.3 left it (the network's
+     resolver and `~.`), and hands it back.
    - `own`: the person's `vpn` can still be set and applied; the switch
      protects `ks-hw-own`, not the network's connection; the network's
      gateway does not count; with `ks-hw-own` up it is the exit and the

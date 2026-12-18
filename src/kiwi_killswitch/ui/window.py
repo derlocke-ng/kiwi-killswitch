@@ -90,6 +90,7 @@ class Window(Pages, Adw.ApplicationWindow):
         self._busy = False  # a refresh is under way
         self._again = False  # ...and another one was asked for meanwhile
         self._retry = 0
+        self._retry_ms = 1000  # the next retry while the daemon is not answering
         self._st: dict = {}
         self._cfg: dict = {}
         self._pend: dict = {}
@@ -588,8 +589,14 @@ class Window(Pages, Adw.ApplicationWindow):
         worker.run(self._fetch, self._show, self._unavailable)
 
     def _fetch(self):
-        st = self.d.status()
-        cfg, pend = self.d.config(), self.d.pending()
+        try:
+            st = self.d.status()
+            cfg, pend = self.d.config(), self.d.pending()
+        except GLib.Error as err:
+            # Not running (stopped, restarting): expected, and the window
+            # says so. Raised, it put a traceback in the journal for every
+            # retry as long as the daemon was down.
+            return err
         try:
             vpns = list(self.d.list_vpns())
         except GLib.Error:
@@ -639,9 +646,13 @@ class Window(Pages, Adw.ApplicationWindow):
         self.banner.set_revealed(False)
         # name ownership on the bus is asynchronous, so a call issued in the
         # first moments can legitimately fail. Retry rather than leaving a dead
-        # window that only a restart fixes.
+        # window that only a restart fixes — soon at first, then less and less
+        # often: the name watch brings the window back the moment the daemon
+        # returns, so this is the fallback, not a poll of the system bus every
+        # second for as long as the daemon is down.
         if not self._retry:
-            self._retry = GLib.timeout_add(1000, self._retry_now)
+            self._retry = GLib.timeout_add(self._retry_ms, self._retry_now)
+            self._retry_ms = min(self._retry_ms * 2, 30000)
 
     def _retry_now(self) -> bool:
         self._retry = 0
@@ -651,6 +662,10 @@ class Window(Pages, Adw.ApplicationWindow):
     def _show(self, got) -> None:
         if self._gone:
             return
+        if isinstance(got, GLib.Error):
+            self._unavailable(got)
+            return
+        self._retry_ms = 1000
         self._st, self._cfg, self._pend, self._vpns, self._nodes, self._splits = got
         st = self._st
         self._offline = False

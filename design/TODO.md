@@ -5,6 +5,32 @@ as the code.
 
 ## Done
 
+### 2026-12-18 — the dev VM again: hw-network.sh for 0.3.2–0.3.4, and the app's retries
+
+- `tests/hw-network.sh` still expected the network's connection down on a
+  gateway's LAN; since 0.3.2 it comes up beside the gateway. Now: never the
+  default route, the mesh into it, the Internet to the gateway with a
+  transfer; the server blocked by a table of the test's own (no WireGuard
+  session: names through the gateway, with the note); unblocked (names
+  back, the LAN interface NetworkManager's own again); and a restart with
+  the LAN interface left as 0.3.3 left it. The own VPN's "host in its
+  networks" is now inside the networks it carries, not its resolver.
+- Dev VM, 0.3.4, `id-bluefin-dev` as the network's connection, a
+  full-tunnel WireGuard connection as the own VPN, the libvirt NAT router
+  as the gateway: 76/76. The own VPN has to be a full tunnel: one that
+  carries only its own /24 makes `own` block, correctly, and the
+  full-tunnel check fails.
+- The settings app in the VM's GNOME session through a daemon stop and
+  start: "Daemon unavailable · state unknown", everything greyed, back by
+  itself. But it asked the daemon every second while it was gone, and the
+  kit's worker printed each failure as a traceback (7 in 6 s; into the
+  journal when started from the desktop). `_fetch` returns the `GLib.Error`
+  now and the retries back off from 1 to 30 s; the name watch brings the
+  window back (on the VM 4 s after the start, no traceback). `gui`: two
+  checks, both failing on the old code. 877 → 879 checks.
+- Extension: ACTIVE in the VM's Shell, no JS error through the outage. Its
+  menu was not looked at: no screenshot of the Shell over SSH.
+
 ### 2026-12-18 — 0.3.4: hand the old DNS link back when names move
 
 kiwi-server's session ran 0.3.3 on office-1 behind mango (gateway 1.2.2):

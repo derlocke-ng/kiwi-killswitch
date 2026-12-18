@@ -816,6 +816,28 @@ def round_trip(app):
         check("...and nothing can be switched or applied meanwhile",
               not win.arm_switch.get_sensitive() and not win.list_group.get_sensitive()
               and not win.bar.get_sensitive())
+        calls, raised, real_status = [], [], win.d.status
+        win.d.status = lambda: (calls.append(1), real_status())[1]
+
+        def raising(work, on_done=None, on_error=None):
+            def watched():
+                try:
+                    return work()
+                except Exception as e:  # noqa: BLE001
+                    raised.append(e)
+                    raise
+            return _now(watched, on_done, on_error)
+
+        worker.run = raising
+        try:
+            spin(lambda: False, 8)
+        finally:
+            worker.run = _now
+            win.d.status = real_status
+        check("...asked again less and less often while it is gone, not every second",
+              1 <= len(calls) <= 4, f"{len(calls)} calls in 8 s")
+        check("...and nothing raised for it: the kit's worker prints each one as a "
+              "traceback, into the journal", not raised, repr(raised[:1]))
         said = []
         keep_toast, win.toast = win.toast, said.append
         change(win._settings["dns_search"], "~offline")

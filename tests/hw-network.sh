@@ -31,6 +31,7 @@ PREV=/usr/local/sbin/kiwi-killswitchd.hwprev
 NET_UNIT=ks-hw-panic
 CONN=ks-hw-net
 OWN=ks-hw-own
+BLOCK=ks_hw_block      # an nft table of the test's own: the tunnel's server made unreachable
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 die()  { printf 'hw-network: %s\n' "$*" >&2; exit 2; }
@@ -83,6 +84,9 @@ EOF
 routed_into() { ip route get "$1" | grep -q " dev $2 "; }
 every_name_to() { resolvectl domain "$1" | grep -q '~\.'; }
 status_has() { "$CLI" status | grep -qx -- "$1"; }
+status_mentions() { "$CLI" status | grep -qF -- "$1"; }
+resolves() { timeout 15 resolvectl query --cache=no example.com >/dev/null 2>&1; }
+has_session() { wg show "$CONN" latest-handshakes 2>/dev/null | awk '$2 > 0 {f = 1} END {exit !f}'; }
 mesh_drops() { drops_of "mesh off the network"; }
 drops_of() { nft list chain inet kiwi_ks output 2>/dev/null \
                | sed -n "s/.*packets \([0-9]*\) .*$1.*/\1/p" | head -1; }
@@ -94,7 +98,7 @@ OWN_WG="${2:-}"
 DOMAIN="${3:-}"
 [[ -n $WG && -n $OWN_WG ]] || die "usage: sudo $0 NETWORK_CONNECTION OWN_CONNECTION [DOMAIN]"
 [[ $WG != "$OWN_WG" ]] || die "the network's and your own connection must be two different ones"
-for t in nmcli nft ip curl python3 resolvectl systemd-run; do
+for t in nmcli nft ip curl python3 resolvectl systemd-run wg getent; do
     command -v "$t" >/dev/null || die "missing: $t"
 done
 [[ -x $CLI && -x $DAEMON ]] || die "kiwi-killswitch is not installed — install it first"
@@ -146,6 +150,7 @@ cleanup() {
     set +e
     say "cleaning up"
     rm -f "$NET_JSON" "$NET_JSON.tmp"
+    nft delete table inet "$BLOCK" >/dev/null 2>&1
     sleep 3                                     # the daemon lets go of the network
     if [[ $was_armed == false ]]; then
         "$CLI" disarm >/dev/null 2>&1
@@ -184,7 +189,8 @@ cp "$DAEMON" "$PREV"
 systemctl stop "$NET_UNIT.timer" >/dev/null 2>&1
 systemctl reset-failed "$NET_UNIT.service" >/dev/null 2>&1
 systemd-run --quiet --on-active=1800 --unit="$NET_UNIT" /bin/sh -c \
-    "rm -f $NET_JSON $NET_JSON.tmp; $PREV --panic" || die "cannot set up the safety net"
+    "rm -f $NET_JSON $NET_JSON.tmp; nft delete table inet $BLOCK; $PREV --panic" \
+    || die "cannot set up the safety net"
 say "installing this checkout ($(git -C "$REPO" log --oneline -1 2>/dev/null || echo "$REPO"))"
 KIWI_SCOPE=system "$REPO/install.sh" install >/dev/null || die "install.sh failed"
 wait_for 20 "$CLI" status >/dev/null 2>&1 || die "the new daemon does not answer"
@@ -204,6 +210,14 @@ addr=$(nmcli -g ipv4.addresses connection show id "$CONN" | cut -d, -f1 | tr -d 
 dns=$(nmcli -g ipv4.dns connection show id "$CONN" | tr ',' ' ')
 [[ -n $addr ]] || die "$CONN has no IPv4 address"
 [[ -n $dns ]] || die "$CONN has no DNS server: a policy needs the network's resolver"
+# the server's address, to take the tunnel's WireGuard session away on purpose
+file=$(nmcli -t -f NAME,FILENAME connection show | sed -n "s/^$CONN://p")
+endpoint=$(sed -n 's/^endpoint=//p' "$file" 2>/dev/null | head -1)
+ep_host=${endpoint%:*} ep_port=${endpoint##*:}
+ep_host=${ep_host#[} ep_host=${ep_host%]}
+ep_ip=$(getent ahosts "$ep_host" | awk '{print $1; exit}')
+[[ -n $ep_ip && $ep_port =~ ^[0-9]+$ ]] || die "cannot read the server's address from $CONN ($file)"
+[[ $ep_ip == *:* ]] && ep_family=ip6 || ep_family=ip
 GW="$gw" MAC="$mac" ADDR="$addr" DNS="$dns" DOMAIN="$DOMAIN" CONN="$CONN" WORK="$work" python3 - <<'EOF'
 import ipaddress, json, os
 e = os.environ
@@ -240,14 +254,71 @@ real=$(ip_seen)
 echo "   the Internet sees this machine as ${real:-(nothing)}"
 
 # ---- full, on the gateway's LAN ------------------------------------------------
+# Since 0.3.2 the network's connection comes up beside the gateway, for the
+# mesh only: the network tells devices apart by their own VPN address, and a
+# gateway masquerades its LAN to its own. Its server is unreachable at first,
+# so the tunnel has no WireGuard session: names then go through the gateway
+# (0.3.3), and back into the tunnel once it has one, leaving nothing of ours
+# on the LAN interface (0.3.4).
 say "full, on the LAN of the gateway it lists (its real MAC second of two)"
+nft -f - <<EOF || die "cannot block $ep_ip port $ep_port"
+table inet $BLOCK {
+    chain out {
+        type filter hook output priority -10; policy accept;
+        $ep_family daddr $ep_ip udp dport $ep_port drop
+    }
+}
+EOF
 "$CLI" mode full >/dev/null
 check "full: the gateway stands in (state trusted-node)" wait_is state trusted-node 20
 check "...by its name" is node "lan gateway"
-sleep 5
-check "...and $CONN is not brought up" inactive
-check "...nor left to start by itself (autoconnect no)" \
-      test "$(nmcli -g connection.autoconnect connection show id "$CONN")" == no
+check "$CONN comes up beside it, for the mesh" wait_for 45 active
+check "...never the default route there (never-default yes)" \
+      test "$(nmcli -g ipv4.never-default connection show id "$CONN")" == yes
+check "the mesh goes into $CONN" routed_into "$meshhost" "$CONN"
+check "the Internet goes to the gateway ($landev)" routed_into 1.1.1.1 "$landev"
+seen=$(ip_seen)
+echo "   the Internet now sees ${seen:-(nothing: blocked)}"
+check "...and a transfer through the gateway gets through" test -n "$seen"
+
+say "full on the LAN, $CONN without a WireGuard session (its server blocked)"
+check "names go through the gateway, and the status says why" \
+      wait_for 30 status_mentions "no WireGuard session on $CONN"
+check "...every name to $landev (~.)" wait_for 20 every_name_to "$landev"
+check "...none to $CONN" not every_name_to "$CONN"
+check "...and names resolve" resolves
+
+say "full on the LAN, the server reachable again"
+nft delete table inet "$BLOCK"
+check "$CONN gets a WireGuard session" wait_for 60 has_session
+check "names go back into $CONN (~.) within a minute" wait_for 60 every_name_to "$CONN"
+check "...the note is gone" not status_mentions "no WireGuard session"
+check "...$landev is NetworkManager's own again (no ~.)" wait_for 20 not every_name_to "$landev"
+check "...and names resolve" resolves
+
+say "a link left as 0.3.3 left it: $landev with the resolver and ~., found at a start"
+systemctl stop kiwi-killswitchd
+python3 - "$landev" <<'EOF'
+import json, os, shutil, sys
+p = "/etc/kiwi-killswitch/config.json"
+with open(p) as fh:
+    d = json.load(fh)
+rt = d.setdefault("runtime", {})
+rt["dns_served"] = []               # 0.3.3 kept no such list
+if sys.argv[1] not in rt.setdefault("dns_links", []):
+    rt["dns_links"].append(sys.argv[1])
+with open(p + ".hwtmp", "w") as fh:
+    json.dump(d, fh, indent=1)
+shutil.copymode(p, p + ".hwtmp")
+os.replace(p + ".hwtmp", p)
+EOF
+resolvectl dns "$landev" $dns
+resolvectl domain "$landev" '~.'
+systemctl start kiwi-killswitchd
+check "...the daemon answers again" wait_for 20 "$CLI" status
+check "...$landev is handed back to NetworkManager (no ~.)" wait_for 45 not every_name_to "$landev"
+check "...every name into $CONN" wait_for 20 every_name_to "$CONN"
+check "...and names resolve" resolves
 
 # ---- own: the person's own VPN beside the network ------------------------------
 say "own: your own VPN ($OWN) beside the network, as without one"
@@ -275,7 +346,22 @@ say "own, only its networks: $OWN set to carry only its own networks (never-defa
 nmcli connection modify id "$OWN" ipv4.never-default yes >/dev/null
 nmcli connection up id "$OWN" >/dev/null 2>&1
 own_net=$(ip -4 -o route show dev "$OWN" | awk '$1 != "default" {print $1; exit}')
-own_host=$(nmcli -g IP4.DNS connection show id "$OWN" | cut -d'|' -f1 | tr -d ' ')
+# a host inside the networks it carries: its resolver when that is in them (it
+# need not be), otherwise the first address of them that is not this machine's
+own_host=$(python3 - "$own_net" "$(nmcli -g IP4.DNS connection show id "$OWN" | cut -d'|' -f1 | tr -d ' ')" \
+           "$(nmcli -g IP4.ADDRESS connection show id "$OWN" | cut -d'|' -f1 | cut -d/ -f1 | tr -d ' ')" <<'EOF'
+import ipaddress, sys
+net, dns, mine = sys.argv[1:4]
+n = ipaddress.ip_network(net, strict=False)
+try:
+    if ipaddress.ip_address(dns) in n:
+        print(dns)
+        sys.exit()
+except ValueError:
+    pass
+print(next(str(h) for h in n.hosts() if str(h) != mine))
+EOF
+)
 echo "   $OWN carries $own_net; a host in it: $own_host"
 check "without “Only its networks”: blocking, and the status says why, not 'protected'" \
       wait_for 20 sh -c "$CLI status | grep -q 'carries only its own networks'"
