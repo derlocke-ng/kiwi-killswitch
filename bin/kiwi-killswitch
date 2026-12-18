@@ -87,7 +87,7 @@ status() {
     st="$(py kv GetStatus)" || exit 1
     st="$(grep -vx 'unsaved = ' <<<"$st" || true)"
     if grep -qx 'network = ' <<<"$st"; then
-        grep -vE '^network(_[a-z]+)? = ' <<<"$st" || true
+        grep -vE '^network(_[a-z_]+)? = ' <<<"$st" || true
         grep -E '^network_error = .+' <<<"$st" || true
     else
         printf '%s\n' "$st"

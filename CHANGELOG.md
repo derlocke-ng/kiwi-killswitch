@@ -3,6 +3,22 @@
 Releases of kiwi-killswitch. The newest is on top; its heading is the
 version in kiwi.manifest.
 
+## 0.4.1 — 2026-12-18
+
+- **A gateway's check no longer survives a reboot.** NetworkManager numbers
+  its connections from 1 again whenever it starts, so the record of the
+  agent's check in a version 2 network file could match again after a
+  reboot, on a LAN that copies the gateway's addresses, before the agent
+  had checked anything. The record now also names NetworkManager's current
+  run (`nm_invocation`), which is new after every reboot and every restart
+  of NetworkManager; a record without it is refused. Found in the review of
+  kiwi-server's agent.
+- For the network's agent, the status now has each master's state
+  (`network_master_states`) and whether a gateway is trusted, or why not
+  (`network_gateway`).
+- `kiwi-killswitch status` no longer shows those new, empty lines on a
+  computer that is not on a Kiwi network.
+
 ## 0.4.0 — 2026-12-18
 
 - **A Kiwi network with several masters.** Version 2 of the network's

@@ -43,7 +43,8 @@ computer, a file that cannot be used, and a file that goes away
   "gateways": [{"name": "home gateway", "ip": "192.168.2.69",
                 "macs": ["aa:bb:cc:dd:ee:01"], "check": ["192.168.2.69:443"]}],
   "verified": {"gateway": "home gateway", "device": "enp1s0",
-               "activation": "/org/freedesktop/NetworkManager/ActiveConnection/7"}
+               "activation": "/org/freedesktop/NetworkManager/ActiveConnection/7",
+               "nm_invocation": "4f1c2d3e5a6b7c8d9e0f1a2b3c4d5e6f"}
 }
 ```
 
@@ -54,7 +55,7 @@ computer, a file that cannot be used, and a file that goes away
 | `masters` | 1 to 8 masters. Each has a `name`, its connection `vpn` (WireGuard), its VPN ranges `mesh` (at least one), its resolvers `dns`, which must lie in its own ranges, and its DNS `domains`. No two masters may share a name, a connection, a range or a domain. |
 | `prefer` | The master whose resolvers get every name while no master is the default route: on a gateway's LAN, and in `network` mode. Optional; the first master when it is left out. |
 | `gateways` | As in version 1, plus an optional `check`: up to 4 `address:port` (TCP) where the agent checks that this LAN is the network's own. |
-| `verified` | Optional. The agent's record that it checked a gateway: the gateway's `name`, the network card (`device`) and that card's NetworkManager activation (`nmcli -g GENERAL.CON-PATH device show <device>`). |
+| `verified` | Optional. The agent's record that it checked a gateway: the gateway's `name`, the network card (`device`), that card's NetworkManager activation (`nmcli -g GENERAL.CON-PATH device show <device>`) and NetworkManager's current run (`nm_invocation`: `systemctl show -p InvocationID --value NetworkManager.service`). All four are required. |
 
 A master's server addresses are read from its connection, as in version 1.
 
@@ -63,7 +64,16 @@ A master's server addresses are read from its connection, as in version 1.
 The master whose connection the kernel's default route uses. The status
 names it: `network_exit` is the master's name (or a gateway's name on its
 LAN), and `network_vpn` is its connection. `network_masters` lists all of
-them.
+them. For the agent there are two more fields:
+
+- `network_master_states`: JSON, one entry per master with its `name`,
+  `vpn` and `state`: `down`, `session` (WireGuard has a session), `no
+  session`, or `up` (up, but not readable as WireGuard). A change shows
+  within about 15 seconds.
+- `network_gateway`: `trusted`, or why no gateway is trusted now: `not
+  checked`, `checked before NetworkManager last started`, `<card> was
+  connected again since the check`, `<gateway> does not answer on <card>`.
+  Empty when the network has no gateways.
 
 - Every name is looked up at that master's resolvers, inside its connection.
   Each other master's `domains` go to that master's own resolvers, inside
@@ -71,6 +81,11 @@ them.
 - When the agent switches masters, the kill switch follows within about a
   second, for name lookups and the status. Its firewall rules stay as they
   are.
+- If two masters are the default route for a moment while the agent
+  switches, traffic goes through whichever the kernel picks; both are
+  allowed, so nothing is blocked and nothing leaks.
+- A master with no `domains` gets no names of its own: only the master in
+  use gets names. Every master may have none.
 - If no master is the default route, `full` blocks everything except the
   masters' own ranges, which still go through their connections, as version 1
   does while the network's connection does not carry everything yet.
@@ -82,11 +97,15 @@ A gateway's address and MAC address can be copied by any LAN. With version
 
 1. it answers at its address with one of its MAC addresses, as in version 1;
 2. `verified` names it, on the network card it answers on;
-3. that card is still in the activation `verified` records.
+3. NetworkManager is still in the run `verified` records, and that card is
+   still in the activation it records.
 
 Unplugging the cable, reconnecting, resuming from sleep or joining other
 Wi-Fi gives the card a new activation. From that moment the gateway is not
-trusted, before the agent has written anything. Until the agent has checked
+trusted, before the agent has written anything. NetworkManager numbers its
+activations from 1 again whenever it starts, so after a reboot or a restart
+of NetworkManager the same activation path can come back; its run is new
+then, so an old record never counts. Until the agent has checked
 the LAN again and written a new record, `full` goes through the masters, or
 blocks.
 
@@ -94,7 +113,9 @@ The agent's check needs to reach the LAN while the kill switch is armed. For
 each gateway that answers with one of its MAC addresses but is not verified,
 the kill switch allows exactly the gateway's `check` addresses and ports:
 TCP, for processes running as root, out of that card only. Nothing else on
-the LAN is opened for it.
+the LAN is opened for it. A `check` address may be the gateway itself or
+another machine reached over that LAN, for example the network's control
+node.
 
 ## What the agent has to do
 
@@ -108,8 +129,8 @@ the LAN is opened for it.
 - When adding a master, write the file first and bring the connection up
   after; its handshake needs the kill switch to know the server. When
   removing one, bring the connection down first and write the file after.
-- After each check of a LAN, write `verified`, or leave it out if the check
-  failed.
+- After each check of a LAN, write `verified` with all four values read at
+  the time of the check, or leave it out if the check failed.
 - Follow the mode: in `own` and `off` bring the masters' connections down,
   and in `full` and `network` up. The kill switch does this for a version 1
   file's connection; with version 2 it changes none. The mode is in the

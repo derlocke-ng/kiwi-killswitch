@@ -165,7 +165,10 @@ NET_FIELDS = ("version", "network", "vpn", "modes", "default", "locked",
 NET2_FIELDS = ("version", "network", "modes", "default", "locked", "gateways", "masters")
 NET2_OPTIONAL = ("prefer", "verified")
 # NetworkManager's active connection on a device: a new one on every activation
+# — but numbered from 1 again whenever NetworkManager starts, so it is only
+# unique together with systemd's ID for NetworkManager's run (_INVOCATION_RE)
 _ACTIVE_RE = re.compile(r"^/org/freedesktop/NetworkManager/ActiveConnection/[0-9]{1,9}$")
+_INVOCATION_RE = re.compile(r"^[0-9a-f]{32}$")
 NETWORK_MAX_BYTES = 64 * 1024
 # The settings of `own` mode: the protected connection, the trusted nodes and
 # DNS. In the network's modes the file decides these instead; they stay the
@@ -786,8 +789,8 @@ class NetworkPolicy:
         if verified is not None:
             if not isinstance(verified, dict):
                 raise ValueError(f"verified: {_show(verified)} is not an object")
-            vg, vd, va = (verified.get("gateway"), verified.get("device"),
-                          verified.get("activation"))
+            vg, vd, va, vn = (verified.get("gateway"), verified.get("device"),
+                              verified.get("activation"), verified.get("nm_invocation"))
             if vg not in [g["name"] for g in gateways]:
                 raise ValueError(f"verified: gateway {_show(vg)} is not one of the gateways")
             if not isinstance(vd, str) or not valid_iface(vd):
@@ -795,7 +798,15 @@ class NetworkPolicy:
             if not isinstance(va, str) or not _ACTIVE_RE.match(va):
                 raise ValueError(f"verified: activation {_show(va)} is not a NetworkManager "
                                  "active connection")
-            verified = {"gateway": vg, "device": vd, "activation": va}
+            # The activation path repeats after a reboot or a restart of
+            # NetworkManager (it counts from 1 again, in the same order at
+            # boot): a record without the run it was made in could be
+            # trusted at the next boot on a LAN copying the gateway, before
+            # the agent has checked anything. Found in kiwi-server's review.
+            if not isinstance(vn, str) or not _INVOCATION_RE.match(vn):
+                raise ValueError(f"verified: nm_invocation {_show(vn)} is not NetworkManager's "
+                                 "systemd invocation ID")
+            verified = {"gateway": vg, "device": vd, "activation": va, "nm_invocation": vn}
         pm = next(m for m in masters if m["name"] == prefer)
         return cls(version=2, network=name, modes=modes, default=default, locked=locked,
                    gateways=gateways, masters=masters, prefer=prefer, verified=verified,
@@ -1889,6 +1900,15 @@ class Net:
             return ""
         finally:
             s.close()
+
+    @staticmethod
+    def nm_invocation():
+        """systemd's ID for NetworkManager's current run: new on every start
+        of the service, so a reboot or a restart of NetworkManager changes it.
+        "" when it cannot be read."""
+        out = run(["systemctl", "show", "-p", "InvocationID", "--value",
+                   "NetworkManager.service"]).stdout.strip()
+        return out if _INVOCATION_RE.match(out) else ""
 
     @staticmethod
     def active_path(dev):
@@ -3260,6 +3280,9 @@ class KillSwitch:
         self.nm_check = None          # the thread of the last connectivity re-check
         self._v2_active = ""          # a version 2 network: the master in use, its connection
         self._v2_exit = ""            # ...and which master or gateway carries traffic now
+        self._v2_states = ""          # ...each master's state, JSON, for the agent
+        self._v2_tuns = []            # ...and [(name, connection, tunnel)] it is read from
+        self._v2_gateway = ""         # ...whether a gateway is trusted now, or why not
         self.status = {"armed": False, "enforcing": False, "state": "off",
                        "mode": str(cfg["mode"]), "exit_iface": "",
                        "vpn": str(cfg["vpn"]), "dns_path": "blocked",
@@ -3294,7 +3317,8 @@ class KillSwitch:
              "network_default": "", "network_locked": False, "network_aside": False,
              "network_error": self.policy_error, "network_gateways": "",
              "network_dns": "", "network_mesh": "", "network_domains": "",
-             "network_version": 0, "network_masters": "", "network_exit": ""}
+             "network_version": 0, "network_masters": "", "network_exit": "",
+             "network_master_states": "", "network_gateway": ""}
         if pol is not None:
             f.update(network=pol.network, network_mode=self.network_mode(),
                      network_vpn=pol.vpn,
@@ -3309,7 +3333,12 @@ class KillSwitch:
                 f.update(network_masters=", ".join(
                              f"{m['name']} {m['vpn']} {' '.join(m['mesh'])}" for m in pol.masters),
                          network_vpn=getattr(self, "_v2_active", "") or pol.vpn,
-                         network_exit=getattr(self, "_v2_exit", ""))
+                         network_exit=getattr(self, "_v2_exit", ""),
+                         # for the network's agent: [{"name", "vpn", "state": down,
+                         # up (not WireGuard), session or "no session"}], as JSON
+                         network_master_states=getattr(self, "_v2_states", ""),
+                         # "trusted", or why no gateway is trusted now
+                         network_gateway=getattr(self, "_v2_gateway", ""))
         # "Only its networks" for the person's own connection: whether it is
         # set for it, and what is routed and asked through it right now
         entry = self.cfg["split"].get(str(self.cfg["vpn"]), {})
@@ -3813,7 +3842,8 @@ class KillSwitch:
         self.watch = ("", False, "")
         self.watch_exit = ("", False, "")
         self._direct_exit = False
-        self._v2_active = self._v2_exit = ""
+        self._v2_active = self._v2_exit = self._v2_states = self._v2_gateway = ""
+        self._v2_tuns = []
         try:
             mode = self.network_mode()
             # `own` is the kill switch as without a network: the person's own
@@ -3898,14 +3928,29 @@ class KillSwitch:
             iface, raw = Net.resolve_layer(m["vpn"])
             found.append((m, iface if valid_iface(iface) else "", raw))
         up = [f for f in found if f[1]]
+        self._v2_tuns = [(m["name"], m["vpn"], iface) for m, iface, _raw in found]
+        self._v2_states = self.v2_states()
         act = (next((f for f in up if f[1] == live), None)
                or next((f for f in up if f[0]["name"] == pol.prefer), None)
                or (up[0] if up else next(f for f in found if f[0]["name"] == pol.prefer)))
-        gws, holes = self._v2_gateways(pol)
+        gws, holes, why = self._v2_gateways(pol)
         view = NetworkPolicy(**dict(pol.__dict__, vpn=act[0]["vpn"], dns=act[0]["dns"],
                                     domains=act[0]["domains"], gateways=gws))
         return view, {"active": act, "others": [f for f in found if f is not act],
-                      "holes": holes}
+                      "holes": holes, "trusted": gws, "why": why}
+
+    def v2_states(self):
+        """Each master's state, as JSON for the status: down, up (not readable
+        as WireGuard), session or "no session". One `wg` call per master that
+        is up; the reconcile tick compares it, since a session comes and goes
+        without any event (Service._tunnel_changed)."""
+        out = []
+        for name, vpn, iface in getattr(self, "_v2_tuns", []):
+            wg = Net.wg_state(iface) if iface else None
+            out.append({"name": name, "vpn": vpn,
+                        "state": ("down" if not iface else "up" if wg is None
+                                  else "no session" if wg else "session")})
+        return json.dumps(out) if out else ""
 
     @staticmethod
     def _v2_gateways(pol):
@@ -3917,10 +3962,26 @@ class KillSwitch:
         other Wi-Fi is a new one, and trust ends before the agent has written
         anything. Until it has checked again, the agent's own check is all
         that may go to that LAN: root, the listed address:port, on the card
-        where the gateway answers with one of its MACs."""
+        where the gateway answers with one of its MACs.
+
+        The activation counts from 1 again whenever NetworkManager starts, so
+        the record also names NetworkManager's run (`nm_invocation`): after a
+        reboot or a restart of NetworkManager, an old record is never trusted.
+
+        The third value says why no gateway is trusted, for the status ("" when
+        the network has none, and when a current record leaves it to
+        _v2_finish whether that gateway answers)."""
         v = pol.verified or {}
-        ok = []
-        if v and Net.active_path(v["device"]) == v["activation"]:
+        ok, why = [], ""
+        if not pol.gateways:
+            pass
+        elif not v:
+            why = "not checked"
+        elif Net.nm_invocation() != v["nm_invocation"]:
+            why = "checked before NetworkManager last started"
+        elif Net.active_path(v["device"]) != v["activation"]:
+            why = f"{v['device']} was connected again since the check"
+        else:
             ok = [dict(g, only_dev=v["device"]) for g in pol.gateways
                   if g["name"] == v["gateway"]]
         trusted = {g["name"] for g in ok}
@@ -3941,7 +4002,7 @@ class KillSwitch:
                 for tok in g["check"]:
                     host, _, port = tok.rpartition(":")
                     holes.append((dev, host.strip("[]"), int(port)))
-        return ok, list(dict.fromkeys(holes))
+        return ok, list(dict.fromkeys(holes)), why
 
     def _v2_finish(self, ev, v2):
         """Add a version 2 network's other masters to what Situation found for
@@ -3967,6 +4028,11 @@ class KillSwitch:
         act = v2["active"]
         self._v2_active = act[0]["vpn"]
         by_if = {f[1]: f[0]["name"] for f in [act] + v2["others"] if f[1]}
+        self._v2_gateway = v2["why"]
+        if v2["trusted"]:
+            g = v2["trusted"][0]
+            self._v2_gateway = ("trusted" if (ev.gw_node or {}).get("name") == g["name"]
+                                else f"{g['name']} does not answer on {g['only_dev']}")
         if ev.complete:
             self._v2_exit = (by_if.get(ev.exit_iface, "") if ev.exit_is_tunnel
                              else (ev.gw_node or {}).get("name", ""))
@@ -4603,6 +4669,11 @@ class Service:
                 return True
             if now:
                 Net.nudge(tun, resolver)
+        # a version 2 network's masters, for the status the network's agent reads
+        was = getattr(self.ks, "_v2_states", "")
+        if was and self.ks.v2_states() != was:
+            log("reconcile: a master's WireGuard session changed — re-syncing")
+            return True
         return False
 
     def _emit_changed(self):
