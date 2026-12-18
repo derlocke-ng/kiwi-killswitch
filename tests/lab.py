@@ -107,6 +107,8 @@ def guarded(cmd, **kw):
         out = "\n".join(f"{peer[0]}\t{peer[col]}" for peer in FAKE["wg"][cmd[2]])
     elif cmd[0] == "wg":
         rc = 1
+    elif cmd[0] == "systemctl" and "InvocationID" in cmd:
+        out = FAKE.get("nm_invocation", "")
     elif cmd[0] == "resolvectl" and cmd[1:2] == ["domain"] and len(cmd) > 2:
         # resolved's routing domains per link, as far as Dns.intact() asks
         if len(cmd) > 3:
@@ -640,6 +642,7 @@ POLICY2 = {"version": 2, "network": "home2", "modes": ["full", "network", "off"]
                {"name": "b", "vpn": "kiwi-b", "mesh": ["10.98.0.0/16"],
                 "dns": ["10.98.0.1"], "domains": ["b.home"]}]}
 ACTIVE7 = "/org/freedesktop/NetworkManager/ActiveConnection/7"
+NM_RUN = "4f1c2d3e5a6b7c8d9e0f1a2b3c4d5e6f"      # systemd's InvocationID of NetworkManager
 
 
 def v2_world():
@@ -689,6 +692,8 @@ def t_netv2():
                                                              "activation": ACTIVE7}),
         "is not a NetworkManager active connection": dict(POLICY2, verified={
             "gateway": "home gateway", "device": "lan0", "activation": "/tmp/x"}),
+        "is not NetworkManager's systemd invocation ID": dict(POLICY2, verified={
+            "gateway": "home gateway", "device": "lan0", "activation": ACTIVE7}),
         "is not address:port": dict(POLICY2, gateways=[dict(POLICY2["gateways"][0],
                                                             check=["gw.home:443"])]),
         "more than 8": dict(POLICY2, masters=[dict(A, name=f"m{i}", vpn=f"c{i}",
@@ -756,13 +761,36 @@ def t_netv2():
               st["state"] != "trusted-node" and st["node"] == "", str(st))
         check("...only the agent's check may go there: root, lan0, 10.9.0.2 tcp 443",
               'meta skuid 0 oifname "lan0" ip daddr 10.9.0.2 tcp dport 443 accept' in out, out)
+        check("...and the status says why: not checked", st["network_gateway"] == "not checked",
+              st["network_gateway"])
+        states = json.loads(st["network_master_states"])
+        check("...each master's state for the agent (up: wg cannot read the fakes)",
+              states == [{"name": "a", "vpn": "kiwi-a", "state": "up"},
+                         {"name": "b", "vpn": "kiwi-b", "state": "up"}], str(states))
+        svc = ksd.Service.__new__(ksd.Service)
+        svc.cfg, svc.ks, svc.conn = cfg, ks, None
+        check("...an unchanged state re-syncs nothing", not svc._tunnel_changed())
+        FAKE["wg"]["kiwi-b"] = [("KB=", "0", "25")]
+        check("...b losing its session is noticed on the next tick", svc._tunnel_changed())
+        ks.sync()
+        check("...and said", json.loads(ks.status["network_master_states"])[1]["state"] == "no session",
+              ks.status["network_master_states"])
+        FAKE["wg"]["kiwi-b"] = [("KB=", str(int(time.time())), "25")]
+        ks.sync()
+        check("...and its session back", json.loads(ks.status["network_master_states"])[1]["state"]
+              == "session", ks.status["network_master_states"])
+        del FAKE["wg"]["kiwi-b"]
+        ks.sync()
         got = probe(peer, [("leak", socket.AF_INET, "203.0.113.9"), ("lan", socket.AF_INET, "10.9.0.2")],
                     port=5353)
         check("...and nothing else leaves on the LAN", not got, str(got))
 
         FAKE["show"][("GENERAL.CON-PATH", "lan0")] = f"GENERAL.CON-PATH:{ACTIVE7}"
+        FAKE["nm_invocation"] = NM_RUN
+        here = {"gateway": "home gateway", "device": "lan0", "activation": ACTIVE7,
+                "nm_invocation": NM_RUN}
         net_file(d=dict(POLICY2, gateways=[dict(POLICY2["gateways"][0], macs=[real])],
-                        verified={"gateway": "home gateway", "device": "lan0", "activation": ACTIVE7}))
+                        verified=here))
         ks.load_policy()
         ks.sync()
         st, out = ks.status, chain("output")
@@ -770,6 +798,19 @@ def t_netv2():
               st["state"] == "trusted-node" and st["node"] == "home gateway"
               and st["exit_iface"] == "lan0" and st["network_exit"] == "home gateway", str(st))
         check("...and the check hole is gone", "gateway check" not in out, out)
+        check("...the status says trusted", st["network_gateway"] == "trusted", st["network_gateway"])
+        FAKE["nm_invocation"] = "feedfacefeedfacefeedfacefeedface"
+        ks.sync()
+        st = ks.status
+        check("NetworkManager restarted (or a reboot): the activation path repeats, the record "
+              "does not count", st["state"] != "trusted-node"
+              and st["network_gateway"] == "checked before NetworkManager last started", str(st))
+        FAKE["nm_invocation"] = ""
+        ks.sync()
+        check("...nor when the run cannot be read", ks.status["state"] != "trusted-node")
+        FAKE["nm_invocation"] = NM_RUN
+        ks.sync()
+        check("...the same run again: trusted again", ks.status["state"] == "trusted-node")
         check("...both masters still carry their ranges beside it",
               '"kiwi-a"' in out and '"kiwi-b"' in out)
 
@@ -778,17 +819,20 @@ def t_netv2():
         ks.sync()
         st, out = ks.status, chain("output")
         check("a replug or a resume (a new activation): trust ends before the agent writes",
-              st["state"] != "trusted-node" and "gateway check" in out, str(st))
+              st["state"] != "trusted-node" and "gateway check" in out
+              and st["network_gateway"] == "lan0 was connected again since the check", str(st))
         got = probe(peer, [("leak", socket.AF_INET, "203.0.113.9")])
         check("...and nothing leaves on the LAN meanwhile", not got, str(got))
 
         net_file(d=dict(POLICY2, gateways=[dict(POLICY2["gateways"][0], macs=[real])],
-                        verified={"gateway": "home gateway", "device": "lan1", "activation": ACTIVE7}))
+                        verified=dict(here, device="lan1")))
         FAKE["show"][("GENERAL.CON-PATH", "lan1")] = f"GENERAL.CON-PATH:{ACTIVE7}"
         ks.load_policy()
         ks.sync()
         check("checked on another card: not trusted on this one",
-              ks.status["state"] != "trusted-node", str(ks.status))
+              ks.status["state"] != "trusted-node"
+              and ks.status["network_gateway"] == "home gateway does not answer on lan1",
+              str(ks.status))
 
         v2_route("kiwi-a")
         ks.request_mode("network")

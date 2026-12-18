@@ -8,6 +8,16 @@ and the kill switch opens exactly that, for root, on the card where the
 gateway answers, until it is verified. Version 1 files work exactly as
 before.
 
+0.4.1, from kiwi-server's review of its agent side: NetworkManager numbers
+its active connections from 1 again whenever it starts, in the same order
+at boot, so an activation path alone repeats after a reboot. A record left
+in the file could then be trusted at boot on a LAN copying the gateway,
+before the agent checks. `verified` now also names NetworkManager's run
+(`nm_invocation`, systemd's InvocationID), which is new on every start. A
+boot ID was the other candidate; it misses a restart of NetworkManager
+within one boot. The status gained `network_master_states` and
+`network_gateway` for the agent.
+
 ## What changes from version 1
 
 | | version 1 | version 2 |

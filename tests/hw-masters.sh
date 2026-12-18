@@ -165,6 +165,8 @@ policy
 check "the daemon took the version 2 policy" wait_is network hwv2 10
 "$CLI" mode full >/dev/null 2>&1
 check "protected via $A" wait_is exit_iface "$A" 30
+check "...each master's state: both with a WireGuard session" \
+      wait_for 30 bash -c "$CLI status | grep -q '^network_master_states = .*\"a\".*\"session\".*\"b\".*\"session\"'"
 check "...the status says master a, version 2, both masters" \
       bash -c "[ \"\$($CLI status | sed -n 's/^network_exit = //p')\" = a ] && $CLI status | grep -qx 'network_version = 2' && $CLI status | grep -q '^network_masters = a $A .*, b $B '"
 seen_a=$(ip_seen --interface "$A")
@@ -218,9 +220,15 @@ check "...only the agent's check is open: root, $landev, $gw tcp 443" \
 check "...and the Internet is not reached around the masters" test -z "$(ip_seen --interface "$landev")"
 
 path=$(nmcli -t -f GENERAL.CON-PATH device show "$landev" | cut -d: -f2-)
-policy "{\"gateway\": \"lan gateway\", \"device\": \"$landev\", \"activation\": \"$path\"}"
+run=$(systemctl show -p InvocationID --value NetworkManager.service)
+policy "{\"gateway\": \"lan gateway\", \"device\": \"$landev\", \"activation\": \"$path\", \"nm_invocation\": \"feedfacefeedfacefeedfacefeedface\"}"
+check "a record from another NetworkManager run (a reboot ago) is not trusted" \
+      wait_for 10 bash -c "$CLI status | grep -qx 'network_gateway = checked before NetworkManager last started'"
+check "...and the gateway does not stand in" not is state trusted-node
+policy "{\"gateway\": \"lan gateway\", \"device\": \"$landev\", \"activation\": \"$path\", \"nm_invocation\": \"$run\"}"
 check "the agent's record for $landev ($path): the gateway stands in" wait_is state trusted-node 20
-check "...network_exit lan gateway" is network_exit "lan gateway"
+check "...network_exit lan gateway, network_gateway trusted" \
+      bash -c "$CLI status | grep -qx 'network_exit = lan gateway' && $CLI status | grep -qx 'network_gateway = trusted'"
 check "...the check hole is closed again" not bash -c "nft list chain inet kiwi_ks output | grep -q 'gateway check'"
 check "...the Internet goes through the gateway (this machine's own address)" bash -c "[ '$(ip_seen)' = '$real' ]"
 

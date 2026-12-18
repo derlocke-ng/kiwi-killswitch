@@ -5,6 +5,25 @@ as the code.
 
 ## Done
 
+### 2026-12-18 — 0.4.1: a gateway record bound to NetworkManager's run
+
+kiwi-server's review of its agent side (its PR #915) found it: the
+activation path in `verified` (ActiveConnection/N) counts from 1 again when
+NetworkManager starts, in the same order at boot, so a record left in the
+file matched again after a reboot — on a LAN copying the gateway's address
+and MAC, before the agent had checked anything.
+
+- `verified.nm_invocation` (required): systemd's InvocationID of
+  NetworkManager.service, new on every start; `Net.nm_invocation`. Chosen
+  over a boot ID, which misses a restart of NetworkManager within one boot.
+- Status for the agent: `network_master_states` (JSON: name, vpn, state),
+  refreshed by the reconcile tick (`KillSwitch.v2_states`), and
+  `network_gateway` ("trusted" or why not).
+- The CLI's plain status hid only `network_<word>` lines off a network;
+  `network_master_states` has two words. Its pattern takes both now.
+- Lab: `netv2` 36 → 47 checks; the restart check fails on 0.4.0.
+  927 → 938.
+
 ### 2026-12-18 — version 2 of network.json: several masters
 
 kiwi-server's machine agent (its backlog 196) switches between a network's
