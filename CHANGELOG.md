@@ -3,6 +3,27 @@
 Releases of kiwi-killswitch. The newest is on top; its heading is the
 version in kiwi.manifest.
 
+## 0.3.6 — 2026-12-18
+
+- **The status says when the protected WireGuard connection has no
+  session.** A WireGuard connection stays up when its server stops
+  answering, and the toggle and the app went on saying "protected" while
+  nothing got through: 18 minutes on the test machine. It now reads "…
+  but *the connection* has no WireGuard session (its server is not
+  answering), so nothing gets through", and the same for **Only its
+  networks**. Still protected: nothing leaks. The note goes again about
+  half a minute after the server answers.
+- **Back to normal at once after disarming.** While armed, the kill switch
+  blocks NetworkManager's Internet test on each network card, because it
+  would go out from your real address. NetworkManager then ranks those
+  cards lower, which lasted up to five minutes after disarming, and with
+  two cards it could send traffic the other way. The kill switch now asks
+  NetworkManager to test again whenever it lets a card out again: after
+  disarming, on a trusted node, with **Only its networks**, or in a Kiwi
+  network's `network` mode.
+- The [limits](docs/limits.md#two-network-cards) say what two network cards
+  mean for the VPN, and what to set.
+
 ## 0.3.5 — 2026-12-18
 
 - **The settings app no longer fills the journal while the daemon is not

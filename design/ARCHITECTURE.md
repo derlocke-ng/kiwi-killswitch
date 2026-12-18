@@ -311,6 +311,20 @@ Three independent sources, because each one misses something:
   call): NetworkManager pushes its own view when a connection (re)activates,
   and on the test box that landed after the daemon's apply for the same event,
   leaving lookups blocked until the next resync.
+  It also watches the WireGuard session of a WireGuard exit (`watch_exit`, the
+  same `Net.wg_silent` as for a network's tunnel beside a gateway): a session
+  ends without any link or route event, and the status says "no WireGuard
+  session … nothing gets through" until one is back. While there is none it
+  sends one lookup into the tunnel each tick, so WireGuard tries a handshake.
+- **the NetworkManager re-test** — `KillSwitch._uplink_opened`. Armed, the
+  ruleset drops NetworkManager's per-card connectivity test (it would leave
+  from the real address), so NetworkManager marks the card limited and adds
+  20000 to its default route's metric; with two cards that decides which one
+  carries the VPN (docs/limits.md, "Two network cards"). When an apply or a
+  disarm lets a card out after a time it was not, the daemon runs `nmcli
+  networking connectivity check` once, in a thread (it can take as long as
+  the test): the penalty goes at once instead of within five minutes. It
+  changes no connection and no setting.
 
 ### Idle has to be idle
 

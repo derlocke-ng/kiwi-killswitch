@@ -338,6 +338,14 @@ def nm(verb):
     return [c for c in FAKE["calls"] if c[0] == "nmcli" and verb in c[:5]]
 
 
+def nm_rechecks(ks):
+    """How often the daemon asked NetworkManager to re-test the Internet (it
+    asks from a thread of its own: wait for that first)."""
+    if ks.nm_check is not None:
+        ks.nm_check.join(5)
+    return sum(c[:4] == ["nmcli", "networking", "connectivity", "check"] for c in FAKE["calls"])
+
+
 def named_only(name="kiwi-home"):
     """Every nmcli call that changes a connection names the network's own."""
     return all(c[c.index("id") + 1] == name
@@ -584,6 +592,37 @@ def t_netfull():
         ks.sync()
         check("a ruleset removed behind its back is put back", "kiwi_ks" in tables()
               and ks.status["state"] == "protected")
+
+        # The test box: the server stopped answering, the interface stayed up,
+        # and the status read "protected" for 18 minutes while nothing got through.
+        FAKE["wg"]["kiwi-home"] = [("PEER=", "0", "25")]
+        FAKE["calls"].clear()
+        ks.sync()
+        st = ks.status
+        check("full: kiwi-home up without a WireGuard session — still protected, and the status "
+              "says nothing gets through",
+              st["state"] == "protected" and "no WireGuard session" in st["detail"]
+              and "nothing gets through" in st["detail"], st["detail"])
+        check("...the reconcile loop watches that session",
+              ks.watch_exit[:2] == ("kiwi-home", True), str(ks.watch_exit))
+        check("...and a tunnel that stays protected is no reason to re-test the Internet",
+              nm_rechecks(ks) == 0, str(FAKE["calls"]))
+        check("...a session still missing re-syncs nothing", not svc._tunnel_changed())
+        FAKE["wg"]["kiwi-home"] = [("PEER=", str(int(time.time())), "25")]
+        check("...a session that comes back is noticed on the next tick", svc._tunnel_changed())
+        ks.sync()
+        check("...and the note is gone", ks.status["state"] == "protected"
+              and "no WireGuard session" not in ks.status["detail"], ks.status["detail"])
+        del FAKE["wg"]["kiwi-home"]
+        ks.sync()
+        check("a tunnel that is not WireGuard (wg cannot read it) is not watched",
+              ks.watch_exit == ("", False, "") and "no WireGuard session" not in ks.status["detail"],
+              str(ks.watch_exit))
+        FAKE["calls"].clear()
+        ks.disarm()
+        check("disarmed: NetworkManager is asked once to re-test the Internet — the card is let "
+              "out again, and the penalty for the tests we dropped would last up to five minutes",
+              nm_rechecks(ks) == 1, str(FAKE["calls"]))
     finally:
         peer.close()
 
@@ -1435,6 +1474,10 @@ def t_ownsplit():
         check("Only its networks: not a kill switch, and not shown as one",
               st["state"] == "dns-only" and st["mode"] == "split" and st["split"] is True
               and "only corp's networks through it" in st["detail"], str(st))
+        check("...the card is let out where everything was blocked: NetworkManager is asked "
+              "once to re-test the Internet", nm_rechecks(ks) == 1, str(FAKE["calls"]))
+        ks.sync()
+        check("...and not again while it stays that way", nm_rechecks(ks) == 1)
         check("...its networks from the connection: its peer's allowed-ips and its routes",
               st["split_subnets"].split() == ["10.50.0.0/16", "10.51.0.0/16"], st["split_subnets"])
         check("...its domains from the connection: saved and handed out",
@@ -1451,6 +1494,14 @@ def t_ownsplit():
               'ip daddr 10.51.0.0/16 oifname != "corp"' in out and "dport 53 counter drop" not in out, out)
         check("...the connection itself is never changed", not nm("modify") and not nm("up")
               and not nm("down"))
+        FAKE["wg"]["corp"] = [("K=", "0", "25")]
+        ks.sync()
+        check("corp without a WireGuard session: still only its networks, and the status says "
+              "they cannot be reached", ks.status["state"] == "dns-only"
+              and "no WireGuard session" in ks.status["detail"]
+              and "cannot be reached" in ks.status["detail"], ks.status["detail"])
+        del FAKE["wg"]["corp"]
+        ks.sync()
 
         corp_down()
         ks.sync()

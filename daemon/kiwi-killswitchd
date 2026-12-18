@@ -1495,9 +1495,15 @@ class Net:
         WireGuard keeps keys. A quiet peer without keepalive handshakes only
         when there is something to send, so its age proves nothing — it is
         not silent. Not WireGuard, or unreadable: not silent either."""
+        return Net.wg_state(iface) is True
+
+    @staticmethod
+    def wg_state(iface):
+        """wg_silent's answer, or None when this is not a WireGuard tunnel (or
+        `wg` cannot read it) — there is nothing to watch then."""
         hs = run(["wg", "show", iface, "latest-handshakes"])
         if hs.returncode != 0:
-            return False
+            return None
         ka = {}
         for ln in run(["wg", "show", iface, "persistent-keepalive"]).stdout.splitlines():
             f = ln.split()
@@ -1964,6 +1970,10 @@ class Eval:
         self.mesh = []
         self.tun_silent = False     # ...and WireGuard has no session on it,
         self.dns_detour = False     # ...so lookups meant for it go through the gateway
+        # The exit is a WireGuard tunnel (exit_wg) with no session (exit_silent):
+        # its interface stays up with no server behind it, so nothing else says so
+        self.exit_wg = False
+        self.exit_silent = False
 
 
 class Situation:
@@ -2118,6 +2128,12 @@ class Situation:
             ev.mesh_tun = ev.vpn_iface
             ev.mesh = [m for m in self.policy.mesh if norm_subnet(m)]
             ev.tun_silent = Net.wg_silent(ev.vpn_iface)
+        if ev.complete and ev.exit_is_tunnel:
+            # Seen on the test box: the server stopped answering, the interface
+            # stayed up, and the status read "protected" for 18 minutes while
+            # nothing got through. Still protected — nothing leaks — but say so.
+            wg = Net.wg_state(ev.exit_iface)
+            ev.exit_wg, ev.exit_silent = wg is not None, wg is True
         # nothing selected and no node -> complete stays False -> block, which
         # is the correct answer, not an error
 
@@ -3030,6 +3046,10 @@ class KillSwitch:
         # only just started already tells the front-ends which connection is
         # selected instead of showing nothing until the first arm.
         self.watch = ("", False, "")  # (tunnel, silent, resolver) — see apply()
+        self.watch_exit = ("", False, "")  # the same for a WireGuard exit
+        self._uplink_open = None      # last apply let a network card out — see _uplink_opened
+        self._direct_exit = False
+        self.nm_check = None          # the thread of the last connectivity re-check
         self.status = {"armed": False, "enforcing": False, "state": "off",
                        "mode": str(cfg["mode"]), "exit_iface": "",
                        "vpn": str(cfg["vpn"]), "dns_path": "blocked",
@@ -3569,6 +3589,8 @@ class KillSwitch:
         self._split_now = None
         self._split_route = ""
         self.watch = ("", False, "")
+        self.watch_exit = ("", False, "")
+        self._direct_exit = False
         try:
             mode = self.network_mode()
             # `own` is the kill switch as without a network: the person's own
@@ -3580,6 +3602,10 @@ class KillSwitch:
                 # its WireGuard session comes and goes without any event the
                 # monitors see; Service._tunnel_changed watches it
                 self.watch = (ev.mesh_tun, ev.tun_silent, ev.resolver)
+            if ev.exit_wg:
+                # the same for the tunnel everything goes through
+                self.watch_exit = (ev.exit_iface, ev.exit_silent, ev.resolver)
+            self._direct_exit = bool(ev.complete and not ev.exit_is_tunnel)
             split = self._split_entry() if pol is None else None
             if pol is not None and mode == "network":
                 self._apply_open(sit.p, ev, pol)
@@ -3600,10 +3626,36 @@ class KillSwitch:
             log(f"apply failed — {type(e).__name__}: {e}")
             self._fail_closed()
         self.status.update(self._net_fields())
-        tun, silent, resolver = self.watch
-        if silent:
-            # after the ruleset that lets it into the tunnel is loaded
-            Net.nudge(tun, resolver)
+        for tun, silent, resolver in (self.watch, self.watch_exit):
+            if silent:
+                # after the ruleset that lets it into the tunnel is loaded
+                Net.nudge(tun, resolver)
+        self._uplink_opened(self._direct_exit
+                            or self.status.get("state") in ("trusted-node", "dns-only"))
+
+    def _uplink_opened(self, open_now):
+        """Ask NetworkManager to test the Internet again when a network card is
+        let out after a time it was not (disarm, a trusted node, only a VPN's
+        networks, a network's open mode).
+
+        NetworkManager tests each card every five minutes with a request sent
+        out of that card. Armed, we drop it — it would leave from the real
+        address — and NetworkManager marks the card "limited" and adds 20000 to
+        its default route's metric. With two cards both get it, and which one
+        carries the traffic is decided by their own metrics again: on the test
+        box that moved everything to the other uplink. Once a card is allowed
+        out, the penalty stays until the next test, up to five minutes, and
+        meanwhile a trusted node reads "routing through another uplink". Asking
+        now ends that at once. It changes no connection and no setting; it is
+        the test NetworkManager runs anyway, through a card that is allowed."""
+        was, self._uplink_open = self._uplink_open, bool(open_now)
+        if not (open_now and was is False):
+            return
+        log("nm: a network card is let out again — asked NetworkManager to re-test the Internet")
+        # it can take as long as NetworkManager's own test: never on the main loop
+        self.nm_check = threading.Thread(
+            target=run, args=(["nmcli", "networking", "connectivity", "check"],), daemon=True)
+        self.nm_check.start()
 
     def _apply_split(self, p, ev, entry):
         """The person's own VPN with "Only its networks": not a kill switch —
@@ -3663,6 +3715,9 @@ class KillSwitch:
                           "networks in GNOME Settings")
             else:
                 detail = f"only {vpn}'s networks through it ({nets}), the Internet direct"
+                if ev.exit_silent:
+                    detail += (f" — but {vpn} has no WireGuard session (its server is not "
+                               "answering), so its networks cannot be reached")
         self.status.update(armed=True, enforcing=enforcing, state=state, mode="split",
                            exit_iface=tun, vpn=vpn, dns_path=dns_path,
                            hardening=p["hardening"], node="", conflicts="", detail=detail)
@@ -3838,6 +3893,10 @@ class KillSwitch:
         else:
             state = "protected"
             detail = f"protected via {ev.exit_iface}"
+            if ev.exit_silent:
+                who = (pol.vpn if pol is not None else p["vpn"]) or ev.exit_iface
+                detail += (f" — but {who} has no WireGuard session (its server is not "
+                           "answering), so nothing gets through")
         if ev.conflicts and ev.complete:
             detail += f" — conflicting tunnel: {', '.join(ev.conflicts)}"
 
@@ -3919,7 +3978,9 @@ class KillSwitch:
         self._split_now = None          # nothing is routed or asked through it now
         self._split_route = ""
         self.watch = ("", False, "")
+        self.watch_exit = ("", False, "")
         self._status_disarmed()
+        self._uplink_opened(True)
 
     def _status_disarmed(self):
         # clear the whole picture, not just `armed` — leaving the last-applied
@@ -4206,20 +4267,22 @@ class Service:
         return True                           # keep the timer alive
 
     def _tunnel_changed(self):
-        """A network's tunnel beside a gateway: lookups follow its WireGuard
-        session (Situation._pick_dns_network), and a session starts or ends
-        without a link, address or route event. While there is none, nudge
-        it, so a path that works again is found within one tick."""
-        tun, silent, resolver = getattr(self.ks, "watch", ("", False, ""))
-        if not tun:
-            return False
-        now = Net.wg_silent(tun)
-        if now != silent:
-            log(f"reconcile: {tun} {'has no WireGuard session' if now else 'has a WireGuard session'}"
-                " — re-syncing")
-            return True
-        if now:
-            Net.nudge(tun, resolver)
+        """A WireGuard session starts or ends without a link, address or route
+        event. Two tunnels are watched for it: a network's tunnel beside a
+        gateway, whose lookups follow its session (Situation._pick_dns_network),
+        and a WireGuard exit, whose status says when it has none. While there
+        is none, nudge it, so a path that works again is found within one tick."""
+        for tun, silent, resolver in (getattr(self.ks, "watch", ("", False, "")),
+                                      getattr(self.ks, "watch_exit", ("", False, ""))):
+            if not tun:
+                continue
+            now = Net.wg_silent(tun)
+            if now != silent:
+                log(f"reconcile: {tun} {'has no WireGuard session' if now else 'has a WireGuard session'}"
+                    " — re-syncing")
+                return True
+            if now:
+                Net.nudge(tun, resolver)
         return False
 
     def _emit_changed(self):

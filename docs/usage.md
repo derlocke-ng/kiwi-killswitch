@@ -51,6 +51,7 @@ The line under **Kill Switch** in Quick Settings says what is enforced now:
 | Line | What it means |
 |---|---|
 | Protected, or the daemon's detail such as `protected via wg0` | Traffic leaves only through the protected connection, or through a trusted kiwi-node on its own network. |
+| protected via *wg0* — but *your connection* has no WireGuard session (its server is not answering), so nothing gets through | Nothing leaks, but nothing gets out either: the WireGuard connection is up and its server does not answer. NetworkManager still shows it as connected. Check the server, or the network you are on; on a computer with two network cards, see [Two network cards](limits.md#two-network-cards). The line goes back to the plain detail within about half a minute of the server answering again. |
 | Blocking everything | The kill switch is armed, but there is no permitted way out, for example because the VPN is down. Everything is blocked. |
 | NOT PROTECTED | The kill switch is armed, but no firewall is loaded, so traffic is not filtered. A notification says so and names `journalctl -u kiwi-killswitchd`. The daemon loads the rules again at its next check, at most 15 seconds later. |
 | DNS only — not protected | The mode is `node`: only DNS lookups are forced to a trusted kiwi-node, and the Internet is open ([Settings](settings.md#mode-and-trusted-node)). |

@@ -46,6 +46,37 @@ rules again, but there is no reason to open that gap.
 - The `node` mode, and a Kiwi network's `network` mode, are not leak
   protection, and the toggle and the app never show them as protected.
 - A Kiwi network has known gaps of its own: [Known gaps](network.md#known-gaps).
+- **A WireGuard connection's own state is not a kill switch question.** Its
+  interface stays up when its server stops answering. The status then says
+  "has no WireGuard session … so nothing gets through"; the kill switch keeps
+  blocking. For a connection without persistent keepalive it can tell only
+  when there has never been a session: such a connection is quiet whenever
+  there is nothing to send.
+
+## Two network cards
+
+NetworkManager tests each network card's Internet access every five minutes,
+with a request it sends out of that card. While the kill switch is armed it
+drops that request, because it would leave from your real address.
+NetworkManager then marks the card "limited" and adds 20000 to the metric of
+its default route.
+
+On a computer with one card this changes nothing. With two cards that both
+have a default route (Ethernet and Wi-Fi, a docking station, a phone shared
+over USB), both lose 20000, and their own metrics decide again which one
+carries traffic, including the VPN's own packets to its server. If that is
+the card you did not mean, and that network cannot reach the server (it
+blocks VPNs, needs a login page, or is a Kiwi gateway that sends its LAN's
+traffic into its own tunnel), the VPN has no session and the kill switch
+blocks everything. The status says so (see above).
+
+Give the card the VPN should use the lower route metric, for example
+`nmcli connection modify "<its connection>" ipv4.route-metric 50` and then
+reconnect it, or disconnect the other card while you rely on the kill switch.
+
+When the kill switch lets a card out again (disarmed, a trusted node, **Only
+its networks**, a Kiwi network's `network` mode), it asks NetworkManager to
+test again at once, so the penalty does not last until the next test.
 
 ## What it does not protect against
 
