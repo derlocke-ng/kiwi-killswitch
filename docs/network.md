@@ -40,7 +40,7 @@ by a rename, never edited in place. The kill switch only reads it.
 
 | field | what it means |
 |---|---|
-| `version` | The format. This kill switch reads version `1`. |
+| `version` | The format: `1`, described here, or `2` for a network with several masters ([A network with several masters](network-masters.md)). |
 | `network` | The network's short name, shown in Quick Settings, the app and the status. |
 | `vpn` | The network's own NetworkManager connection (WireGuard). It is the protected connection. |
 | `modes` | The network's modes it offers this computer, at least one: `full`, `network`, `off`. (`own` is never in the file: it is the person's.) |

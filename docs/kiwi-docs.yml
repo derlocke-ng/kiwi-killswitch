@@ -9,6 +9,7 @@ pages:
   - commands.md: Commands and status
   - settings.md: Settings
   - network.md: On a Kiwi network
+  - network-masters.md: A network with several masters
   - recovery.md: Recovery
   - security.md: Security
   - limits.md: Limits

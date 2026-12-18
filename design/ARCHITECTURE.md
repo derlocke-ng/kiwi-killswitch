@@ -316,6 +316,18 @@ Three independent sources, because each one misses something:
   ends without any link or route event, and the status says "no WireGuard
   session … nothing gets through" until one is back. While there is none it
   sends one lookup into the tunnel each tick, so WireGuard tries a handshake.
+- **a network with several masters** (version 2, docs/network-masters.md) —
+  `KillSwitch._v2_view` hands Situation a version-1-shaped policy for the
+  master in use (whose tunnel the kernel's default route uses, else `prefer`),
+  and `_v2_finish` adds the others: their tunnels to `ev.extra_exits`
+  (accepted like the exit, so the agent's switch between masters needs no
+  rule change), their endpoints, their domains to `ev.dns_extra` (Dns.apply
+  serves them on their own links, routing domains only). NetConn never
+  touches a version 2 file's connections: they are the agent's. A gateway
+  counts only with `verified` naming it, on the card it answers on, while
+  that card's NetworkManager activation is the recorded one; until then
+  `ev.check_holes` opens the gateway's `check` address:port for root on that
+  card (`Firewall._check_rules`, and the netdev layer for `paranoid`).
 - **the NetworkManager re-test** — `KillSwitch._uplink_opened`. Armed, the
   ruleset drops NetworkManager's per-card connectivity test (it would leave
   from the real address), so NetworkManager marks the card limited and adds
