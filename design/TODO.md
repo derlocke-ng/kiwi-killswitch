@@ -5,6 +5,25 @@ as the code.
 
 ## Done
 
+### 2026-12-18 — `--panic` when the configuration cannot be saved
+
+An outside code review (its F-20) found it, and it reproduced in the lab:
+`panic()` ignored `cfg.save()`'s result, started the daemon again and said
+"done — this machine is NOT protected" with exit 0, while that daemon read
+the old file and blocked everything. The review named locked networks; it
+was every armed computer, because `armed: true` stayed on the disk too.
+
+- `blocks_at_start()`: the boot unit's question, now shared. After saving,
+  `panic()` asks it of a fresh `Config()`. A failed save, a policy that
+  could not be set aside or a yes: rules down, daemon left stopped, the
+  reason and what a reboot will do, exit 1. A daemon that does not start
+  again is an error too, not "done".
+- Lab: `failclosed`, 8 checks, 6 of them failing on 0.4.1.
+- Dev VM, `/etc/kiwi-killswitch` mounted read-only, armed with the VPN down:
+  0.4.1 said "done", and 8 s later the table was back and the Internet
+  blocked; fixed, the network stayed open, exit 1, and `--panic` again with
+  the folder writable ended disarmed with the daemon running.
+
 ### 2026-12-18 — 0.4.1: a gateway record bound to NetworkManager's run
 
 kiwi-server's review of its agent side (its PR #915) found it: the

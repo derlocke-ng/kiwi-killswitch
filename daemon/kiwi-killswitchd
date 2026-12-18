@@ -4825,6 +4825,17 @@ class Service:
 
 
 # ---------------------------------------------------------------------------
+def blocks_at_start(cfg):
+    """Would a daemon starting with this configuration, or a boot, block?
+
+    A network's file may have changed while nothing was running. Either side
+    asking for protection is enough; neither can lift it. Raises when the
+    policy cannot be read: what that means is the caller's decision."""
+    pol, _err, digest = read_network(cfg)
+    return bool(cfg["armed"]) or network_mode_of(
+        pol, cfg["network_mode"], cfg["network_aside"], digest) not in ("", "off")
+
+
 def restore_only():
     """Pre-network boot path: block first, ask questions later.
 
@@ -4842,12 +4853,7 @@ def restore_only():
     cfg = Config()
     armed = cfg["armed"]
     try:
-        # A network's file may have changed while the machine was off. Either
-        # side asking for protection is enough to block; neither can lift it.
-        pol, _err, digest = read_network(cfg)
-        if network_mode_of(pol, cfg["network_mode"], cfg["network_aside"],
-                           digest) not in ("", "off"):
-            armed = True
+        armed = blocks_at_start(cfg)
     except Exception as e:  # noqa: BLE001
         log(f"boot: network policy unreadable ({e}) — going by the saved state")
     if not armed:
@@ -4881,6 +4887,12 @@ def panic():
     lockout. So the policy in force is set aside, by its hash, until the
     network sends a different one (or the person picks a mode). The network's
     file itself is not touched: it is not ours.
+
+    The daemon is started again only when what is on the disk keeps it
+    disarmed. If that could not be saved (a full or read-only disk), a daemon
+    started now would read the old file and block again at once, so it stays
+    stopped, the rules stay gone, and the exit status is 1: the way out holds
+    until a reboot, and the person is told so instead of "done".
     """
     log("PANIC: removing all kill switch state")
     run(["systemctl", "stop", "kiwi-killswitchd.service"], timeout=60)
@@ -4901,9 +4913,25 @@ def panic():
         log(f"panic: network policy unreadable (continuing): {e}")
     cfg["armed"] = False
     cfg.unreadable = False
-    cfg.save()
+    why = "" if cfg.save() else cfg.unsaved
     nft_drop_tables()
-    run(["systemctl", "start", "kiwi-killswitchd.service"], timeout=60)
+    if not why:
+        # ask the disk, not our memory: it is what the daemon will read
+        try:
+            if blocks_at_start(Config()):
+                why = "the saved settings still ask for protection"
+        except Exception as e:  # noqa: BLE001 — unknown is not a yes
+            why = f"the saved settings cannot be checked ({e})"
+    if why:
+        log(f"PANIC: the rules are gone and this machine is NOT protected, but {why}. "
+            "The daemon stays stopped, because it would block again at once, and so will "
+            f"a reboot. Make {STATE_DIR} writable, then run --panic again")
+        return 1
+    r = run(["systemctl", "start", "kiwi-killswitchd.service"], timeout=60)
+    if r.returncode != 0:
+        log("PANIC: the rules are gone and this machine is NOT protected, but the daemon did "
+            f"not start again — {r.stderr.strip() or 'see systemctl status kiwi-killswitchd'}")
+        return 1
     log("PANIC: done — this machine is NOT protected")
     return 0
 

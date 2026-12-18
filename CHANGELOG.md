@@ -3,6 +3,21 @@
 Releases of kiwi-killswitch. The newest is on top; its heading is the
 version in kiwi.manifest.
 
+## 0.4.2 — 2026-12-18
+
+- **The emergency way out no longer locks you out again.** When the kill
+  switch could not save its settings, for example on a full or read-only
+  disk, `--panic` removed the rules, said "done — this machine is NOT
+  protected" and started the daemon again, which read the old settings and
+  blocked everything within seconds. It now checks what is on the disk
+  first. If a restart would block, the network stays open, the daemon stays
+  stopped, and the command says why and ends with exit status 1. A reboot
+  still blocks until the settings can be saved: make
+  `/etc/kiwi-killswitch` writable and run `--panic` again. See
+  [Recovery](docs/recovery.md#when-the-daemon-does-not-answer).
+- `--panic` also says so, instead of "done", when the daemon does not start
+  again.
+
 ## 0.4.1 — 2026-12-18
 
 - **A gateway's check no longer survives a reboot.** NetworkManager numbers

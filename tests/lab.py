@@ -2339,6 +2339,7 @@ def t_failclosed():
     check("saving never raises, even with nowhere to write",
           _save_to_nowhere() is False)
     _t_save_failures()
+    _t_panic_unsaved()
 
     ksd.nft_drop_tables()
     cfg, ks = fresh()
@@ -2351,6 +2352,102 @@ def t_failclosed():
     check("a /run that cannot be written still gets a ruleset loaded (it used to be none)",
           ks.status["enforcing"] and "policy drop" in chain("output"), str(ks.status))
     ks.disarm()
+
+
+def _t_panic_unsaved():
+    """--panic while the configuration cannot be saved: it used to start the
+    daemon again anyway, which read the old file and blocked everything within
+    a second — after "done — this machine is NOT protected" and exit 0."""
+    start = ["systemctl", "start", "kiwi-killswitchd.service"]
+    real_replace, real_run = os.replace, ksd.run
+
+    def broken(src, dst, *a, **kw):
+        if dst == ksd.CONFIG_JSON:
+            raise OSError(30, "Read-only file system")
+        return real_replace(src, dst, *a, **kw)
+
+    def restarted():
+        """What a daemon started now does: read the disk and follow it."""
+        cfg = ksd.Config()
+        ks = ksd.KillSwitch(cfg, None)
+        ks._notify = lambda: None
+        ks.load_policy()
+        if ks.policy is not None:
+            ks.follow_policy()
+        else:
+            ks.restore()
+        return cfg["armed"] or "kiwi_ks" in tables()
+
+    for name in ("a locked network", "your own VPN, no network"):
+        ksd.nft_drop_tables()
+        net_world()
+        cfg, ks = fresh(vpn="other-vpn")
+        if "locked" in name:
+            net_file(locked=True)
+            ks.load_policy()
+            ks.follow_policy()
+        else:
+            ks.arm()
+        blocked = cfg["armed"] and "kiwi_ks" in tables()
+        FAKE["calls"].clear()
+        LOG.clear()
+        os.replace = broken
+        try:
+            rc = ksd.panic()
+        finally:
+            os.replace = real_replace
+        check(f"panic, {name}, nothing can be saved: the rules are gone and stay gone",
+              blocked and "kiwi_ks" not in tables() and start not in FAKE["calls"],
+              str(FAKE["calls"]))
+        check("...it does not say it is done: an error, the reason, and what a reboot will do",
+              rc == 1 and not any("PANIC: done" in ln for ln in LOG)
+              and any("Read-only" in ln and "reboot" in ln and "--panic again" in ln for ln in LOG),
+              f"rc={rc} {LOG[-2:]}")
+        FAKE["calls"].clear()
+        LOG.clear()
+        rc = ksd.panic()
+        check("...with writes back, the same command finishes, and a restart stays disarmed",
+              rc == 0 and start in FAKE["calls"] and any("PANIC: done" in ln for ln in LOG)
+              and not restarted(), f"rc={rc} {LOG[-2:]}")
+        net_gone()
+
+    # saved, but the disk still says block: whatever the reason, ask the disk
+    ksd.nft_drop_tables()
+    net_world()
+    cfg, ks = fresh()
+    net_file(locked=True)
+    ks.load_policy()
+    ks.follow_policy()
+    real_read, seen = ksd.read_network, []
+
+    def flaky(c):
+        seen.append(1)
+        if len(seen) == 1:
+            raise RuntimeError("unreadable just now")
+        return real_read(c)
+
+    FAKE["calls"].clear()
+    ksd.read_network = flaky
+    try:
+        rc = ksd.panic()
+    finally:
+        ksd.read_network = real_read
+    check("panic that could not set the network's policy aside: not started into it either",
+          rc == 1 and start not in FAKE["calls"] and "kiwi_ks" not in tables(), f"rc={rc}")
+    net_gone()
+
+    cfg, ks = fresh(vpn="other-vpn")
+    ks.arm()
+    LOG.clear()
+    ksd.run = lambda cmd, **kw: (subprocess.CompletedProcess(cmd, 1, "", "unit failed")
+                                 if cmd == start else real_run(cmd, **kw))
+    try:
+        rc = ksd.panic()
+    finally:
+        ksd.run = real_run
+    check("panic whose daemon does not start again says that, not 'done'",
+          rc == 1 and "kiwi_ks" not in tables() and not any("PANIC: done" in ln for ln in LOG)
+          and any("unit failed" in ln for ln in LOG), f"rc={rc} {LOG[-2:]}")
 
 
 def _t_save_failures():
