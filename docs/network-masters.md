@@ -85,7 +85,14 @@ them. For the agent there are two more fields:
   switches, traffic goes through whichever the kernel picks; both are
   allowed, so nothing is blocked and nothing leaks.
 - A master with no `domains` gets no names of its own: only the master in
-  use gets names. Every master may have none.
+  use gets names. Every master may have none. The kill switch then takes the
+  search and routing domains NetworkManager set off that master's connection,
+  for as long as it decides where names go, so a master that cannot be
+  reached does not take any names with it.
+- Domains that several masters share cannot be in `domains`. Set them on the
+  masters' connections instead (`ipv4.dns-search`). The kill switch reads
+  them from the master in use and sends those names to its resolvers, even
+  when the LAN hands out the same domain.
 - If no master is the default route, `full` blocks everything except the
   masters' own ranges, which still go through their connections, as version 1
   does while the network's connection does not carry everything yet.

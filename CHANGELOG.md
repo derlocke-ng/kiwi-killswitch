@@ -3,6 +3,21 @@
 Releases of kiwi-killswitch. The newest is on top; its heading is the
 version in kiwi.manifest.
 
+## 0.4.3 — 2026-12-19
+
+- **On a network with several masters, names no longer go to a master that
+  cannot be reached.** The masters' connections usually have the same search
+  domains. The kill switch left them on the connection that was not in use,
+  and lookups for the network's own names went there alone: with that master
+  away, none was found. Now only the master in use gets names, together with
+  the domains its own connection sets, and another master gets just the
+  `domains` the network file gives it. See
+  [A network with several masters](docs/network-masters.md).
+- **A connection gets its own search domains back.** After the kill switch
+  was turned off, a connection with search domains of its own
+  (`ipv4.dns-search`) stayed without them until NetworkManager next updated
+  its name servers.
+
 ## 0.4.2 — 2026-12-18
 
 - **The emergency way out no longer locks you out again.** When the kill

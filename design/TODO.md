@@ -5,6 +5,32 @@ as the code.
 
 ## Done
 
+### 2026-12-19 — version 2: names went to a master that was away
+
+kiwi-server measured it on a test desktop with 0.4.2: its agent writes no
+`domains` (the masters share them, and a domain belongs to one master in the
+file) and sets `~.,~internal,~home` on every master's connection. The exit's
+link got `~.` only, the other master's link kept NetworkManager's list, and
+resolved prefers the most specific domain: every internal name went to the
+other master alone. With it unreachable, none was found.
+
+- `Eval.dns_masters`: a master's link that is not served gets no domains
+  (`resolvectl domain <link> ""`), is recorded in `dns_served` and handed
+  back like the rest. `Dns.intact` watches those links too.
+- `Eval.dns_own`: the exit also gets the domains its own connection sets
+  (`Net.split_domains`), minus those the file gives another master.
+- Found on the way: `Net.device_domains` read only IP4.DOMAIN (handed out by
+  DHCP or a VPN), not IP4.SEARCHES (the connection's `dns-search`), so a link
+  that was handed back lost its own domains until NetworkManager pushed
+  again. Both now, in NetworkManager's order (measured: SEARCHES replace
+  DOMAIN). Only `clear()` gives them back; a link replaced while names are
+  still steered gets its servers only, or a VPN's own `~.` would be beside
+  ours.
+- Lab: new group `netv2dns` (15 checks, 11 failing on 0.4.2), `churn` +2.
+  946 → 963.
+- Dev VM, `tests/hw-masters.sh` with a new phase: 0.4.2 fails 4 of its
+  checks, among them the lookup itself; fixed, all pass.
+
 ### 2026-12-18 — `--panic` when the configuration cannot be saved
 
 An outside code review (its F-20) found it, and it reproduced in the lab:

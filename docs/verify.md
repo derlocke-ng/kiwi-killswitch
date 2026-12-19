@@ -440,7 +440,11 @@ current uplink, and plays the network's agent:
    rule is unchanged, names follow, and an outgoing capture on every network
    card finds nothing but the masters' own packets and what you allow
    (SSH, your management and always-allowed networks).
-3. No master is the default route. The LAN's gateway is not trusted on its
+3. The file gives no master any domains, both connections have the same
+   search domain, and the master that is not in use loses its server. A name
+   in that domain still resolves, the other connection has no domains, and
+   gets its own back when the kill switch is turned off.
+4. No master is the default route. The LAN's gateway is not trusted on its
    address and MAC alone; only the agent's check is open. With the agent's
    record for this card and activation it stands in. The card is then
    re-activated (unless the SSH session runs over it), and the trust ends at

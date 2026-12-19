@@ -2008,14 +2008,18 @@ class Net:
 
     @staticmethod
     def device_domains(dev):
-        out = []
-        for ln in run(["nmcli", "-t", "-f", "IP4.DOMAIN,IP6.DOMAIN", "device",
-                       "show", dev]).stdout.splitlines():
-            _, _, val = ln.partition(":")
-            val = val.strip()
-            if val:
-                out.append(val)
-        return out
+        """The search and routing domains NetworkManager gives resolved for this
+        device: the connection's own (`dns-search`, shown as SEARCHES), and only
+        without any, those the network handed out (DOMAIN) — its own order."""
+        got = {"SEARCHES": [], "DOMAIN": []}
+        for ln in run(["nmcli", "-t", "-f",
+                       "IP4.SEARCHES,IP6.SEARCHES,IP4.DOMAIN,IP6.DOMAIN",
+                       "device", "show", dev]).stdout.splitlines():
+            key, _, val = ln.partition(":")
+            kind = key.partition(".")[2].partition("[")[0]
+            if kind in got and val.strip():
+                got[kind].append(val.strip())
+        return list(dict.fromkeys(got["SEARCHES"] or got["DOMAIN"]))
 
     _LIFETIME = re.compile(r"\s+(?:valid_lft|preferred_lft)\s+\S+")
 
@@ -2143,10 +2147,14 @@ class Eval:
         self.exit_silent = False
         # A version 2 network (KillSwitch._v2_view): the other masters' tunnels,
         # accepted like the exit; their own domains for their own resolvers
-        # [(link, servers, domains)]; where its agent checks a gateway it has
-        # not verified yet [(device, address, port)], root only
+        # [(link, servers, domains)]; every master's link, which gets no names
+        # but those; the domains the connection in use sets itself; where its
+        # agent checks a gateway it has not verified yet [(device, address,
+        # port)], root only
         self.extra_exits = []
         self.dns_extra = []
+        self.dns_masters = []
+        self.dns_own = []
         self.check_holes = []
 
 
@@ -2901,6 +2909,7 @@ class Dns:
     def __init__(self, cfg):
         self.cfg = cfg
         self._applied = None        # what resolved was last pointed at
+        self._others = {}           # a network's other masters: {link: its domains}
 
     @property
     def touched(self):
@@ -2931,7 +2940,9 @@ class Dns:
         tunnel, and the uplink kept the resolver and `~.`, so names went
         both ways. Records from before this list existed (or from another
         run) are recognised by the `~.` on a link we touched, once. `keep` is
-        the link (or the links) served now."""
+        the link (or the links) served now. The others get their domains back
+        only in clear(): until then their lookups are dropped, and a VPN's own
+        list often has `~.` too."""
         keep = {keep} if isinstance(keep, str) else set(keep)
         if self._applied is None:
             for other in self.touched:
@@ -2939,7 +2950,7 @@ class Dns:
                         run(["resolvectl", "domain", other]).stdout.partition(":")[2].split():
                     self.served.append(other)
         for other in [o for o in self.served if o not in keep]:
-            self._restore(other)
+            self._restore(other, domains=False)
             self.served.remove(other)
             self.cfg.save()
 
@@ -2963,18 +2974,29 @@ class Dns:
             return
         link = ev.dns_link
         servers = [r for r in dict.fromkeys(ev.resolvers or [ev.resolver]) if is_literal_ip(r)]
-        doms = ["~."] + [d for d in str(p["dns_search"]).split()
-                         if d == "~." or _HOST_RE.match(d.lstrip("~"))]
+        # A version 2 network's masters can share a domain, which its file
+        # cannot say (a domain belongs to one master there). The connection in
+        # use says it itself; without it, a LAN that hands out the same domain
+        # would get those names, and they would be dropped.
+        doms = list(dict.fromkeys(
+            ["~."] + [d for d in str(p["dns_search"]).split()
+                      if d == "~." or _HOST_RE.match(d.lstrip("~"))]
+            + ["~" + d for d in getattr(ev, "dns_own", None) or [] if _HOST_RE.match(d)]))
         dot = truthy(p["dns_dot"])
-        # A link with nothing to serve is not kept: it may be the one that had
-        # `~.` a moment ago, before the agent switched masters, and must be
-        # handed back like any other.
         extra = [(lk, rs, ds) for lk, rs, ds in (
                     (lk, [r for r in dict.fromkeys(rs) if is_literal_ip(r)],
                      ["~" + d for d in ds if _HOST_RE.match(d)])
                     for lk, rs, ds in (getattr(ev, "dns_extra", None) or []))
                  if lk != link and valid_iface(lk) and rs and ds]
-        self._unserve_others({link} | {lk for lk, _, _ in extra})
+        # Any other master's link gets no names at all. Its connection usually
+        # has the same domains as the one in use, and resolved prefers the most
+        # specific: with `~internal` left there and only `~.` here, every
+        # internal name went to that master alone — to nobody, when it was away.
+        others = {lk: ds for lk, _rs, ds in extra}
+        quiet = [lk for lk in dict.fromkeys(getattr(ev, "dns_masters", None) or [])
+                 if lk != link and lk not in others and valid_iface(lk)]
+        others.update({lk: [] for lk in quiet})
+        self._unserve_others({link} | set(others))
         for other in self._links():
             if other == link:
                 continue
@@ -2998,6 +3020,10 @@ class Dns:
             run(["resolvectl", "default-route", lk, "no"])
             run(["resolvectl", "dnsovertls", lk, "no"])
             self._serve(lk)
+        for lk in quiet:
+            run(["resolvectl", "domain", lk, ""])
+            self._serve(lk)         # changed by us, so handed back like the rest
+        self._others = others
         # The cache is another matter: flushing it throws away every answer
         # the machine has. Only when the path actually changed.
         want = (link, tuple(servers), tuple(doms), dot,
@@ -3027,6 +3053,7 @@ class Dns:
         run(["resolvectl", "default-route", link, "no"])
         run(["resolvectl", "dnsovertls", link, "no"])
         self._serve(link)
+        self._others = {}
         want = (link, tuple(servers), tuple(doms), False)
         if want != self._applied:
             self._applied = want
@@ -3034,7 +3061,7 @@ class Dns:
             log(f"dns: only {' '.join(doms)} via {' '.join(servers)} on {link}")
 
     @staticmethod
-    def _restore(link):
+    def _restore(link, domains=True):
         run(["resolvectl", "revert", link])
         # `resolvectl revert` is not the clean undo it looks like: it drops
         # NetworkManager's OWN servers along with ours, and NM never
@@ -3047,9 +3074,9 @@ class Dns:
         servers = Net.device_dns(link)
         if servers:
             run(["resolvectl", "dns", link] + servers)
-        domains = Net.device_domains(link)
-        if domains:
-            run(["resolvectl", "domain", link] + domains)
+        doms = Net.device_domains(link) if domains else []
+        if doms:
+            run(["resolvectl", "domain", link] + doms)
 
     def intact(self):
         """Is resolved still steered the way apply() left it?
@@ -3060,15 +3087,23 @@ class Dns:
         away. Seen on the test box: right after the network's connection was
         re-activated, its link had lost `~.`. Lookups fail closed meanwhile
         (the backstop drops every other resolver), but they fail. The
-        reconcile tick asks this, one resolvectl call, and re-asserts."""
+        reconcile tick asks this, one resolvectl call, and re-asserts. One more
+        for each other master of a version 2 network: domains that came back
+        on its link take names away from the one in use."""
         if not self._applied or not self._applied[2]:
             return True
+
+        def shown(link):
+            return [d.lower().rstrip(".") for d in
+                    run(["resolvectl", "domain", link]).stdout.partition(":")[2].split()]
         link, domains = self._applied[0], self._applied[2]
-        shown = run(["resolvectl", "domain", link]).stdout.partition(":")[2].split()
-        return domains[0] in shown
+        return (domains[0].lower().rstrip(".") in shown(link)
+                and all(set(shown(lk)) == {d.lower().rstrip(".") for d in ds}
+                        for lk, ds in self._others.items()))
 
     def clear(self):
         self._applied = None
+        self._others = {}
         if not self.touched:
             return
         for link in sorted(self.touched):
@@ -4010,6 +4045,10 @@ class KillSwitch:
         (for their handshakes), their domains (for their own resolvers). They
         are the network's, not conflicting tunnels."""
         eps = list(ev.endpoints)
+        act = v2["active"]
+        ev.dns_masters = [f[1] for f in [act] + v2["others"] if f[1]]
+        given = {d for f in v2["others"] for d in f[0]["domains"]}
+        ev.dns_own = [d for d in Net.split_domains(act[0]["vpn"]) if d not in given]
         for m, iface, raw in v2["others"]:
             for host, proto, port in raw:
                 if not is_literal_ip(host):
@@ -4025,7 +4064,6 @@ class KillSwitch:
         vpns = {m["vpn"] for m in self.policy.masters}
         ev.conflicts = [c for c in ev.conflicts if c not in vpns]
         ev.check_holes = v2["holes"]
-        act = v2["active"]
         self._v2_active = act[0]["vpn"]
         by_if = {f[1]: f[0]["name"] for f in [act] + v2["others"] if f[1]}
         self._v2_gateway = v2["why"]
