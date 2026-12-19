@@ -53,9 +53,10 @@ mesh_of() {      # a /16 around the connection's address
     python3 -c 'import ipaddress,sys; print(ipaddress.ip_network(sys.argv[1].split("/")[0] + "/16", strict=False))' \
         "$(nmcli -g ipv4.addresses connection show id "$1" | cut -d, -f1 | tr -d ' ')"
 }
-policy() {       # policy [verified-json]: the version 2 file, written as the agent does
+policy() {       # policy [verified-json]: the version 2 file, written as the agent does;
+                 # with doms="" no master has `domains`
     MESH_A=$mesh_a MESH_B=$mesh_b DNS_A=$dns_a DNS_B=$dns_b GW=$gw MAC=$mac VER="${1:-}" \
-    A=$A B=$B python3 - > "$work/p.json" <<'EOF'
+    A=$A B=$B DOMS=${doms-yes} python3 - > "$work/p.json" <<'EOF'
 import json, os
 e = os.environ
 d = {"version": 2, "network": "hwv2", "modes": ["full", "network", "off"], "default": "full",
@@ -63,9 +64,9 @@ d = {"version": 2, "network": "hwv2", "modes": ["full", "network", "off"], "defa
      "gateways": [{"name": "lan gateway", "ip": e["GW"], "macs": [e["MAC"].lower()],
                    "check": [e["GW"] + ":443"]}],
      "masters": [{"name": "a", "vpn": e["A"], "mesh": [e["MESH_A"]], "dns": [e["DNS_A"]],
-                  "domains": ["a.hwtest"]},
+                  "domains": e["DOMS"].split() and ["a.hwtest"]},
                  {"name": "b", "vpn": e["B"], "mesh": [e["MESH_B"]], "dns": [e["DNS_B"]],
-                  "domains": ["b.hwtest"]}]}
+                  "domains": e["DOMS"].split() and ["b.hwtest"]}]}
 if e["VER"]:
     d["verified"] = json.loads(e["VER"])
 print(json.dumps(d, indent=1))
@@ -210,6 +211,35 @@ for f in "$work"/*.pcap; do
     (( n )) && tcpdump -nr "$f" 2>/dev/null | head -3 | sed "s|^|   $(basename "$f" .pcap): |"
 done
 check "nothing left any network card during the switch but the masters' own packets (and what you allow: SSH, management)" test "$leaked" -eq 0
+
+say "no domains in the file, both connections name the same ones, and a is away"
+# as kiwi-server's agent writes it. example.com stands for the network's
+# internal domain: b's resolver knows it, and a, with no server, answers nothing
+shared="~.,~example.com"
+nmcli connection modify id "$A" ipv4.dns-search "$shared" >/dev/null
+nmcli connection modify id "$B" ipv4.dns-search "$shared" >/dev/null
+doms="" policy
+check "the daemon took the file without domains" wait_for 15 not has_domain "$B" b.hwtest
+sleep 3                                         # NetworkManager's view comes last
+shape "$B" "$A" "$mesh_a"
+check "protected via $B" wait_is network_exit b 30
+# away: a key its server does not know (a wrong endpoint does not last, the
+# server's next packet sets it right again)
+wg genkey | wg set "$A" private-key /dev/stdin
+echo "   $(resolvectl domain "$A" | tr -s ' '); $(resolvectl domain "$B" | tr -s ' ')"
+check "$A has no domains at all, $B has ~. and the shared one" \
+      wait_for 20 bash -c "[ -z \"\$(resolvectl domain $A | cut -d: -f2- | tr -d ' ')\" ] && resolvectl domain $B | grep -q '~\.' && resolvectl domain $B | grep -q '~example.com'"
+check "...a name in the shared domain resolves with a away" resolves
+resolvectl domain "$A" "~." "~example.com"      # as when NetworkManager pushes its own view
+check "...domains that come back on $A are taken off again within a tick" \
+      wait_for 25 bash -c "[ -z \"\$(resolvectl domain $A | cut -d: -f2- | tr -d ' ')\" ]"
+"$CLI" mode off >/dev/null 2>&1; sleep 3
+check "switched off: $A has its own domains back" \
+      wait_for 10 bash -c "resolvectl domain $A | grep -q '~example.com'"
+"$CLI" mode full >/dev/null 2>&1
+check "full again: protected via $B" wait_is network_exit b 30
+nmcli -w 20 connection up id "$A" >/dev/null 2>&1      # with its own key again
+policy
 
 say "home: no master is the default route, the LAN gateway is not checked yet"
 nmcli connection modify id "$B" ipv4.never-default yes ipv4.routes "$mesh_b" >/dev/null

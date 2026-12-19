@@ -861,6 +861,125 @@ def t_netv2():
         peer.close()
 
 
+def t_netv2dns():
+    """Masters without `domains`, as kiwi-server's agent writes them: both
+    connections name the network's domains themselves. Measured on a test
+    desktop: with the second master away, no internal name was found."""
+    search = "ipv4.dns-search,ipv6.dns-search,IP4.DOMAIN,IP6.DOMAIN"
+    live = "IP4.SEARCHES,IP6.SEARCHES,IP4.DOMAIN,IP6.DOMAIN"
+    pushed = ["~.", "~internal", "~home"]       # what NetworkManager gives each link
+
+    def world():
+        v2_world()
+        for c in ("kiwi-a", "kiwi-b"):
+            FAKE["show"][(search, c)] = "ipv4.dns-search:~.,~internal,~home\nipv6.dns-search:"
+            FAKE["show"][(live, c)] = "\n".join(
+                f"IP4.SEARCHES[{i}]:{d}" for i, d in enumerate(pushed, 1)) + \
+                "\nIP4.DOMAIN[1]:fromdhcp.test"
+            FAKE["show"][("IP4.DNS,IP6.DNS", c)] = \
+                "IP4.DNS[1]:" + {"kiwi-a": "10.99.0.1", "kiwi-b": "10.98.0.1"}[c]
+            RESOLVED[c] = list(pushed)
+
+    def names(c):
+        return [d for d in RESOLVED.get(c, []) if d]
+
+    A, B = (dict(m, domains=[]) for m in POLICY2["masters"])
+    peer = Peer()
+    try:
+        real = lan(peer)
+        gws = [dict(POLICY2["gateways"][0], macs=[real])]
+        world()
+        v2_route("kiwi-a")
+        cfg, ks = fresh()
+        net_file(d=dict(POLICY2, masters=[A, B], gateways=gws))
+        ks.load_policy()
+        ks.follow_policy()
+        check("two masters without `domains`: protected via a", ks.status["state"] == "protected"
+              and ks.status["network_exit"] == "a", str(ks.status))
+        check("...b's link gets no names at all: an internal name does not go to b alone",
+              names("kiwi-b") == [], str(RESOLVED))
+        check("...a's link gets every name, and the domains its connection sets itself, so a "
+              "LAN that hands out the same domain does not take them",
+              names("kiwi-a") == ["~.", "~internal", "~home"], str(RESOLVED))
+        check("...b's link is on the list of those to hand back", "kiwi-b" in ks.dns.served,
+              str(ks.dns.served))
+
+        svc = ksd.Service.__new__(ksd.Service)
+        svc.cfg, svc.ks, svc.conn = cfg, ks, None
+        svc._fp, svc._last_sync = Net.fingerprint(), time.monotonic()
+        FAKE["calls"].clear()
+        svc._reconcile()
+        check("an intact state changes nothing on the next tick",
+              not [c for c in FAKE["calls"] if c[0] == "resolvectl" and len(c) > 3], str(FAKE["calls"]))
+        check("...and reverts no link", not any(c[:2] == ["resolvectl", "revert"] for c in FAKE["calls"]))
+        RESOLVED["kiwi-b"] = list(pushed)
+        svc._reconcile()
+        check("NetworkManager giving b its domains back is noticed on the next tick and undone",
+              names("kiwi-b") == [], str(RESOLVED))
+        FAKE["calls"].clear()
+        ks.sync()
+        check("...a sync in between never hands b's link back for a moment",
+              not resolvectl("revert", "kiwi-b"), str(FAKE["calls"]))
+
+        v2_route("kiwi-b")
+        ks.sync()
+        check("the agent switches to b: every name to b, none to a",
+              ks.status["network_exit"] == "b" and names("kiwi-a") == []
+              and names("kiwi-b") == ["~.", "~internal", "~home"]
+              and resolvectl("dns", "kiwi-b", "10.98.0.1"), str(RESOLVED))
+
+        net_file(d=dict(POLICY2, masters=[dict(A, domains=["home"]), B], gateways=gws))
+        ks.load_policy()
+        ks.sync()
+        check("the file gives `home` to a: it goes to a alone, though b's connection names it too",
+              names("kiwi-a") == ["~home"] and names("kiwi-b") == ["~.", "~internal"], str(RESOLVED))
+        svc._fp, svc._last_sync = Net.fingerprint(), time.monotonic()
+        RESOLVED["kiwi-a"] = list(pushed)
+        svc._reconcile()
+        check("...and NetworkManager pushing a's own list over it is undone too",
+              names("kiwi-a") == ["~home"], str(RESOLVED))
+
+        net_file(d=dict(POLICY2, masters=[A, B], gateways=gws))
+        ks.load_policy()
+        ks.request_mode("network")
+        check("network mode: the same, one link for every name",
+              ks.status["state"] == "dns-only" and names("kiwi-a") == []
+              and names("kiwi-b") == ["~.", "~internal", "~home"], str(RESOLVED))
+        ks.request_mode("full")
+
+        v2_route("")
+        FAKE["show"][("GENERAL.CON-PATH", "lan0")] = f"GENERAL.CON-PATH:{ACTIVE7}"
+        FAKE["nm_invocation"] = NM_RUN
+        FAKE["wg"]["kiwi-a"] = [("KA=", "0", "25")]
+        net_file(d=dict(POLICY2, masters=[A, B], gateways=gws, verified={
+            "gateway": "home gateway", "device": "lan0", "activation": ACTIVE7,
+            "nm_invocation": NM_RUN}))
+        ks.load_policy()
+        ks.sync()
+        check("at home, the masters have no session: names go through the gateway, no link of "
+              "a master takes any",
+              ks.status["state"] == "trusted-node" and names("kiwi-a") == []
+              and names("kiwi-b") == [] and names("lan0") == ["~.", "~internal", "~home"],
+              f"{ks.status} {RESOLVED}")
+        del FAKE["wg"]["kiwi-a"]
+
+        net_gone()
+        ks.load_policy()
+        ks.follow_policy()
+        ks.disarm()
+        check("disarmed: both links have NetworkManager's domains again — the connection's own, "
+              "not the network's",
+              names("kiwi-a") == pushed and names("kiwi-b") == pushed
+              and not ks.dns.served and not ks.dns.touched, str(RESOLVED))
+        FAKE["show"][(live, "lan0")] = "IP4.DOMAIN[1]:fritz.box"
+        check("a link without its own domains: what the network handed out",
+              Net.device_domains("lan0") == ["fritz.box"], str(Net.device_domains("lan0")))
+    finally:
+        for name in ("kiwi-a", "kiwi-b"):
+            sh("ip", "link", "del", name)
+        peer.close()
+
+
 def t_netgateway():
     peer = Peer()
     try:
@@ -3109,6 +3228,15 @@ def t_churn():
     ev.resolver = "10.8.0.53"
     ks.dns.apply(ev, cfg.settings())
     check("...and again when the resolver actually changes", flushes() == 2)
+    live = ("IP4.SEARCHES,IP6.SEARCHES,IP4.DOMAIN,IP6.DOMAIN", "wg9")
+    FAKE["show"][live] = "IP4.SEARCHES[1]:~.\nIP4.SEARCHES[2]:~corp"
+    ks.dns.apply(mkev(exit="nic0", resolver="192.168.60.1", dns_link="nic0"), cfg.settings())
+    check("names move to another link: the old tunnel does not get its own `~.` back meanwhile",
+          not RESOLVED.get("wg9") and RESOLVED.get("nic0") == ["~."], str(RESOLVED))
+    ks.dns.clear()
+    check("...only once nothing is steered any more", RESOLVED.get("wg9") == ["~.", "~corp"],
+          str(RESOLVED))
+    del FAKE["show"][live]
 
     # the resolver TTL
     cfg, ks = fresh()
@@ -3295,7 +3423,8 @@ GROUPS = {"validate": t_validate, "rulesets": t_rulesets, "failclosed": t_failcl
           "arp": t_arp, "classify": t_classify, "nm": t_nm, "fwd": t_fwd, "churn": t_churn,
           "monitor": t_monitor, "dbus": t_dbus, "install": t_install, "hotspot": t_hotspot,
           "netfile": t_netfile, "netabsent": t_netabsent, "netfull": t_netfull,
-          "netgateway": t_netgateway, "netv2": t_netv2, "netnetwork": t_netnetwork, "netoff": t_netoff, "netbad": t_netbad, "netlocked": t_netlocked,
+          "netgateway": t_netgateway, "netv2": t_netv2, "netv2dns": t_netv2dns,
+          "netnetwork": t_netnetwork, "netoff": t_netoff, "netbad": t_netbad, "netlocked": t_netlocked,
           "netown": t_netown, "netsettings": t_netsettings, "ownsplit": t_ownsplit,
           "netfallback": t_netfallback, "netdbus": t_netdbus, "ext": t_ext}
 
