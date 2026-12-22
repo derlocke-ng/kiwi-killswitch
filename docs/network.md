@@ -192,7 +192,8 @@ They cannot turn the kill switch off or use their own VPN.
 
 The pick stays through restarts and new files, also when `default` changes.
 When the network takes the choice back, the computer uses `default` again at
-once. In `full` mode the network's gateways still stand in for the VPN on
+once. The pick is not forgotten: if the network allows the choice again later,
+the computer returns to it. In `full` mode the network's gateways still stand in for the VPN on
 their LAN. Leave `gateways` empty only if every computer must always leave
 through the master.
 

@@ -2182,6 +2182,10 @@ def t_netchoice():
     ks.follow_policy()
     check("the network takes the choice back: its default at once, and no more picking", ks.network_mode() == "network"
           and "set by your network" in ask("full") and ks.status["network_choice"] is False, ask("full"))
+    net_file(d=dict(base, default="network"))
+    ks.load_policy()
+    ks.follow_policy()
+    check("the choice is allowed again: the person's last pick is back, not the default", ks.network_mode() == "full")
     net_file(d=dict(base, modes=["full"]))
     ks.load_policy()
     ks.follow_policy()
