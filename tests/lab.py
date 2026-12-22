@@ -2070,6 +2070,39 @@ def t_netlocked():
     ks3.follow_policy()
     check("unlocked: the same pick is allowed", not raised(ks3.request_mode, "network")
           and ks3.network_mode() == "network")
+    # the default is where a computer starts; a pick is the person's
+    net_file(locked=False, modes=["full", "network"], default="full", dns=["10.99.0.54"])
+    ks3.load_policy()
+    ks3.follow_policy()
+    ks4 = ksd.KillSwitch(ksd.Config(), None)
+    ks4.load_policy()
+    check("...and stays through new settings from the network and a restart",
+          ks3.network_mode() == "network" and ks4.network_mode() == "network"
+          and ks3.status["network_default"] == "full", str(ks3.status))
+
+    # locked to split: the network through the VPN, the Internet direct
+    ksd.nft_drop_tables()
+    net_world()
+    cfg, ks = on_network(locked=True, modes=["network"], default="network")
+    svc.cfg, svc.ks = cfg, ks
+    st, out = ks.status, chain("output")
+    check("locked to network: in it, and not shown as a kill switch", cfg["armed"] and st["network_locked"] is True
+          and st["network_mode"] == "network" and st["state"] == "dns-only" and "policy accept" in out, str(st))
+    check("...the network's addresses go nowhere but into it", 'ip daddr 10.99.0.0/16' in out
+          and "mesh off the network" in out, out)
+    check("...no other mode: full, own, off", all("set by your network" in raised(ks.request_mode, m)
+          for m in ("full", "own", "off")) and ks.network_mode() == "network")
+    check("...Disarm and another connection are refused", "set by your network" in raised(svc._dispatch, "Disarm", None)
+          and raised(svc._dispatch, "Arm", V("(s)", ("other-vpn",))) and "kiwi_ks" in tables())
+    for key, val in (("bypass_subnets", "10.99.0.0/16"), ("allow_lan", "1"), ("vpn", "other-vpn"),
+                     ("dns_mode", "custom"), ("trusted_node", "m1")):
+        check(f"...{key} is refused", "set by your network" in
+              raised(svc._dispatch, "SetPending", V("(ss)", (key, val))) and key not in cfg["pending"])
+    net_file(locked=True, modes=["full"], default="full")
+    ks.load_policy()
+    ks.follow_policy()
+    check("...and the network can lock it to full from there", ks.network_mode() == "full"
+          and "policy drop" in chain("output"), str(ks.status))
 
 
 def t_netown():
