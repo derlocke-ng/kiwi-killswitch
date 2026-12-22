@@ -12,8 +12,9 @@ switch's at −10. A packet that one chain drops is dropped for good, while a
 packet that one chain accepts still passes through the next one. So the kill
 switch blocks what it must, and firewalld still filters everything the kill
 switch lets through. `firewall-cmd --reload` does not remove the kill
-switch's tables. If anything ever does, the daemon loads them again at its
-next check, at most 15 seconds later.
+switch's tables. If a program ever does (restarting `nftables.service`
+removes all tables), the kernel tells the daemon, and it loads them again at
+once, within a fraction of a second.
 
 Do **not** run the kill switch together with another kill switch
 (`nova-killswitch`, `nova-vpn`). Two programs that each manage a table that

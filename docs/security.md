@@ -45,8 +45,9 @@ it, so when something fails, traffic is blocked and not let through.
   a bond is never taken for a tunnel. Only on the network of a trusted
   kiwi-node is the LAN interface the exit instead.
 - The daemon watches NetworkManager and the kernel's link events, and reacts
-  within 5 seconds. Every 15 seconds it checks that its rules are still loaded
-  and that the network has not changed without an event, and every 5 minutes
+  within 5 seconds. When its rules are deleted, the kernel says so and the
+  daemon loads them again at once. Every 15 seconds it checks this again, and
+  that the network has not changed without an event, and every 5 minutes
   it works everything out again from the start.
 
 While the kill switch is armed, the computer accepts incoming traffic on the

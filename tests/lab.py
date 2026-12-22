@@ -3944,6 +3944,69 @@ def t_monitor():
     check("the monitor restarts after it dies", any("ip monitor ended" in line for line in LOG))
     check("...and delivers events again", len(seen) >= 2, str(len(seen)))
 
+    # the ruleset deleted by somebody else: not up to 15 s without one
+    sh("ip", "link", "add", "nic0", "type", "dummy")        # paranoid filters cards
+    sh("ip", "link", "set", "nic0", "up")
+    fake_physical("nic0")
+    cfg, ks = fresh(hardening="paranoid")
+    svc = ksd.Service.__new__(ksd.Service)
+    svc.cfg, svc.ks, svc.conn, svc._fp, svc._last_sync = cfg, ks, None, "", 0
+    told = []
+    svc._emit_changed = lambda: told.append(1)
+    pokes = []
+    tables_ = ksd.TableMonitor(lambda: pokes.append(1) or svc._table_deleted())
+
+    def turn(secs):
+        GLib.timeout_add(int(secs * 1000), loop.quit)
+        loop.run()
+
+    def gone(*cmd, netdev=False):
+        """Delete it, let the daemon's loop run; how long until it is back."""
+        sh("nft", *cmd)
+        t, end = time.monotonic(), time.monotonic() + 3
+        while time.monotonic() < end:
+            if ksd.nft_present(netdev=netdev):
+                return time.monotonic() - t
+            GLib.MainContext.default().iteration(False)
+        return 99
+
+    ks.arm()
+    pokes.clear()
+    ks._loaded = None
+    ks.sync()
+    turn(0.5)
+    check("our own reload is heard, and is no reason to load again", pokes and not told
+          and not any("was deleted" in x for x in LOG), f"{len(pokes)} {told}")
+    for what, cmd in (("the whole ruleset flushed", ("flush", "ruleset")),
+                      ("our table deleted", ("delete", "table", "inet", ksd.TABLE)),
+                      ("the per-card table deleted", ("delete", "table", "netdev", ksd.NETDEV_TABLE))):
+        dt = gone(*cmd, netdev=True)
+        check(f"{what}: back at once", dt < 0.5 and "policy drop" in chain("output"), f"{dt:.2f}s")
+        turn(0.5)
+        check("...and said", told and ks.status["enforcing"] is True, str(ks.status))
+        told.clear()
+    sh("nft", "add", "table", "inet", "somebody")
+    LOG.clear()
+    sh("nft", "delete", "table", "inet", "somebody")
+    turn(0.5)
+    check("another program's table is not ours", not told and not any("was deleted" in x for x in LOG))
+    ks._loaded = None
+    dt = gone("flush", "ruleset")
+    check("what was loaded is not known (a cut gateway): a block at once", dt < 0.5
+          and "policy drop" in chain("output"), f"{dt:.2f}s")
+    turn(0.5)
+    sh("nft", "flush", "ruleset")
+    st = svc._dispatch("GetStatus", None).unpack()[0]
+    check("the status asks the kernel, also before that event is handled",
+          st["enforcing"] is False and st["state"] == "unprotected", str(st))
+    turn(0.5)
+    ks.disarm()
+    turn(0.5)
+    check("disarmed on purpose: it stays away", not ksd.nft_present())
+    check("junk from the socket is no deletion", not ksd.TableMonitor.deleted(b"")
+          and not ksd.TableMonitor.deleted(b"\0" * 40) and not ksd.TableMonitor.deleted(b"\x10\0\0\0\x01\x0a" + b"\0" * 10))
+    tables_.poke = lambda: None
+
     seen.clear()
     t0 = time.monotonic()
     tick = GLib.timeout_add(400, lambda: deb.poke() or True)      # a link that never settles
@@ -3998,8 +4061,9 @@ def t_dbus():
               and "'enforcing': <true>" in out and "kiwi_ks" in tables(), out)
         sh("nft", "delete", "table", "inet", ksd.TABLE)
         rc, out = call("GetStatus")
-        check("a table removed behind its back shows up at once",
-              "'state': <'unprotected'>" in out and "'enforcing': <false>" in out, out)
+        time.sleep(0.3)
+        check("a table removed behind its back is there again, and the status is right",
+              "kiwi_ks" in tables() and "'enforcing': <true>" in call("GetStatus")[1], call("GetStatus")[1])
         check("Disarm works", call("Disarm")[0] == 0 and "'state': <'off'>" in call("GetStatus")[1]
               and our_rules() == [], call("GetStatus")[1] + str(our_rules()))
         rc, out = subprocess.getstatusoutput(
