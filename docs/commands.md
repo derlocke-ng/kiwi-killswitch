@@ -47,6 +47,7 @@ read-only disk).
 
 | Field | What it says |
 |---|---|
+| `version` | The version of the running daemon, for example `0.4.5`. Versions before 0.4.5 do not have this field. |
 | `armed` | Whether the kill switch is switched on. This is the intent. |
 | `enforcing` | Whether the firewall is loaded. It is read from the kernel every time. |
 | `state` | One word: `off`, `protected`, `trusted-node`, `dns-only`, `blocking` or `unprotected` (armed, but no firewall loaded). |
