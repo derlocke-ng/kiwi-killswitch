@@ -140,10 +140,17 @@ trade-off.
 A trusted gateway is the way out, not its whole LAN. Traffic leaves through
 that network card only when the gateway is its next hop, or when it goes to a
 device in the LAN's private address range. A route through another router on the
-same same LAN is blocked. IPv6 works when the gateway is the IPv6 router as well:
+same LAN is blocked. IPv6 works when the gateway is the IPv6 router as well:
 the kill switch compares the MAC address of each IPv6 router on that card with
 the gateway's, and lets IPv6 out only through a router that has the same one.
 Any other IPv6 router stays blocked.
+
+The trust ends with the connection it was given on. The moment the network
+card loses its link or its IPv4 address, the daemon removes the gateway's
+rules, and nothing leaves through that card. About a second later it looks at
+the network again, and the gateway's rules return only if the gateway is
+recognised there. The same happens when the program that reports these changes
+(`ip monitor`) stops.
 
 ## A kiwi-hotspot
 

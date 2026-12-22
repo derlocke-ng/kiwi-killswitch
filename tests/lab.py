@@ -182,7 +182,12 @@ def our_rules():
 
 
 def chain(name):
-    return sh("nft", "list", "chain", "inet", ksd.TABLE, name)
+    """A chain's rules, with those of the gateway's own chains it jumps to."""
+    out = sh("nft", "list", "chain", "inet", ksd.TABLE, name)
+    for sub in ("via_gate_dns", "via_gate"):
+        if f"jump {sub} " in out:
+            out += "\n" + sh("nft", "list", "chain", "inet", ksd.TABLE, sub)
+    return out
 
 
 def mkev(exit="", tunnel=True, eps=(), hostnames=False, resolver="", dns_link="", node=None):
@@ -444,7 +449,7 @@ def t_netfile():
         why = raised(P.from_dict, d)
         check(f"refuses {label}", bool(why), "accepted")
     for label, raw in (("an array", b"[]"), ("broken JSON", b'{"version": 1,'),
-                       ("deep nesting", b"[" * 100000), ("64 KiB and more", b" " * 70000),
+                       ("deep nesting", b"[" * 100000), ("256 KiB and more", b" " * 270000),
                        ("not UTF-8", b'{"network": "\xff"}')):
         check(f"refuses {label}", bool(raised(P.parse, raw)))
     check("a refusal names the field",
@@ -707,6 +712,25 @@ def t_netv2():
         check(f"version 2 refused: {why}", why in raised(ksd.NetworkPolicy.from_dict, d),
               raised(ksd.NetworkPolicy.from_dict, d))
 
+    # a network of many sites (docs/network-masters.md, "Limits")
+    def big(gws, ranges):
+        return dict(POLICY2, gateways=[
+            {"name": f"site {i}", "ip": f"10.{i // 250}.{i % 250}.1",
+             "macs": [f"02:00:00:{i // 256:02x}:{i % 256:02x}:{k:02x}" for k in range(16)],
+             "check": ["10.9.0.2:443"]} for i in range(gws)],
+            masters=[dict(m, mesh=m["mesh"] + [f"172.{16 + k}.{i}.0/24" for i in range(ranges - 1)])
+                     for k, m in enumerate(POLICY2["masters"])])
+    raw = json.dumps(big(256, 64), indent=2).encode()
+    t0 = time.monotonic()
+    pol = ksd.NetworkPolicy.from_dict(json.loads(raw))
+    dt = time.monotonic() - t0
+    check("256 gateways with 16 MACs, and 64 ranges for each master, fit into one file",
+          len(pol.gateways) == 256 and len(pol.mesh) == 128 and len(raw) < ksd.NETWORK_MAX_BYTES
+          and dt < 1, f"{len(raw)} bytes, {dt:.2f}s")
+    for g, n in ((257, 64), (256, 65)):
+        why = raised(ksd.NetworkPolicy.from_dict, big(g, n))
+        check(f"...{g} gateways and {n} ranges do not", "more than" in why, why)
+
     peer = Peer()
     try:
         real = lan(peer)
@@ -801,6 +825,45 @@ def t_netv2():
               and st["exit_iface"] == "lan0" and st["network_exit"] == "home gateway", str(st))
         check("...and the check hole is gone", "gateway check" not in out, out)
         check("...the status says trusted", st["network_gateway"] == "trusted", st["network_gateway"])
+        # the same activation, another LAN: NetworkManager keeps it when the
+        # cable is out for a few seconds only
+        def record(**kw):
+            net_file(d=dict(POLICY2, gateways=[dict(POLICY2["gateways"][0], macs=[real])],
+                            verified=dict(here, **kw)))
+            ks.load_policy()
+            ks.sync()
+            return ks.status["network_gateway"]
+
+        def replug():
+            peer.run("ip", "link", "set", "peer0", "down")
+            time.sleep(0.3)
+            peer.run("ip", "link", "set", "peer0", "up")
+            time.sleep(0.3)
+            sh("ip", "route", "replace", "default", "via", "10.9.0.2", "dev", "lan0")
+            ks.sync()
+            return ks.status["network_gateway"]
+
+        lost = "lan0 lost its link since the check"
+        n = Net.link_losses("lan0")
+        check("the kernel counts lost links", type(n) is int and Net.link_losses("nope") is None, str(n))
+        check("a record with that count: trusted", record(link_losses=n) == "trusted")
+        got = replug()
+        check("...the cable out and in, in the same activation: no longer", got == lost
+              and ks.status["state"] != "trusted-node" and Net.link_losses("lan0") == n + 1, got)
+        check("...the agent may check again", "gateway check" in chain("output"))
+        check("...checked again: trusted", record(link_losses=n + 1) == "trusted")
+        check("a record without the count holds for the link this activation was first seen on",
+              record() == lost, ks.status["network_gateway"])
+        ks._link_seen = {}
+        check("...and no longer than that", record() == "trusted" and replug() == lost,
+              ks.status["network_gateway"])
+        for v in (-1, "3", True, 1.5, None):
+            net_file(d=dict(POLICY2, verified=dict(here, link_losses=v)))
+            ks.load_policy()
+            check(f"...{v!r} is not a count: the file is refused", "is not a count" in str(ks.policy_error),
+                  str(ks.policy_error))
+        ks._link_seen = {}
+        check("...and a good file again", record(link_losses=Net.link_losses("lan0")) == "trusted")
         FAKE["nm_invocation"] = "feedfacefeedfacefeedfacefeedface"
         ks.sync()
         st = ks.status
@@ -829,8 +892,10 @@ def t_netv2():
         net_file(d=dict(POLICY2, gateways=[dict(POLICY2["gateways"][0], macs=[real])],
                         verified=dict(here, device="lan1")))
         FAKE["show"][("GENERAL.CON-PATH", "lan1")] = f"GENERAL.CON-PATH:{ACTIVE7}"
+        sh("ip", "link", "add", "lan1", "type", "dummy")
         ks.load_policy()
         ks.sync()
+        sh("ip", "link", "del", "lan1")
         check("checked on another card: not trusted on this one",
               ks.status["state"] != "trusted-node"
               and ks.status["network_gateway"] == "home gateway does not answer on lan1",
@@ -1131,6 +1196,165 @@ def t_nexthop():
     finally:
         if box:
             box.close()
+        peer.close()
+
+
+def t_gatecut():
+    """The gateway's rules go the moment the card's connection ends, long
+    before the debounced look at the new LAN (2026-12-22: a router with the
+    trusted gateway's address carried traffic for over a second)."""
+    ended = Net.link_ended
+    for line, want, what in (
+            ("2: lan0: <NO-CARRIER,BROADCAST,UP> mtu 1500 state DOWN \\ link/ether 02:00", "lan0", "the cable is out"),
+            ("2: lan0: <BROADCAST,MULTICAST> mtu 1500 state DOWN \\ link/ether 02:00", "lan0", "the card is off"),
+            ("Deleted 2: lan0    inet 10.9.0.1/24 brd 10.9.0.255 scope global lan0", "lan0", "its address is gone"),
+            ("Deleted 7: br0.5@br0: <BROADCAST,UP,LOWER_UP> mtu 1500", "br0.5", "the device is gone"),
+            ("2: lan0@if3: <BROADCAST,UP,LOWER_UP> mtu 1500 state UP", "", "the link is up"),
+            ("2: lan0    inet 10.9.0.1/24 scope global lan0", "", "a new address"),
+            ("Deleted 2: lan0    inet6 2001:db8::5/64 scope global deprecated", "", "a temporary IPv6 address runs out"),
+            ("Deleted default via 10.9.0.2 dev lan0 proto dhcp metric 20100", "", "NetworkManager changes a metric"),
+            ("junk", "", "junk"), ("", "", "nothing")):
+        check(f"{what}: {'ends the connection' if want else 'does not'}", ended(line) == want, ended(line))
+
+    peer = Peer()
+    mon = None
+    try:
+        real = lan(peer)
+        peer.run("ip", "addr", "add", "10.99.0.5/32", "dev", "peer0")
+        FAKE["active"], FAKE["all"], FAKE["show"] = [], [], {}
+        cfg, ks = fresh(nodes=[{"name": "m1", "ip": "10.9.0.2", "mac": real, "dns": ""}],
+                        trusted_node="m1")
+        poked = []
+        # events arrive, and nobody looks again until the test says so: what
+        # leaves in between is what left during the debounce
+        mon = ksd.LinkMonitor(lambda: poked.append(1), ks.link_event)
+        out = [("internet", socket.AF_INET, "203.0.113.9"), ("lan", socket.AF_INET, "10.9.0.2")]
+
+        def back(*_):
+            sh("ip", "route", "replace", "default", "via", "10.9.0.2", "dev", "lan0")
+
+        def readdress():
+            sh("ip", "addr", "del", "10.9.0.1/24", "dev", "lan0")
+            sh("ip", "addr", "add", "10.9.0.1/24", "dev", "lan0")
+            back()
+
+        def recable():
+            peer.run("ip", "link", "set", "peer0", "down")
+            time.sleep(0.3)
+            peer.run("ip", "link", "set", "peer0", "up")
+            time.sleep(0.3)
+            back()
+
+        ks.arm()
+        for what, move in (("another address", readdress), ("the cable out and in", recable)):
+            ks.sync()
+            check(f"{what}: the gateway carries traffic before",
+                  probe(peer, out) == {"internet", "lan"}, str(ks.status))
+            move()
+            got = probe(peer, out)
+            check("...nothing leaves until it is recognised again, not even to its LAN", not got, str(got))
+            check("...the rest of the ruleset stays in force", ksd.nft_present()
+                  and "policy drop" in chain("output"))
+            ks.sync()
+            check("...recognised: traffic again", probe(peer, out) == {"internet", "lan"}, str(ks.status))
+        n = sum("nothing through the gateway" in x for x in LOG)
+        check("...and the journal says so, once each time", n == 2, str(n))
+        text = chain("output")
+        sh("ip", "link", "add", "ev9", "type", "dummy")
+        sh("ip", "link", "set", "ev9", "up")
+        sh("ip", "link", "del", "ev9")
+        sh("ip", "-6", "addr", "add", "fd00:9::77/64", "dev", "lan0", "nodad")
+        sh("ip", "-6", "addr", "del", "fd00:9::77/64", "dev", "lan0")
+        sh("ip", "route", "add", "default", "via", "10.9.0.2", "dev", "lan0", "metric", "20100")
+        sh("ip", "route", "del", "default", "via", "10.9.0.2", "dev", "lan0", "metric", "20100")
+        time.sleep(0.5)
+        check("another card, an IPv6 address or a changed metric cuts nothing", chain("output") == text)
+
+        # the connection ends while the kill switch is still looking at it
+        load = ksd.nft_apply
+        ks._loaded = None
+        ksd.nft_apply = lambda t: load(t) and (ks.link_event("Deleted 2: lan0    inet 10.9.0.1/24 x") or True)
+        ks.sync()
+        ksd.nft_apply = load
+        check("it ends while the rules are being loaded: they go too",
+              "nexthop" not in chain("output") and "jump via_gate" in chain("output"), chain("output"))
+        ks.sync()
+        check("...until the next look", "nexthop 10.9.0.2" in chain("output"))
+        look = Net.default_routes
+        Net.default_routes = staticmethod(lambda: ks._ended.update(lan0=ks._ended.get("lan0", 0) + 1) or look())
+        ks.sync()
+        Net.default_routes = staticmethod(look)
+        check("...or between the look and the load", "nexthop" not in chain("output"), chain("output"))
+        ks.sync()
+
+        # another machine at the gateway's address, and no event at all
+        check("the gateway's own MAC: nothing moved", Net.gate_moved() == "", Net.gate_moved())
+        sh("ip", "neigh", "del", "10.9.0.2", "dev", "lan0")
+        check("...nor when the kernel has no entry", Net.gate_moved() == "", Net.gate_moved())
+        svc = ksd.Service.__new__(ksd.Service)
+        svc.cfg, svc.ks, svc.conn, svc._last_sync = cfg, ks, None, time.monotonic()
+        svc._check_policy = lambda: None
+        cuts = []
+        svc._on_event = lambda: cuts.append(chain("output"))
+        svc._fp = Net.fingerprint()
+        svc._reconcile()
+        check("...so the regular check does nothing", not cuts and "nexthop 10.9.0.2" in chain("output"))
+        other = "02:de:ad:00:00:02"
+        sh("ip", "neigh", "replace", "10.9.0.2", "lladdr", other, "dev", "lan0", "nud", "reachable")
+        check("...nor when the gateway still answers with its own MAC (two cards on one LAN)",
+              Net.gate_moved() == "", Net.gate_moved())
+        peer.run("ip", "link", "set", "peer0", "address", other)
+        svc._reconcile()
+        check("another machine answers for it: the next regular check cuts it off, then looks again",
+              len(cuts) == 1 and "nexthop" not in cuts[0], str(cuts))
+        peer.run("ip", "link", "set", "peer0", "address", real)
+        sh("ip", "neigh", "del", "10.9.0.2", "dev", "lan0")
+        ks.sync()
+
+        # the rules cannot be emptied
+        ran = ksd.run
+        ksd.run = lambda cmd, **kw: (subprocess.CompletedProcess(cmd, 1, "", "busy")
+                                     if "flush chain" in str(kw.get("input")) else ran(cmd, **kw))
+        ks.link_event("Deleted 2: lan0    inet 10.9.0.1/24 x")
+        ksd.run = ran
+        check("the rules cannot be emptied: everything is blocked instead", ksd.nft_present()
+              and "nexthop" not in chain("output") and "policy drop" in chain("output"), chain("output"))
+        ks.sync()
+        check("...until the next look", "nexthop 10.9.0.2" in chain("output"), chain("output"))
+        ks._loaded = None
+        ksd.nft_apply = lambda t: load(t) and (ks.link_event(None) or True)
+        ks.sync()
+        ksd.nft_apply = load
+        check("the watcher ends while rules are being loaded: they go too",
+              "nexthop" not in chain("output"), chain("output"))
+        ks.sync()
+
+        mon._proc.kill()
+        time.sleep(0.5)
+        check("nobody watches the links: nothing through the gateway either",
+              "nexthop" not in chain("output"), chain("output"))
+        mon = ksd.LinkMonitor(lambda: None, ks.link_event)
+        ks.disarm()
+        check("disarmed: there is nothing to cut", ks.cut_gate() is None and not ksd.nft_present())
+
+        # a network's `network` mode: its ranges and lookups
+        net_world()
+        cfg, ks = on_network(default="network", gateways=[dict(POLICY["gateways"][0], macs=[real])])
+        mon.at_once = ks.link_event
+        mesh = [("mesh", socket.AF_INET, "10.99.0.5")]
+        check("network mode: the mesh goes through the gateway before", probe(peer, mesh) == {"mesh"},
+              str(ks.status))
+        readdress()
+        got = probe(peer, mesh) | probe(peer, [("dns", socket.AF_INET, "10.99.0.1")], port=53)
+        check("...neither it nor a lookup until the gateway is recognised again", not got, str(got))
+        net_gone()
+        ks.load_policy()
+        ks.follow_policy()
+        ks.disarm()
+    finally:
+        if mon:
+            mon.at_once = lambda _line: None
+            mon._proc.kill()
         peer.close()
 
 
@@ -3747,6 +3971,13 @@ def t_dbus():
             time.sleep(0.2)
         rc, out = call("GetStatus")
         check("GetStatus answers and carries `state`", rc == 0 and "'state': <'off'>" in out, out)
+        check("...and the version", f"'version': <'{ksd.VERSION}'>" in out, out)
+        top = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        files = [open(os.path.join(top, f)).read() for f in
+                 ("kiwi.manifest", "pyproject.toml", "src/kiwi_killswitch/__init__.py")]
+        check("...the one of the manifest and the package", f"VERSION={ksd.VERSION}\n" in files[0]
+              and f'\nversion = "{ksd.VERSION}"' in files[1]
+              and f'__version__ = "{ksd.VERSION}"' in files[2], ksd.VERSION)
         rc, out = call("SetPending", "allow_in_ports", "22 99999")
         check("a bad value comes back as a D-Bus error with a readable reason",
               rc != 0 and "not a port" in out, out)
@@ -3880,7 +4111,7 @@ GROUPS = {"validate": t_validate, "limits": t_limits, "rulesets": t_rulesets, "f
           "arp": t_arp, "classify": t_classify, "nm": t_nm, "fwd": t_fwd, "churn": t_churn,
           "monitor": t_monitor, "dbus": t_dbus, "install": t_install, "hotspot": t_hotspot,
           "netfile": t_netfile, "netabsent": t_netabsent, "netfull": t_netfull,
-          "nexthop": t_nexthop, "wayin": t_wayin, "lanrange": t_lanrange, "netgateway": t_netgateway, "netv2": t_netv2, "netv2dns": t_netv2dns,
+          "nexthop": t_nexthop, "gatecut": t_gatecut, "wayin": t_wayin, "lanrange": t_lanrange, "netgateway": t_netgateway, "netv2": t_netv2, "netv2dns": t_netv2dns,
           "netnetwork": t_netnetwork, "netoff": t_netoff, "netbad": t_netbad, "netlocked": t_netlocked,
           "netown": t_netown, "netsettings": t_netsettings, "ownsplit": t_ownsplit,
           "netfallback": t_netfallback, "netdbus": t_netdbus, "ext": t_ext}

@@ -75,6 +75,10 @@ NETDEV_TABLE = "kiwi_ks_egress"   # netdev: per-NIC egress hook
 # still gets to filter whatever we let through.
 PRIO = -10
 
+# In GetStatus, for programs that depend on what this version can do. The same
+# as in kiwi.manifest; tests/lab.py compares them.
+VERSION = "0.4.5"
+
 DEBOUNCE_MS = 1200        # collapse event bursts
 DEBOUNCE_MAX_MS = 5000    # ...but never sit on a pending event longer than this
 RECONCILE_SEC = 15        # safety net: catch anything both watchers miss
@@ -169,7 +173,7 @@ NET2_OPTIONAL = ("prefer", "verified")
 # unique together with systemd's ID for NetworkManager's run (_INVOCATION_RE)
 _ACTIVE_RE = re.compile(r"^/org/freedesktop/NetworkManager/ActiveConnection/[0-9]{1,9}$")
 _INVOCATION_RE = re.compile(r"^[0-9a-f]{32}$")
-NETWORK_MAX_BYTES = 64 * 1024
+NETWORK_MAX_BYTES = 256 * 1024
 # The settings of `own` mode: the protected connection, the trusted nodes and
 # DNS. In the network's modes the file decides these instead; they stay the
 # person's, stored and used in `own`. Only a LOCKED file (a managed computer)
@@ -630,7 +634,7 @@ class NetworkPolicy:
     Every field is required: kiwi-server writes all ten, and a missing `locked`
     read as "not locked" would be a bad file quietly unlocking a computer."""
 
-    MAX_GATEWAYS, MAX_MACS, MAX_LIST, MAX_DNS = 32, 16, 32, 8
+    MAX_GATEWAYS, MAX_MACS, MAX_MESH, MAX_LIST, MAX_DNS = 256, 16, 64, 32, 8
     MAX_MASTERS, MAX_CHECKS = 8, 4
 
     def __init__(self, **fields):
@@ -639,7 +643,7 @@ class NetworkPolicy:
     @classmethod
     def parse(cls, raw):
         if len(raw) > NETWORK_MAX_BYTES:
-            raise ValueError("it is larger than 64 KiB")
+            raise ValueError("it is larger than 256 KiB")
         try:
             data = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, ValueError, RecursionError) as e:
@@ -789,7 +793,7 @@ class NetworkPolicy:
         modes, default, locked = cls._modes(d)
         gateways = cls._gateways(d)
         dns = cls._dns(cls._list(d, "dns", cls.MAX_DNS), "dns")
-        mesh = cls._mesh(cls._list(d, "mesh", cls.MAX_LIST), "mesh")
+        mesh = cls._mesh(cls._list(d, "mesh", cls.MAX_MESH), "mesh")
         domains = cls._domains(cls._list(d, "domains", cls.MAX_LIST), "domains")
         return cls(version=1, network=name, vpn=vpn, modes=modes,
                    default=default, locked=locked, gateways=gateways,
@@ -818,7 +822,7 @@ class NetworkPolicy:
             if gone:
                 raise ValueError(f"{key}: missing {', '.join(gone)}")
             vpn = cls._conn(m["vpn"], f"{key}: vpn")
-            mesh = cls._mesh(cls._list(m, "mesh", cls.MAX_LIST), f"{key}: mesh")
+            mesh = cls._mesh(cls._list(m, "mesh", cls.MAX_MESH), f"{key}: mesh")
             if not mesh:
                 raise ValueError(f"{key}: mesh: at least one network is needed")
             dns = cls._dns(cls._list(m, "dns", cls.MAX_DNS), f"{key}: dns")
@@ -868,6 +872,14 @@ class NetworkPolicy:
                 raise ValueError(f"verified: nm_invocation {_show(vn)} is not NetworkManager's "
                                  "systemd invocation ID")
             verified = {"gateway": vg, "device": vd, "activation": va, "nm_invocation": vn}
+            if "link_losses" in d["verified"]:
+                # Net.link_losses at the time of the check. NetworkManager keeps
+                # an activation when a cable is out for a few seconds only, and
+                # that is time enough to put it into another LAN
+                vl = d["verified"]["link_losses"]
+                if type(vl) is not int or not 0 <= vl < 2 ** 40:
+                    raise ValueError(f"verified: link_losses {_show(vl)} is not a count")
+                verified["link_losses"] = vl
         pm = next(m for m in masters if m["name"] == prefer)
         return cls(version=2, network=name, modes=modes, default=default, locked=locked,
                    gateways=gateways, masters=masters, prefer=prefer, verified=verified,
@@ -911,7 +923,7 @@ def read_network_file():
         if st.st_mode & 0o022:
             raise ValueError("users other than root can write it")
         if st.st_size > NETWORK_MAX_BYTES:
-            raise ValueError("it is larger than 64 KiB")
+            raise ValueError("it is larger than 256 KiB")
         chunks, left = [], NETWORK_MAX_BYTES + 1
         while left > 0:
             b = os.read(fd, left)
@@ -1797,6 +1809,7 @@ class Net:
 
     # the uplink of the gateway in use: its IPv6 routers' MACs are watched
     gate_dev = ""
+    gate_ip, gate_macs = "", ()         # its address, and the MACs it may answer from
 
     @staticmethod
     def routers6():
@@ -1967,6 +1980,21 @@ class Net:
         return "dev" in p and Net.is_tunnel(p[p.index("dev") + 1])
 
     @staticmethod
+    def gate_moved():
+        """The MAC the kernel now sends the trusted gateway's packets to, when
+        it is none of the gateway's own; else "". A LAN swapped behind a switch
+        changes nothing else here. The entry may be missing while nothing is
+        sent, which says nothing. Asked again before it counts: a gateway with
+        two cards on one LAN answers from either."""
+        if not (Net.gate_dev and Net.gate_ip and Net.gate_macs):
+            return ""
+        p = run(["ip", "neigh", "show", Net.gate_ip, "dev", Net.gate_dev]).stdout.split()
+        mac = p[p.index("lladdr") + 1].lower() if "lladdr" in p[:-1] else ""
+        if not mac or mac in Net.gate_macs:
+            return ""
+        return "" if Net.gw_mac(Net.gate_ip, Net.gate_dev) in Net.gate_macs else mac
+
+    @staticmethod
     def arp_mac(ip, dev, timeout=1.0):
         """Ask for an IPv4 neighbour's MAC ourselves, with one ARP request.
 
@@ -2024,6 +2052,36 @@ class Net:
         out = run(["nmcli", "-t", "-f", "GENERAL.CON-PATH", "device", "show", dev]).stdout
         path = out.strip().partition(":")[2].strip()
         return path if _ACTIVE_RE.match(path) else ""
+
+    @staticmethod
+    def link_losses(dev):
+        """How often this card, and what a bridge or bond has under it, lost
+        its link since it exists: the kernel's own count, so nothing that
+        happened between two looks is missed. None when it cannot be read."""
+        total = 0
+        try:
+            under = [x for x in os.listdir(f"/sys/class/net/{dev}") if x.startswith("lower_")]
+            for x in [""] + under:
+                with open(f"/sys/class/net/{dev}/{x}/carrier_down_count") as fh:
+                    total += int(fh.read())
+        except (OSError, ValueError):
+            return None
+        return total
+
+    @staticmethod
+    def link_ended(line):
+        """The card a line of `ip -o monitor link addr` says the connection of
+        ended on: the link lost, or its IPv4 address taken away. "" for any
+        other line. Not the default route: NetworkManager swaps that for the
+        same one with another metric whenever its Internet test changes."""
+        gone = line.startswith("Deleted ")
+        m = re.match(r"\d+:\s+([^\s:@]+)(?:@[^\s:]+)?:?\s+(\S+)", line[8:] if gone else line)
+        if not m:
+            return ""
+        if m[2].startswith("<"):
+            up = "LOWER_UP" in m[2].strip("<>").split(",")
+            return m[1] if gone or not up else ""
+        return m[1] if gone and m[2] == "inet" else ""
 
     @staticmethod
     def gw_mac(ip, dev):
@@ -2402,6 +2460,9 @@ class Situation:
         ev.gw_node, ev.gw_dev = node, node_dev
         ev.gw_six = self._gate_routers6(node, node_dev) if node else []
         Net.gate_dev = node_dev if node else ""
+        Net.gate_ip = str((node or {}).get("ip", ""))
+        Net.gate_macs = [str(m).lower() for m in ((node or {}).get("macs")
+                                                  or [(node or {}).get("mac")]) if m]
 
         # Work out BOTH candidate paths before choosing, because a machine can
         # genuinely have both: sitting on the node's LAN with the VPN also
@@ -2700,6 +2761,10 @@ class Firewall:
                    f'oifname "{dev}" ip6 daddr {{ fe80::/10, ff02::/16 }}'])
 
     @staticmethod
+    def _gate_chain(name, rules):
+        return [f"  chain {name} {{"] + ["    " + x for x in rules] + ["  }"]
+
+    @staticmethod
     def _way_in_rules(p, ct="ct state established ct direction reply "):
         """The answers of the inbound ports to a locked computer's management
         networks. Answers only: conntrack saw the other side open the
@@ -2741,7 +2806,13 @@ class Firewall:
             log_once(f"hotspot:on:{hs['device']}",
                      f"hotspot on {hs['device']}: its dhcp and its tunnel {hs['tun']} are let through")
 
-        o = [f"table inet {TABLE} {{", "  chain output {",
+        o = [f"table inet {TABLE} {{"]
+        if gate:
+            # in a chain of its own: KillSwitch.cut_gate empties it the moment
+            # the card loses its connection
+            o += self._gate_chain("via_gate", [f'{m} accept comment "exit"'
+                                              for m in self._gate_matches(gate, ev.vpn_nets)])
+        o += ["  chain output {",
              f"    type filter hook output priority {PRIO}; policy drop;",
              '    oifname "lo" accept',
              # INVARIANT 1: pinning this to the exit interface is load-bearing.
@@ -2756,8 +2827,7 @@ class Firewall:
         if tuns:
             o.append(f'    oifname {self._set(tuns)} accept comment "exit"')
         if gate:
-            o += [f'    {m} accept comment "exit"'
-                  for m in self._gate_matches(gate, ev.vpn_nets)]
+            o.append('    jump via_gate comment "exit"')
         if mtun:
             o += self._subnet_rules(mesh, "mesh through the network's tunnel",
                                     tail="", sel="daddr", oif=mtun)
@@ -2846,8 +2916,7 @@ class Firewall:
             if tuns:
                 o.append(f'    oifname {self._set(tuns)} accept comment "forward via exit"')
             if gate:
-                o += [f'    {m} accept comment "forward via exit"'
-                      for m in self._gate_matches(gate, ev.vpn_nets)]
+                o.append('    jump via_gate comment "forward via exit"')
             if exits:
                 o.append(f'    iifname {self._set(exits)} ct state established,related accept')
             if mtun:
@@ -3002,7 +3071,6 @@ class Firewall:
         ex = [e for e in dict.fromkeys(exits) if valid_iface(e) and not (gate and e == gate[0])]
         mesh = list(dict.fromkeys(n for n in map(norm_subnet, mesh) if n))
         through = self._gate_matches(gate, mesh) if gate else []
-        ways = ([f"oifname {self._set(ex)}"] if ex else []) + through
         nets = [ipaddress.ip_network(n) for n in mesh]
         own = [(dev, sn) for dev, sn in Net.own_subnets()
                if any(n.version == ipaddress.ip_network(sn).version
@@ -3012,7 +3080,7 @@ class Firewall:
             allowed += Net.lan_subnets(keep_out=mesh)
         mgmt = subnets_of(p.get("mgmt_subnets", ""))
 
-        def rules():
+        def dns_ways(ways):
             out = []
             for r in dict.fromkeys(resolvers if force_dns else []):
                 if not is_literal_ip(r):
@@ -3021,9 +3089,15 @@ class Firewall:
                 for w in ways:
                     if f" {'ip' if fam == 'ip6' else 'ip6'} " in w:
                         continue            # the other address family's match
-                    out += [f'    {w} {fam} daddr {r} udp dport 53 accept comment "network dns"',
-                            f'    {w} {fam} daddr {r} tcp dport {{ 53, 853 }} '
+                    out += [f'{w} {fam} daddr {r} udp dport 53 accept comment "network dns"',
+                            f'{w} {fam} daddr {r} tcp dport {{ 53, 853 }} '
                             'accept comment "network dns"']
+            return out
+
+        def rules():
+            out = ["    " + x for x in dns_ways([f"oifname {self._set(ex)}"] if ex else [])]
+            if through:
+                out.append('    jump via_gate_dns comment "network dns"')
             if force_dns:
                 out += ['    udp dport 53 counter drop comment "dns: the network\'s resolvers only"',
                         '    tcp dport { 53, 853 } counter drop comment "dns: the network\'s resolvers only"']
@@ -3038,14 +3112,21 @@ class Firewall:
                 out += [f'    oifname "{dev}" {fam} daddr {r} udp dport 53 accept comment "lan dns"',
                         f'    oifname "{dev}" {fam} daddr {r} tcp dport {{ 53, 853 }} accept '
                         'comment "lan dns"']
-            out += [f'    {m} accept comment "through the gateway"' for m in through]
+            if through:
+                out.append('    jump via_gate comment "through the gateway"')
             for sn in mesh:
                 fam = "ip6" if is_ipv6(sn) else "ip"
                 via = f"oifname != {self._set(ex)} " if ex else ""
                 out.append(f'    {fam} daddr {sn} {via}counter drop comment "{label}"')
             return out
 
-        o = [f"table inet {TABLE} {{", "  chain output {",
+        o = [f"table inet {TABLE} {{"]
+        if through:
+            # emptied by KillSwitch.cut_gate, see full()
+            o += self._gate_chain("via_gate_dns", dns_ways(through))
+            o += self._gate_chain("via_gate", [f'{m} accept comment "through the gateway"'
+                                              for m in through])
+        o += ["  chain output {",
              f"    type filter hook output priority {PRIO}; policy accept;",
              '    oifname "lo" accept',
              '    udp sport 68 udp dport 67 accept comment "dhcp4"']
@@ -3566,6 +3647,11 @@ class KillSwitch:
                        "hardening": str(cfg["hardening"]), "node": "",
                        "conflicts": "", "pending": 0, "detail": "disarmed"}
         self._lock = threading.Lock()
+        # what cut_gate works with; written by apply and by LinkMonitor's thread
+        self._gate_cards = frozenset()      # the cards the loaded gateway rules stand on
+        self._gate_chains = ()
+        self._ended, self._ended_then = {}, {}      # card -> connections ended on it
+        self._link_seen = {}                # a checked activation -> link_losses when first seen
         self._hard_timer = 0
         self._deadman_timer = 0
         self._loaded = None         # the exact ruleset text the kernel has
@@ -4064,17 +4150,58 @@ class KillSwitch:
         self._notify()
 
     # ---- apply ----
-    def _load(self, text):
+    def _load(self, text, gate=""):
         """Install a ruleset — unless that exact text is what is already loaded.
 
         Reloading an identical ruleset is not free: it resets every counter,
         the ks-drop-* ones included, and those are the evidence of what was
-        blocked. Skipped only when the kernel confirms our tables are there."""
+        blocked. Skipped only when the kernel confirms our tables are there.
+
+        `gate` is the card of the trusted gateway the ruleset lets out."""
         if text == self._loaded and nft_present(netdev=f"table netdev {NETDEV_TABLE} {{" in text):
-            return True
-        ok = nft_apply(text)
-        self._loaded = text if ok else None
+            ok = True
+        else:
+            ok = nft_apply(text)
+            self._loaded = text if ok else None
+        if ok:
+            chains = tuple(c for c in ("via_gate", "via_gate_dns") if f"  chain {c} {{" in text)
+            self._gate_chains = chains
+            self._gate_cards = (frozenset({gate} | Net.physical_under(gate)) if chains and gate
+                                else frozenset())
+            # its connection ended while we were still looking at the LAN: what
+            # was just loaded trusts a gateway that may be gone
+            if any(self._ended.get(c) != self._ended_then.get(c)
+                   for c in self._gate_cards | {"*"}):
+                self.cut_gate()
         return ok
+
+    def link_event(self, line):
+        """Every line of `ip monitor`, on LinkMonitor's thread, at once; None
+        when it ended. Everything else waits until a burst of events is over
+        (Debounced), and over a second is long enough to be connected to
+        another LAN whose router has the trusted gateway's address: until the
+        next look, that router carried the traffic. So the gateway's rules go
+        first, and come back when it has been recognised again."""
+        card = Net.link_ended(line) if line is not None else "*"
+        if card:
+            self._ended[card] = self._ended.get(card, 0) + 1
+        if self._gate_cards and (line is None or card in self._gate_cards):
+            self.cut_gate("the card's connection ended" if line is not None
+                          else "the network cards are not watched")
+
+    def cut_gate(self, why="the card's connection ended"):
+        chains, self._gate_chains, self._gate_cards = self._gate_chains, (), frozenset()
+        if not chains:
+            return
+        self._loaded = None                 # what is loaded is no longer that text
+        r = run(["nft", "-f", "-"],
+                input="".join(f"flush chain inet {TABLE} {c}\n" for c in chains))
+        if r.returncode == 0:
+            log(f"{why} — nothing through the gateway until it is recognised again")
+        elif run(["nft", "list", "chain", "inet", TABLE, "via_gate"]).returncode == 0:
+            log("the gateway's rules could not be removed — blocking everything until the next look")
+            nft_apply(self.fw.lockdown())
+        # else no such chain: another ruleset is loaded by now, and _load checks that one
 
     def settings(self):
         """The settings in effect: the person's, less what a network's lock
@@ -4129,6 +4256,7 @@ class KillSwitch:
         hostname in a connection was enough — and then `armed` was already
         saved, no table had been loaded, the status still read "disarmed", and
         the next start crashed on the same input: fail-open, and silent."""
+        self._ended_then = dict(self._ended)
         self._split_now = None
         self._split_route = ""
         self.watch = ("", False, "")
@@ -4244,8 +4372,7 @@ class KillSwitch:
                                   else "no session" if wg else "session")})
         return json.dumps(out) if out else ""
 
-    @staticmethod
-    def _v2_gateways(pol):
+    def _v2_gateways(self, pol):
         """The gateways that may stand in, and where the agent may check one.
 
         A gateway's address and MAC can be copied by any LAN. A version 2 file
@@ -4273,6 +4400,8 @@ class KillSwitch:
             why = "checked before NetworkManager last started"
         elif Net.active_path(v["device"]) != v["activation"]:
             why = f"{v['device']} was connected again since the check"
+        elif not self._same_link(v):
+            why = f"{v['device']} lost its link since the check"
         else:
             ok = [dict(g, only_dev=v["device"]) for g in pol.gateways
                   if g["name"] == v["gateway"]]
@@ -4295,6 +4424,17 @@ class KillSwitch:
                     host, _, port = tok.rpartition(":")
                     holes.append((dev, host.strip("[]"), int(port)))
         return ok, list(dict.fromkeys(holes)), why
+
+    def _same_link(self, v):
+        """The card kept its link since the agent's check. A record without
+        `link_losses` (an agent before it) is held to the count we saw first."""
+        now = Net.link_losses(v["device"])
+        if "link_losses" in v:
+            return now == v["link_losses"]
+        key = (v["nm_invocation"], v["activation"], v["device"])
+        if key not in self._link_seen:
+            self._link_seen = {key: now}
+        return now is not None and self._link_seen[key] == now
 
     def _v2_finish(self, ev, v2):
         """Add a version 2 network's other masters to what Situation found for
@@ -4449,7 +4589,8 @@ class KillSwitch:
         gate = ((ev.gw_dev, [str(ev.gw_node["ip"])] + ev.gw_six)
                 if ev.gw_node and valid_iface(ev.gw_dev)
                 and is_literal_ip(str(ev.gw_node.get("ip", ""))) else None)
-        ok = self._load(self.fw.network_open(exits, pol.mesh, allowed, p, gate=gate))
+        ok = self._load(self.fw.network_open(exits, pol.mesh, allowed, p, gate=gate),
+                        gate[0] if gate else "")
         if not ok:
             # the same answer as node mode: a ruleset that will not load ends
             # in a block, even for a mode that is meant to be open
@@ -4506,7 +4647,8 @@ class KillSwitch:
 
     def _apply_full(self, p, ev, pol=None):
         doh = self.resolver.doh_ips()
-        ok = self._load(self.fw.full(ev, p, doh))
+        gate = self.fw._gate(ev)
+        ok = self._load(self.fw.full(ev, p, doh), gate[0] if gate else "")
         if not ok:
             # The transaction rolled back — whatever was loaded before is still
             # loaded, and if that was nothing we are wide open. Blocking is the
@@ -4772,8 +4914,9 @@ class LinkMonitor:
     Do not remove this again.
     """
 
-    def __init__(self, poke):
+    def __init__(self, poke, at_once=lambda _line: None):
         self.poke = poke
+        self.at_once = at_once              # called with every line, on our thread
         self._proc = None
         self._queued = False
         self._start()
@@ -4782,7 +4925,8 @@ class LinkMonitor:
         try:
             self._proc = subprocess.Popen(
                 ["ip", "-o", "monitor", "link", "addr", "route"],
-                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                errors="replace")
         except OSError as e:
             log(f"ip monitor unavailable ({e}) — reconcile loop only")
             return False
@@ -4795,12 +4939,20 @@ class LinkMonitor:
         return False
 
     def _reader(self, proc):
-        for _line in proc.stdout:
+        for line in proc.stdout:
+            self._tell(line)
             if not self._queued:              # one wake-up per burst is enough
                 self._queued = True
                 GLib.idle_add(self._deliver)
+        self._tell(None)
         proc.wait()
         GLib.idle_add(self._died)
+
+    def _tell(self, line):
+        try:
+            self.at_once(line)
+        except Exception as e:  # noqa: BLE001 — this thread must go on reading
+            log(f"link event failed — {type(e).__name__}: {e}")
 
     def _deliver(self):
         self._queued = False
@@ -4809,6 +4961,7 @@ class LinkMonitor:
 
     def _died(self):                          # monitor died — never go deaf
         log("ip monitor ended — restarting in 2s")
+        self.poke()                         # nothing was watched for a moment
         GLib.timeout_add_seconds(2, self._start)
         return False
 
@@ -4847,7 +5000,7 @@ class Service:
         try:
             self.monitor = NMMonitor(self.bus, self.debounce.poke)
             # the kernel is the authority on whether a tunnel is actually alive
-            self.links = LinkMonitor(self.debounce.poke)
+            self.links = LinkMonitor(self.debounce.poke, self.ks.link_event)
         except Exception as e:  # noqa: BLE001 — a deaf daemon still has the tick
             log(f"event monitors failed to start ({e}) — reconcile loop only")
         GLib.timeout_add_seconds(RECONCILE_SEC, self._reconcile)
@@ -4940,6 +5093,9 @@ class Service:
                 # compare against yet. Take the baseline with one quiet sync —
                 # calling that "drift" put a false alarm in the journal fifteen
                 # seconds after every start.
+                self._on_event()
+            elif Net.gate_moved():
+                self.ks.cut_gate(f"{Net.gate_ip} on {Net.gate_dev} is another machine now")
                 self._on_event()
             elif Net.fingerprint() != self._fp:
                 log("reconcile: network drifted without an event — re-syncing")
@@ -5048,7 +5204,7 @@ class Service:
             self.ks.confirm()
             return None
         if method == "GetStatus":
-            s = dict(self.ks.status)
+            s = dict(self.ks.status, version=VERSION)
             # INVARIANT 4/5: never serve a stale `enforcing` — ask the kernel at
             # read time, so a table that disappeared since the last apply shows
             # up right here instead of at the next tick.

@@ -192,7 +192,7 @@ until the network sends a different one. The file itself is not touched.
 
 A file with any field the kill switch cannot use is refused as a whole. It is
 not half applied. The same goes for a file that is not valid JSON, is larger
-than 64 KiB, is a symbolic link, or can be written by a user other than root.
+than 256 KiB, is a symbolic link, or can be written by a user other than root.
 
 When a file is refused, the last good policy stays in force: the kill switch
 never opens up because of a bad file. The reason is in the journal

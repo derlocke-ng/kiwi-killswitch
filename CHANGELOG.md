@@ -3,6 +3,27 @@
 Releases of kiwi-killswitch. The newest is on top; its heading is the
 version in kiwi.manifest.
 
+## 0.4.5 — 2026-12-22
+
+A security fix for everybody who uses a trusted kiwi-node or a network's
+gateway; please update.
+
+- **Another LAN with the same router address got traffic for about a
+  second.** After a change from a trusted gateway's LAN to a LAN whose router
+  has the same IP address, the old rules stayed until the kill switch had
+  looked at the new network, and traffic could leave through that router. The
+  gateway's rules now go the moment the network card loses its link or its
+  address, and return when the gateway has been recognised again.
+- **A cable that is out for a few seconds ends the trust in a network's
+  gateway.** NetworkManager treats that as the same connection, so a check of
+  the old LAN still counted for a new one.
+- **A gateway that turns into another machine is noticed**, also when the LAN
+  is swapped behind a switch and this computer keeps its link. See
+  [Known limits](docs/limits.md#known-limits).
+- A network with several masters can have up to 256 gateways and 64 ranges
+  for each master ([The file](docs/network-masters.md#the-file)).
+- `kiwi-killswitch status` shows the `version`.
+
 ## 0.4.4 — 2026-12-22
 
 Security fixes; please update.

@@ -5,6 +5,35 @@ as the code.
 
 ## Done
 
+### 2026-12-22 — a trusted gateway was let out for a second after the LAN had changed
+
+Found with kiwi-server's session in a sealed lab on the dev VM: a container
+with real NetworkManager, resolved, kiwi-server's agent and the kill switch,
+a good LAN, and a hostile one whose router has the gateway's IP and MAC.
+Everything that leaves the card is captured outside the container.
+
+- **The leak:** connected to the hostile LAN, a program's TCP connection went
+  out through its router 1.4 s after the new lease, twice in two runs. Events
+  are debounced (1.2 s, up to 5), and the old rules named the next hop by
+  address only. The gateway's rules now stand in chains of their own
+  (`via_gate`, `via_gate_dns`), and `KillSwitch.link_event` empties them from
+  `LinkMonitor`'s thread when the card loses its link or its IPv4 address, or
+  when nobody watches any more. An apply that was already running empties them
+  again (`_ended` against `_ended_then`). Not on a deleted default route:
+  NetworkManager swaps it when the metric changes.
+- **The same activation on another LAN.** NetworkManager keeps an activation
+  when a cable is out for a few seconds (8 s in the lab), so `verified` still
+  counted. It now carries `link_losses`, the kernel's count of lost links; a
+  record without it is held to the count first seen.
+- **A LAN swapped behind a switch** gives no event at all. Every 15 s the
+  daemon compares the MAC the kernel uses for the gateway (`Net.gate_moved`);
+  measured 30 s, since the kernel asks for the address again only after a while.
+  With a copied MAC only the agent can tell: it repeats its check.
+- Limits for a network of many sites: 256 gateways, 64 ranges for each master,
+  256 KiB. `version` in the status, for the agent.
+- `gateway` is a reserved word in nft: a chain cannot have that name.
+- Lab: new group `gatecut`.
+
 ### 2026-12-22 — findings of an outside security scan
 
 Each reproduced on 0.4.3 with real packets first, then fixed.

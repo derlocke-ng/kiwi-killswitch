@@ -55,9 +55,14 @@ computer, a file that cannot be used, and a file that goes away
 | `masters` | 1 to 8 masters. Each has a `name`, its connection `vpn` (WireGuard), its VPN ranges `mesh` (at least one), its resolvers `dns`, which must lie in its own ranges, and its DNS `domains`. No two masters may share a name, a connection, a range or a domain. |
 | `prefer` | The master whose resolvers get every name while no master is the default route: on a gateway's LAN, and in `network` mode. Optional; the first master when it is left out. |
 | `gateways` | As in version 1, plus an optional `check`: up to 4 `address:port` (TCP) where the agent checks that this LAN is the network's own. |
-| `verified` | Optional. The agent's record that it checked a gateway: the gateway's `name`, the network card (`device`), that card's NetworkManager activation (`nmcli -g GENERAL.CON-PATH device show <device>`) and NetworkManager's current run (`nm_invocation`: `systemctl show -p InvocationID --value NetworkManager.service`). All four are required. |
+| `verified` | Optional. The agent's record that it checked a gateway: the gateway's `name`, the network card (`device`), that card's NetworkManager activation (`nmcli -g GENERAL.CON-PATH device show <device>`) and NetworkManager's current run (`nm_invocation`: `systemctl show -p InvocationID --value NetworkManager.service`). All four are required. A fifth, `link_losses`, is optional: how often that card had lost its link when the check began ([Recognising home](#recognising-home)). |
 
 A master's server addresses are read from its connection, as in version 1.
+
+A file can hold up to 8 masters with 64 ranges, 8 resolvers and 32 domains
+each, and 256 gateways with 16 MAC addresses and 4 `check` addresses each. It
+can be up to 256 KiB. A file over one of these limits is refused as a whole.
+Versions before 0.4.5 accept 32 gateways, 32 ranges and 64 KiB.
 
 ## Which master carries traffic
 
@@ -72,7 +77,8 @@ them. For the agent there are two more fields:
   within about 15 seconds.
 - `network_gateway`: `trusted`, or why no gateway is trusted now: `not
   checked`, `checked before NetworkManager last started`, `<card> was
-  connected again since the check`, `<gateway> does not answer on <card>`.
+  connected again since the check`, `<card> lost its link since the check`,
+  `<gateway> does not answer on <card>`.
   Empty when the network has no gateways.
 
 - Every name is looked up at that master's resolvers, inside its connection.
@@ -105,16 +111,26 @@ A gateway's address and MAC address can be copied by any LAN. With version
 1. it answers at its address with one of its MAC addresses, as in version 1;
 2. `verified` names it, on the network card it answers on;
 3. NetworkManager is still in the run `verified` records, and that card is
-   still in the activation it records.
+   still in the activation it records;
+4. the card has not lost its link since the check.
 
 Unplugging the cable, reconnecting, resuming from sleep or joining other
 Wi-Fi gives the card a new activation. From that moment the gateway is not
 trusted, before the agent has written anything. NetworkManager numbers its
 activations from 1 again whenever it starts, so after a reboot or a restart
 of NetworkManager the same activation path can come back; its run is new
-then, so an old record never counts. Until the agent has checked
-the LAN again and written a new record, `full` goes through the masters, or
-blocks.
+then, so an old record never counts.
+
+NetworkManager keeps an activation when a cable is out for a few seconds
+only, and the cable may be in another LAN afterwards. So `link_losses` counts
+too: the kernel's `carrier_down_count` of the card, plus that of every device
+directly under it when the card is a bridge or a bond. When the count is no
+longer the one in the record, the gateway is not trusted. Without
+`link_losses` in the record, the count from when the kill switch first saw
+the record's activation is used.
+
+Until the agent has checked the LAN again and written a new record, `full`
+goes through the masters, or blocks.
 
 The agent's check needs to reach the LAN while the kill switch is armed. For
 each gateway that answers with one of its MAC addresses but is not verified,
@@ -136,8 +152,19 @@ node.
 - When adding a master, write the file first and bring the connection up
   after; its handshake needs the kill switch to know the server. When
   removing one, bring the connection down first and write the file after.
-- After each check of a LAN, write `verified` with all four values read at
-  the time of the check, or leave it out if the check failed.
+- After each check of a LAN, write `verified` with all its values read at the
+  time of the check, or leave it out if the check failed. Read `link_losses`
+  before the check starts, so that a link lost during the check counts:
+
+  ```bash
+  cat /sys/class/net/<device>/carrier_down_count \
+      /sys/class/net/<device>/lower_*/carrier_down_count 2>/dev/null \
+      | awk '{s += $1} END {print s + 0}'
+  ```
+
+- Check the LAN again when the card has lost its link, and at regular times
+  while a gateway carries the Internet: when a LAN is swapped behind a switch,
+  nothing on this computer changes.
 - Follow the mode: in `own` and `off` bring the masters' connections down,
   and in `full` and `network` up. The kill switch does this for a version 1
   file's connection; with version 2 it changes none. The mode is in the

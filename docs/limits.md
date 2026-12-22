@@ -41,6 +41,13 @@ rules again, but there is no reason to open that gap.
   networks behind it under Always-Allowed Destinations. For IPv6 the gateway
   has to be the IPv6 router too, with the same MAC address; otherwise there is
   no IPv6 there, and programs use IPv4.
+- **A LAN that is swapped behind a switch looks unchanged to this computer.**
+  The network card keeps its link, so nothing tells the kill switch. If the
+  new LAN's router has the trusted gateway's address but another MAC address,
+  the kill switch notices within about a minute: this computer has to ask for
+  the address again first. If the MAC address is copied as well, it does not
+  notice; on a Kiwi network with several masters, the network's agent can, by
+  repeating its check.
 - **Allow the Local Network** means private ranges only. A network that
   calls a public range "local" is not believed. Add such a range under
   Always-Allowed Destinations if you really mean it.
