@@ -77,7 +77,7 @@ PRIO = -10
 
 # In GetStatus, for programs that depend on what this version can do. The same
 # as in kiwi.manifest; tests/lab.py compares them.
-VERSION = "0.4.5"
+VERSION = "0.4.6"
 
 DEBOUNCE_MS = 1200        # collapse event bursts
 DEBOUNCE_MAX_MS = 5000    # ...but never sit on a pending event longer than this
@@ -4175,6 +4175,21 @@ class KillSwitch:
                 self.cut_gate()
         return ok
 
+    def reassert(self):
+        """A table was deleted from the firewall. If it was ours, load the same
+        rules again before anything else is worked out: a program that flushes
+        the ruleset (`systemctl restart nftables` does) left this computer
+        open until the next regular check, up to 15 s. True if it was."""
+        text = self._loaded
+        if not self.cfg["armed"] or nft_present(
+                netdev=bool(text) and f"table netdev {NETDEV_TABLE} {{" in text):
+            return False
+        log("our ruleset was deleted — loading it again")
+        with self._lock:
+            if not (text and nft_apply(text)):
+                self._load_fallback()
+        return True
+
     def link_event(self, line):
         """Every line of `ip monitor`, on LinkMonitor's thread, at once; None
         when it ended. Everything else waits until a burst of events is over
@@ -4898,6 +4913,54 @@ class NMMonitor:
                                  lambda *_: poke())
 
 
+class TableMonitor:
+    """Hear from the kernel when a firewall table is deleted.
+
+    A plain netlink socket, not `nft monitor`: one message type is all we need,
+    and there is no output format to depend on. Our own reloads delete a table
+    too, inside one transaction; whoever is poked asks whether ours is there."""
+
+    GROUP = 7                               # NFNLGRP_NFTABLES
+    DELTABLE = 10 << 8 | 2                  # NFNL_SUBSYS_NFTABLES, NFT_MSG_DELTABLE
+
+    def __init__(self, poke):
+        self.poke = poke
+        self._queued = False
+        self._sock = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 12)  # NETLINK_NETFILTER
+        self._sock.bind((0, 1 << (self.GROUP - 1)))
+        threading.Thread(target=self._reader, daemon=True).start()
+
+    @classmethod
+    def deleted(cls, buf):
+        """Whether these netlink messages delete a table."""
+        while len(buf) >= 16:
+            size, kind = struct.unpack("=IH", buf[:6])
+            if kind == cls.DELTABLE:
+                return True
+            if size < 16:
+                return False
+            buf = buf[(size + 3) & ~3:]
+        return False
+
+    def _reader(self):
+        while True:
+            try:
+                hit = self.deleted(self._sock.recv(65536))
+            except OSError as e:
+                if e.errno != errno.ENOBUFS:
+                    log(f"firewall events ended ({e}) — reconcile loop only")
+                    return
+                hit = True                  # more than fits: some were lost
+            if hit and not self._queued:
+                self._queued = True
+                GLib.idle_add(self._deliver, priority=GLib.PRIORITY_HIGH)
+
+    def _deliver(self):
+        self._queued = False
+        self.poke()
+        return False
+
+
 class LinkMonitor:
     """React to kernel link/address/route changes.
 
@@ -5001,6 +5064,7 @@ class Service:
             self.monitor = NMMonitor(self.bus, self.debounce.poke)
             # the kernel is the authority on whether a tunnel is actually alive
             self.links = LinkMonitor(self.debounce.poke, self.ks.link_event)
+            self.tables = TableMonitor(self._table_deleted)
         except Exception as e:  # noqa: BLE001 — a deaf daemon still has the tick
             log(f"event monitors failed to start ({e}) — reconcile loop only")
         GLib.timeout_add_seconds(RECONCILE_SEC, self._reconcile)
@@ -5055,6 +5119,11 @@ class Service:
 
     def _on_acquired(self, _conn, name):
         log(f"owning {name} on the system bus")
+
+    def _table_deleted(self):
+        if self.ks.reassert():
+            self._on_event()
+            self._emit_changed()
 
     def _on_event(self):
         self._fp = Net.fingerprint()          # we are acting on this state now

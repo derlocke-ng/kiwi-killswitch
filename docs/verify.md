@@ -237,11 +237,16 @@ again starts the deadline again, even for a setup that was confirmed before.
 ## 12. The ruleset is removed
 
 ```bash
-sudo nft delete table inet kiwi_ks
-kiwi-killswitch status      # enforcing=false, "NOT PROTECTED", immediately
-sleep 17
-kiwi-killswitch status      # loaded again
+sudo nft delete table inet kiwi_ks; sleep 0.5; sudo nft list table inet kiwi_ks | head -3
+kiwi-killswitch status      # enforcing=true
+journalctl -u kiwi-killswitchd -n 5      # "our ruleset was deleted — loading it again"
+sudo nft flush ruleset; sleep 0.5; sudo nft list table inet kiwi_ks | head -3
 ```
+
+The rules are back both times.
+
+`nft flush ruleset` also removes the tables of other programs. Bring
+firewalld's back with `sudo systemctl restart firewalld`.
 
 ## 13. firewalld runs beside it
 

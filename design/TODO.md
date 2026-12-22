@@ -5,6 +5,17 @@ as the code.
 
 ## Done
 
+### 2026-12-22 — deleted rules came back only at the next tick
+
+kiwi-server's session deleted the table as root on a test desktop: 8 s open in
+one run, 1 s in the next, depending on where in the 15 s the tick was. It does
+not take an attacker: `nft flush ruleset` and stopping `nftables.service` do
+it. `TableMonitor` now listens on a netlink socket (NFNLGRP_NFTABLES) for
+deleted tables, and `KillSwitch.reassert` loads the text that was in force
+before anything is worked out again. Dev VM: 5 to 16 ms. The tick stays as the
+safety net. Each of our own reloads is heard as well and costs one `nft list`.
+Lab: `monitor` +12.
+
 ### 2026-12-22 — a trusted gateway was let out for a second after the LAN had changed
 
 Found with kiwi-server's session in a sealed lab on the dev VM: a container

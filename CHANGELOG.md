@@ -3,6 +3,14 @@
 Releases of kiwi-killswitch. The newest is on top; its heading is the
 version in kiwi.manifest.
 
+## 0.4.6 — 2026-12-22
+
+- **Deleted firewall rules are back at once.** When another program removed
+  the kill switch's rules, for example a restart of `nftables.service`,
+  traffic was not filtered until the next check, up to 15 seconds later. The
+  kernel now tells the daemon, and it loads the same rules again within a
+  fraction of a second.
+
 ## 0.4.5 — 2026-12-22
 
 A security fix for everybody who uses a trusted kiwi-node or a network's
