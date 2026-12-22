@@ -184,7 +184,8 @@ def states(app):
                       if k in win._settings)
                   and "Set by your network" in (group_note(win, win.own_group) or "")
                   and win._settings["hardening"].row.get_sensitive()
-                  and not win._settings["mgmt_subnets"].row.get_sensitive()
+                  and win._settings["mgmt_subnets"].row.get_sensitive()
+                  and "only to get in" in (group_note(win, group_of(win, "mgmt_subnets")) or "")
                   and win._settings["allow_in_ports"].row.get_sensitive(),
                   group_note(win, win.own_group))
         else:
@@ -453,9 +454,9 @@ def notes(app):
     win.destroy()
 
     win = window(FakeDaemon(NET_CASES[7][1]), app)
-    check("locked: the network's refusals, with what stays",
+    check("locked: the network's refusals, and that one's own values are kept but not used",
           group_note(win, win.own_group) == "Set by your network."
-          and "a value already set stays" in (group_note(win, group_of(win, "allow_lan")) or "")
+          and "kept, but not used here" in (group_note(win, group_of(win, "allow_lan")) or "")
           and "never turns this computer off" in (group_note(win, group_of(win, "deadman_sec")) or "")
           and "does not allow Standard" in (group_note(win, group_of(win, "hardening")) or ""))
     win.destroy()

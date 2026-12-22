@@ -581,10 +581,16 @@ connection, with the person's settings, which is `own`.
 
 The mesh routes are there because NetworkManager adds **no** peer route for a
 WireGuard peer with `AllowedIPs 0.0.0.0/0` when `never-default` is set, so network
-mode would otherwise route nothing into the tunnel. A mesh subnet that overlaps a
-network the computer is attached to (not counting tunnels) is left out of the
-block: a gateway's LAN inside the mesh, or a hotel using the same 10.x range,
-would otherwise be cut off, DHCP included.
+mode would otherwise route nothing into the tunnel. A LAN that overlaps a mesh
+subnet opens nothing: whoever runs a LAN picks its range, and until 0.4.3 a
+hostile one opened the mesh by claiming it. What stays open is the gateway
+(`rt ip nexthop`), DHCP, and the networks this computer makes itself
+(`Net.own_subnets`, each pinned to its device).
+
+A gateway as the exit is an address, not a card (`Firewall._gate_matches`): the
+next hop the kernel picked has to be the gateway, or the destination a device in
+the LAN's private range. This holds in `output`, for established connections and
+in `forward`.
 
 DNS follows the mode, with no separate switch: in both `full` and `network`
 every name goes to the network's resolvers, because they carry the network's

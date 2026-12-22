@@ -3,6 +3,38 @@
 Releases of kiwi-killswitch. The newest is on top; its heading is the
 version in kiwi.manifest.
 
+## 0.4.4 — 2026-12-22
+
+Security fixes; please update.
+
+- **At a trusted kiwi-node or a network's gateway, traffic leaves only through
+  that gateway.** Before, everything on that network card was let out, so
+  another router on the same LAN, a forged route or a forged IPv6 router could
+  carry traffic around it, from containers as well.
+- **"Only its networks" blocks all of the VPN's networks while it is down.**
+  The first network among the connection's own routes was left out, so traffic
+  to it could leave over the LAN.
+- **A locked computer ignores exemptions that were set before the lock**:
+  Always-Allowed Destinations, Allow the Local Network, Standard hardening and
+  the auto-disarm timer. They are kept, and count again when the lock ends.
+- **SSH from the LAN to a locked computer is a setting of its own now.**
+  Management Networks can be set there, and only let you in: the computer
+  answers those networks on the open inbound ports and opens no connection to
+  them. Only private networks are accepted. See
+  [A locked computer](docs/network.md#a-locked-computer).
+- **A LAN that uses the same addresses as your VPN's networks no longer opens
+  them.** Devices on that part of the LAN cannot be reached; the status says
+  so, and Always-Allowed Destinations can name them.
+- **IPv6 through a trusted gateway**, when the gateway is the IPv6 router too:
+  the kill switch compares the MAC addresses. Allow the Local Network covers
+  the LAN's private IPv6 addresses, IPv6 management networks stay off the VPN,
+  and the block at boot no longer stops IPv6 from finding its neighbours.
+- **No more waiting for IPv6 that cannot work.** With a VPN that carries no
+  IPv6, programs waited seconds for each site that has it. They are refused at
+  once now, and use IPv4.
+- Lists, values and trusted nodes have an upper limit. A trusted node's
+  gateway address has to be IPv4.
+
 ## 0.4.3 — 2026-12-19
 
 - **On a network with several masters, names no longer go to a master that

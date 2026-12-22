@@ -409,6 +409,7 @@ check "network: not a kill switch (state dns-only)" wait_is state dns-only 20
 wait_for 45 active >/dev/null
 check "...names go to the network (dns_path network)" wait_is dns_path network 30
 seen=$(ip_seen)
+echo "   the Internet sees ${seen:-(nothing)}, by the route: $(ip route get 1.1.1.1 | head -1)"
 check "the Internet goes direct: this machine's own address ($real)" test -n "$real" -a "$seen" == "$real"
 check "the mesh goes into $CONN" routed_into "$meshhost" "$CONN"
 # NetworkManager pushes its own view to resolved after a (re)activation; the
@@ -466,6 +467,18 @@ check "kiwi-killswitch mode own is refused: no own VPN on a managed computer" no
 check "kiwi-killswitch vpn $OWN is refused" not "$CLI" vpn "$OWN"
 check "kiwi-killswitch disarm is refused" not "$CLI" disarm
 check "...and it is still armed in full" status_has "network_mode = full"
+if [[ -n $mgmt ]]; then
+    # over SSH, this session itself is the test: it goes on through the lock
+    check "your management network $first is a way in only: the inbound ports' answers" \
+          sh -c "nft list chain inet kiwi_ks output | grep 'daddr $first ' | grep -q 'ct direction reply accept comment \"way in\"' &&
+                 ! nft list chain inet kiwi_ks output | grep -q 'comment \"mgmt\"'"
+    if [[ -n ${client:-} ]]; then
+        check "...this computer cannot connect to the one you came from" \
+              not timeout 3 bash -c "exec 3<>/dev/tcp/$client/22"
+        sleep 6             # time to log in a second time, from outside
+    fi
+fi
+check "a management network that is not private is refused" not "$CLI" set mgmt_subnets 0.0.0.0/1
 
 # ---- a broken file -------------------------------------------------------------------
 say "a broken file (a gateway without MACs)"

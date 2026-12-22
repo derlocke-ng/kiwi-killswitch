@@ -453,6 +453,28 @@ current uplink, and plays the network's agent:
 On every exit the policy, the clones, the pinned routes and the safety net
 are removed, and the switch is left armed or disarmed as it was found.
 
+## 22. A trusted gateway, and nothing beside it
+
+`tests/hw-gateway.sh` checks that a trusted node is the way out by its
+address, and not its whole LAN. It is for a test machine whose default route
+goes through a gateway with Internet access. Start with the kill switch
+disarmed and, over SSH, from another network card than the one with the
+default route:
+
+```bash
+sudo tests/hw-gateway.sh
+```
+
+It trusts the current gateway for the length of the test. First it shows that
+every path delivers without the kill switch: the Internet, a route through
+another router on the same LAN, an Internet address claimed to be a device on
+this LAN, and the same from a container. Armed, only the path through the
+gateway may work, for the computer and for the container. IPv6 through a
+router that is not the gateway is refused at once; one with the gateway's MAC
+address is let out. Then it disconnects the card, which has to block everything, and
+connects it again. Expect only PASS lines. The node, the routes and your
+settings are put back at the end.
+
 ## Recovery
 
 If a check locks you out, [Recovery](recovery.md) has every way back, from

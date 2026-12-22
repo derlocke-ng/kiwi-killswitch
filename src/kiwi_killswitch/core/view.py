@@ -31,7 +31,7 @@ OWN_KEYS = (
     "dns_dot",
     "dns_search",
 )
-LOCK_KEYS = ("bypass_subnets", "allow_lan", "mgmt_subnets", "developer_mode", "deadman_sec")
+LOCK_KEYS = ("bypass_subnets", "allow_lan", "developer_mode", "deadman_sec")
 KILL_KEYS = (
     "bypass_subnets",
     "allow_lan",
@@ -263,9 +263,8 @@ SPLIT = {  # your own connection with "Only its networks" (design/ARCHITECTURE.m
 NODE = "not used: with node access the Internet stays open"
 NODE_DNS = "not used: with node access every lookup goes to the trusted node"
 LOCK_WORDS = {  # refused on a locked computer
-    "bypass_subnets": "Set by your network; a value already set stays",
-    "allow_lan": "Set by your network; a value already set stays",
-    "mgmt_subnets": "Set by your network; a value already set stays",
+    "bypass_subnets": "Set by your network; yours is kept, but not used here",
+    "allow_lan": "Set by your network; yours is kept, but not used here",
     "developer_mode": "Set by your network; the timer never turns this computer off",
     "deadman_sec": "Set by your network; the timer never turns this computer off",
 }
@@ -285,6 +284,8 @@ def unused(key: str, st: dict, cfg: dict) -> str:
     kind, _vpn = pick(st, cfg)
     if is_locked(st) and key == "hardening":
         return "your network does not allow Standard; Strict and Paranoid apply"
+    if is_locked(st) and key == "mgmt_subnets":
+        return "private networks only, and only to get in: this computer connects to nothing there"
     if kind == "net":
         if key in STORED:
             return STORED[key].format(net=net)

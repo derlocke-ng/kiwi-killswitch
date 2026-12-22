@@ -180,8 +180,37 @@ NET_DECIDES = ("vpn", "mode", "trusted_node", "auto_node", "dns_mode",
 # the tunnel or switch the protection off unattended. Picking `off` is refused
 # there; a bypass of 0.0.0.0/0 or a deadman timer would be the same thing by
 # another name. (hardening=standard is checked by value: it reopens forwarding.)
-LOCK_DECIDES = ("bypass_subnets", "allow_lan", "mgmt_subnets", "developer_mode",
+LOCK_DECIDES = ("bypass_subnets", "allow_lan", "developer_mode",
                 "deadman_sec")
+
+
+
+# What IPv6 needs on its own link, as ARP is for IPv4. The listener reports are
+# for the switch: one that filters multicast stops passing us neighbour
+# solicitations without them, and IPv6 dies some minutes after arming.
+ND_OUT = "nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit, mld2-listener-report"
+
+
+def locked_settings(p):
+    """The settings a locked computer goes by: the person's, without those that
+    let traffic out around the network or end the protection.
+
+    Refusing to change them is not enough: one set before the network locked
+    the computer stayed in force, and a bypass of 0.0.0.0/0 was a way out under
+    a status that said "blocking". They stay stored and count again when the
+    lock ends.
+
+    Whoever administers the computer can still get in, if they say from
+    where: the management networks that are private ranges become `ways_in`,
+    for which only the answers of the inbound ports go out
+    (Firewall._way_in_rules). Nothing on this computer can open a connection
+    to them, so they may also be set while it is locked."""
+    private = [n for n in subnets_of(p.get("mgmt_subnets", "")) if is_private_net(n)]
+    return dict(p, bypass_subnets="", allow_lan=False, mgmt_subnets="",
+                ways_in=" ".join(private),
+                developer_mode=False, deadman_sec=0,
+                hardening="strict" if p.get("hardening") == "standard" else p.get("hardening"))
+
 
 # Our management pins carry an explicit metric so they are identifiable and can
 # be deleted precisely. See KillSwitch._del_one_mgmt_route for why that matters.
@@ -294,6 +323,17 @@ def nft_present(netdev=False):
             or run(["nft", "list", "table", "netdev", NETDEV_TABLE]).returncode == 0)
 
 
+# What a real LAN uses: RFC 1918 and link-local, and for IPv6 unique local (ULA)
+PRIVATE_NETS = [ipaddress.ip_network(n) for n in
+                ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16",
+                 "fc00::/7", "fe80::/10")]
+
+
+def is_private_net(subnet):
+    net = ipaddress.ip_network(subnet, strict=False)
+    return any(net.version == p.version and net.subnet_of(p) for p in PRIVATE_NETS)
+
+
 def is_ipv6(a):
     return ":" in a
 
@@ -397,6 +437,16 @@ _PATH_RE = re.compile(r"^/[A-Za-z0-9._~/\-]{0,200}$")
 _MAC_RE = re.compile(r"^([0-9a-f]{2}:){5}[0-9a-f]{2}$")
 
 
+# Each value is checked one by one below; these bound how much of it there can
+# be. The whole configuration is copied and written on every change, so without
+# them a `wheel` process, which needs no password, could fill the daemon's
+# memory and the disk with entries that are each fine.
+MAX_VALUE = 16384       # characters in one setting
+MAX_ENTRIES = {"allow_in_ports": 128, "doh_servers": 16}    # in one list; else:
+MAX_LIST_ENTRIES = 256
+MAX_NODES = 64
+
+
 def _has_ctl(s):
     return any(ord(c) < 32 or ord(c) == 127 for c in s)
 
@@ -411,8 +461,14 @@ def clean_setting(key, value):
     how a typo in a port list once left an armed machine with no table at all.
     """
     v = str(value)
+    if len(v) > MAX_VALUE:
+        raise ValueError(f"{key}: too long (up to {MAX_VALUE} characters)")
     if _has_ctl(v):
         raise ValueError(f"{key}: control characters are not allowed")
+    if key in ("bypass_subnets", "mgmt_subnets", "allow_in_ports", "doh_servers", "dns_search"):
+        most = MAX_ENTRIES.get(key, MAX_LIST_ENTRIES)
+        if len(_tokens(v)) > most:
+            raise ValueError(f"{key}: too many entries (up to {most})")
     if key == "vpn":
         # A NetworkManager connection name is nearly free-form and only ever
         # travels as one argv element — but a leading dash would be read as an
@@ -498,6 +554,9 @@ def clean_node(node):
         raise ValueError("node name required (up to 64 printable characters)")
     if not is_literal_ip(out["ip"]):
         raise ValueError(f"not an IP address: {out['ip'] or '(empty)'}")
+    if is_ipv6(out["ip"]):
+        raise ValueError("a node is known by its gateway's IPv4 address; "
+                         "its IPv6 is then recognised by itself")
     out["ip"] = str(ipaddress.ip_address(out["ip"]))
     out["mac"] = out["mac"].lower().replace("-", ":")
     if out["mac"] and not _MAC_RE.match(out["mac"]):
@@ -532,6 +591,8 @@ def clean_split(entry):
         out["subnets"] = " ".join(subnets)
     if "domains" in entry:
         doms = []
+        if len(entry["domains"]) > MAX_VALUE or len(_tokens(entry["domains"])) > MAX_LIST_ENTRIES:
+            raise ValueError(f"domains: too many (up to {MAX_LIST_ENTRIES})")
         for tok in _tokens(entry["domains"]):
             t = tok.lstrip("~").rstrip(".").lower()
             if not t or not _HOST_RE.match(t):
@@ -1262,17 +1323,6 @@ class Config:
         """The effective settings, as a plain dict. Never a live reference."""
         return {k: self[k] for k in SETTABLE}
 
-    def flat(self):
-        """The settings as strings, for D-Bus.
-
-        This is what is IN EFFECT — staged changes are deliberately not merged
-        in. `kiwi-killswitch config` showing a value that is not actually
-        enforced yet is precisely the confusion the staging model exists to
-        prevent. Callers that want the prospective view read GetPending too and
-        overlay it themselves, which is what the settings app does so it can
-        mark those rows."""
-        return {k: self._str(self[k]) for k in SETTABLE}
-
     # ---- staging ----
     def set_pending(self, key, value):
         if key not in SETTABLE:
@@ -1745,39 +1795,92 @@ class Net:
                 out.append((gw, dev, metric))
         return sorted(out, key=lambda r: r[2])
 
+    # the uplink of the gateway in use: its IPv6 routers' MACs are watched
+    gate_dev = ""
+
     @staticmethod
-    def physical_gw():
+    def routers6():
+        """[(address, device)] of every IPv6 default route, in the order the
+        kernel lists them; several routers can share one route."""
+        out = []
+        for ln in run(["ip", "-6", "-o", "route", "show", "default"]).stdout.splitlines():
+            f = ln.replace("\\", " ").split()
+            out += [(f[i + 1], f[i + 3]) for i in range(len(f) - 3)
+                    if f[i] == "via" and f[i + 2] == "dev" and is_literal_ip(f[i + 1])]
+        return list(dict.fromkeys(out))
+
+    @staticmethod
+    def router6_mac(addr, dev):
+        """Who an IPv6 router's packets really go to. `use` has the kernel ask,
+        since nothing we send would get far enough to make it."""
+        for wait in (0, 0.1, 0.2):
+            time.sleep(wait)
+            p = run(["ip", "-6", "neigh", "show", addr, "dev", dev]).stdout.split()
+            if "lladdr" in p[:-1]:
+                return p[p.index("lladdr") + 1].lower()
+            if not wait:
+                run(["ip", "-6", "neigh", "replace", addr, "dev", dev, "use"])
+        return ""
+
+    @staticmethod
+    def physical_gw(six=False):
         """The uplink *underneath* any tunnel. Management routes must use this,
         else they follow a full-tunnel default route into the VPN and the box
         drops off its admin LAN the moment you arm."""
+        if six:
+            return next(((gw, dev) for gw, dev in Net.routers6() if Net.is_uplink(dev)), ("", ""))
         for gw, dev, _m in Net.default_routes():
             if gw and Net.is_uplink(dev):
                 return gw, dev
         return "", ""
 
     @staticmethod
-    def lan_subnets():
-        """On-link PRIVATE subnets of the uplinks (for allow_lan / netdev).
+    def _without(net, holes):
+        """`net` as the list of networks left when `holes` are cut out of it."""
+        out = [net]
+        for h in holes:
+            left = []
+            for n in out:
+                if n.version != h.version or not n.overlaps(h):
+                    left.append(n)
+                elif h.subnet_of(n) and h != n:
+                    left += n.address_exclude(h)
+            out = left
+        return out
+
+    @staticmethod
+    def lan_subnets(dev="", keep_out=()):
+        """On-link PRIVATE subnets of the uplinks (for allow_lan / netdev), or
+        of one of them. `keep_out`: networks that belong to a VPN. Whoever runs
+        the LAN picks its range, so a range that overlaps one of those must not
+        open it; that part is left out.
 
         Private only, on purpose. "The local network" is whatever the network
         says it is: an access point that leases you 11.0.0.5/1 has just told
         you that half the internet is on-link, and allowing "the LAN" would
         then allow exactly that, around the tunnel (the LocalNet attack from
         TunnelCrack). A real LAN is RFC1918 or link-local; anything else is
-        left out, and can still be added by hand under bypass_subnets."""
+        left out, and can still be added by hand under bypass_subnets. For
+        IPv6 that is unique local (ULA): a router can announce any other prefix
+        as on-link just as easily."""
         out = []
-        for ln in run(["ip", "-o", "-4", "addr", "show", "scope", "global"]).stdout.splitlines():
+        holes = [ipaddress.ip_network(n) for n in map(norm_subnet, keep_out) if n]
+        for ln in run(["ip", "-o", "addr", "show", "scope", "global"]).stdout.splitlines():
             f = ln.split()
-            if len(f) < 4 or not Net.is_uplink(f[1]):
+            if len(f) < 4 or (dev and f[1] != dev) or not Net.is_uplink(f[1]):
                 continue
             try:
                 net = ipaddress.ip_network(f[3], strict=False)
             except ValueError:
                 continue
-            if any(net.subnet_of(p) for p in Net.PRIVATE_V4):
-                out.append(str(net))
+            if is_private_net(net):
+                left = [str(n) for n in Net._without(net, holes)]
+                if left != [str(net)]:
+                    log_once(f"lanvpn:{net}", f"the LAN on {f[1]} ({net}) uses addresses of the "
+                                              "VPN's networks — not opening that part")
+                out += left
             else:
-                log_once(f"lan:{net}", f"allow_lan: leaving out {net} on {f[1]} "
+                log_once(f"lan:{net}", f"the LAN on {f[1]}: leaving out {net} "
                                        "— not a private range")
         return list(dict.fromkeys(out))
 
@@ -1829,32 +1932,34 @@ class Net:
         return False
 
     @staticmethod
-    def local_overlap(subnet):
-        """Does `subnet` overlap a network this machine is attached to through
-        something other than a tunnel?
-
-        A network's mesh may share addresses with the LAN a computer sits on —
-        a gateway's own LAN inside the mesh, or a hotel that happens to use the
-        same 10.x range. Blocking "the mesh off the tunnel" there would block
-        the LAN itself, the gateway and its DHCP included, so such a subnet is
-        left out of the block (and said so). Tunnel links are skipped: the
-        network's own tunnel carries a mesh address by design, and a downed
-        WireGuard link keeps its address."""
-        try:
-            net = ipaddress.ip_network(subnet, strict=False)
-        except ValueError:
-            return False
+    def own_subnets():
+        """[(device, subnet)] of the networks this computer makes itself: a
+        container or VM bridge, on no network card and no tunnel. Nobody on the
+        LAN has a say in these."""
+        out = []
         for ln in run(["ip", "-o", "addr", "show", "scope", "global"]).stdout.splitlines():
             f = ln.split()
-            if len(f) < 4 or Net.is_tunnel(f[1].split("@")[0]):
+            dev = f[1].split("@")[0] if len(f) > 3 else ""
+            if not valid_iface(dev) or dev == "lo" or Net.is_tunnel(dev) or Net.is_uplink(dev):
                 continue
-            try:
-                local = ipaddress.ip_network(f[3], strict=False)
-            except ValueError:
-                continue
-            if local.version == net.version and local.overlaps(net):
-                return True
-        return False
+            sn = norm_subnet(f[3])
+            if sn:
+                out.append((dev, sn))
+        return list(dict.fromkeys(out))
+
+    @staticmethod
+    def lan_overlap(subnets):
+        """The uplinks' own networks that overlap any of `subnets`."""
+        nets = [ipaddress.ip_network(n) for n in map(norm_subnet, subnets) if n]
+        out = []
+        for ln in run(["ip", "-o", "addr", "show", "scope", "global"]).stdout.splitlines():
+            f = ln.split()
+            sn = norm_subnet(f[3]) if len(f) > 3 else ""
+            if sn and Net.is_uplink(f[1].split("@")[0]):
+                local = ipaddress.ip_network(sn)
+                if any(local.version == n.version and local.overlaps(n) for n in nets):
+                    out.append(sn)
+        return list(dict.fromkeys(out))
 
     @staticmethod
     def routed_via_tunnel(subnet):
@@ -1959,6 +2064,10 @@ class Net:
             if field == "wireguard.peers":
                 out = " ".join(m.group(1).replace(";", " ")
                                for m in re.finditer(r"allowed-ips=([^\s,]+)", out))
+            else:
+                # "ipv4.routes:10.1.0.0/16, …": the name goes first, or its
+                # colon sticks to the first network and that one is lost
+                out = out.partition(":")[2].replace("\\:", ":")
             found += Net._PREFIX.findall(out)
         if tun:
             for fam in ("-4", "-6"):
@@ -2037,6 +2146,8 @@ class Net:
         return (run(["ip", "-o", "link", "show", "up"]).stdout
                 + Net._LIFETIME.sub("", run(["ip", "-o", "addr", "show"]).stdout)
                 + run(["ip", "-o", "route", "show", "default"]).stdout
+                + str([(a, d, Net.router6_mac(a, d) if d == Net.gate_dev else "")
+                       for a, d in Net.routers6()])
                 + Net.route_dev() + hotspot_signature())
 
 
@@ -2135,6 +2246,7 @@ class Eval:
         self.vpn_iface = ""         # the protected connection's live tunnel
         self.gw_node = None         # a network gateway (or node) that matched
         self.gw_dev = ""            # ...and the uplink it was found on
+        self.gw_six = []            # ...and its own IPv6 addresses as a router
         # A Kiwi network's gateway is the exit, and the network's own tunnel is
         # up beside it: the mesh goes through the tunnel (see NetConn)
         self.mesh_tun = ""
@@ -2155,6 +2267,8 @@ class Eval:
         self.dns_extra = []
         self.dns_masters = []
         self.dns_own = []
+        # The VPN's own networks: what the LAN says it is never opens these
+        self.vpn_nets = []
         self.check_holes = []
 
 
@@ -2186,6 +2300,8 @@ class Situation:
                           dns_dot=False,
                           dns_search=" ".join("~" + d for d in policy.domains))
             self.nodes = policy.gateways
+            if policy.locked:
+                self.p = locked_settings(self.p)
 
     def _match_node(self, wanted):
         """Find a trusted kiwi-node on ANY uplink we currently have.
@@ -2235,6 +2351,30 @@ class Situation:
                 return n, dev, dev != preferred_dev
         return None, "", False
 
+    @staticmethod
+    def _gate_routers6(node, dev):
+        """The IPv6 routers on `dev` that are the recognised gateway itself.
+
+        A gateway is known by its IPv4 address and its MAC. An IPv6 router
+        announces itself, and anybody on the LAN can; the one whose packets go
+        to the gateway's MAC is the gateway, with the same certainty as over
+        IPv4. Any other stays closed."""
+        macs = [str(m).lower() for m in (node.get("macs") or [node.get("mac")]) if m]
+        out = []
+        for addr, d in Net.routers6():
+            if d != dev:
+                continue
+            if not macs:            # a node known by its address alone
+                macs = [Net.gw_mac(str(node.get("ip", "")), dev)]
+            mac = Net.router6_mac(addr, dev)
+            if mac and mac in macs:
+                out.append(addr)
+            else:
+                log_once(f"six:{addr}:{dev}:{mac}",
+                         f"IPv6 router {addr} on {dev} ({mac or 'no answer'}) is not the "
+                         f"gateway {node.get('name', '')} — no IPv6 through it")
+        return out
+
     def evaluate(self):
         ev = Eval()
         p = self.p
@@ -2260,6 +2400,8 @@ class Situation:
             node, node_dev = None, ""
         ev.node = node
         ev.gw_node, ev.gw_dev = node, node_dev
+        ev.gw_six = self._gate_routers6(node, node_dev) if node else []
+        Net.gate_dev = node_dev if node else ""
 
         # Work out BOTH candidate paths before choosing, because a machine can
         # genuinely have both: sitting on the node's LAN with the VPN also
@@ -2321,6 +2463,10 @@ class Situation:
         # nothing selected and no node -> complete stays False -> block, which
         # is the correct answer, not an error
 
+        if self.policy is not None:
+            ev.vpn_nets = list(self.policy.mesh)
+        elif truthy(p["allow_lan"]) and p["vpn"]:
+            ev.vpn_nets = Net.split_subnets(p["vpn"], ev.vpn_iface)
         self._pick_dns(ev)
         return ev
 
@@ -2499,6 +2645,8 @@ class Firewall:
         rs = [r for r in dict.fromkeys(ev.resolvers or [ev.resolver]) if is_literal_ip(r)]
         if ev.complete and ev.exit_is_tunnel and ev.dns_link == ev.exit_iface:
             return []
+        if ev.complete and not ev.exit_is_tunnel and ev.dns_link in (ev.exit_iface, ev.mesh_tun):
+            return []       # through the gateway, or the network's tunnel beside it
         return rs
 
     def _dns_backstop(self, ev):
@@ -2521,9 +2669,55 @@ class Firewall:
                 '    tcp dport { 53, 853 } counter drop comment "dns backstop"']
         return out
 
+    @staticmethod
+    def _gate(ev):
+        """(uplink, its addresses) of the gateway that is the exit, or None."""
+        ip = str((ev.node or {}).get("ip", ""))
+        if ev.complete and not ev.exit_is_tunnel and valid_iface(ev.exit_iface) \
+                and is_literal_ip(ip) and not is_ipv6(ip):
+            return ev.exit_iface, [ip] + (ev.gw_six if ev.gw_dev == ev.exit_iface else [])
+        return None
+
+    @staticmethod
+    def _gate_matches(gate, keep_out=()):
+        """What "out through this gateway" means, as rule matches.
+
+        The gateway was recognised, not everything on its LAN: a forged IPv6
+        router advertisement, a redirect or a more specific route sends packets
+        out of the same card to somebody else, and an ordinary router beside
+        the gateway carries IPv6 around it without anybody attacking. So the
+        next hop the kernel picked has to be the gateway (for IPv6, a router
+        that is the same machine: Situation._gate_routers6). Devices on the LAN
+        are their own next hop: its private range, less a VPN's own networks
+        (`keep_out`), and link-scope addresses."""
+        dev, hops = gate
+        def fam(a):
+            return "ip6" if is_ipv6(a) else "ip"
+        return ([f'oifname "{dev}" rt {fam(hop)} nexthop {hop}' for hop in hops]
+                + [f'oifname "{dev}" {fam(sn)} daddr {sn}'
+                   for sn in Net.lan_subnets(dev, keep_out)]
+                + [f'oifname "{dev}" ip daddr {{ 224.0.0.0/4, 255.255.255.255 }}',
+                   f'oifname "{dev}" ip6 daddr {{ fe80::/10, ff02::/16 }}'])
+
+    @staticmethod
+    def _way_in_rules(p, ct="ct state established ct direction reply "):
+        """The answers of the inbound ports to a locked computer's management
+        networks. Answers only: conntrack saw the other side open the
+        connection, so this is no way out."""
+        ports = ports_of(p.get("allow_in_ports", ""))
+        if not ports:
+            return []
+        return [f'    {"ip6" if is_ipv6(sn) else "ip"} daddr {sn} tcp sport '
+                f'{{ {", ".join(map(str, ports))} }} {ct}accept comment "way in"'
+                for sn in subnets_of(p.get("ways_in", ""))]
+
     # ---- the full fail-closed ruleset ----
     def full(self, ev, p, doh_ips):
         exits = [ev.exit_iface] if (ev.complete and valid_iface(ev.exit_iface)) else []
+        gate = self._gate(ev)
+        if exits and not ev.exit_is_tunnel and not gate:
+            log("the gateway has no usable address — treating it as no exit")
+            exits = []
         if exits:
             # a version 2 network's other masters: each is the network's own
             # VPN, so the agent can switch between them without new rules —
@@ -2535,9 +2729,11 @@ class Firewall:
         mesh = subnets_of(" ".join(ev.mesh)) if mtun else []
         if not mesh:
             mtun = ""
+        # the exits that are let out as a whole: tunnels
+        tuns = [x for x in exits if not (gate and x == gate[0])]
         bypass = subnets_of(p["bypass_subnets"])
         if truthy(p["allow_lan"]):
-            bypass += Net.lan_subnets()
+            bypass += Net.lan_subnets(keep_out=ev.vpn_nets) + ["fe80::/10"]
         mgmt = subnets_of(p["mgmt_subnets"])
         hardening = p["hardening"] if p["hardening"] in HARDENING_LEVELS else "strict"
         hs = read_hotspot(ev)
@@ -2556,9 +2752,12 @@ class Firewall:
              # binary is not in the Silverblue/Bluefin image, so any code path
              # depending on it is a silent no-op. Pinning fails closed either way.
              "    ct state established,related oifname %s accept"
-             % self._set(["lo"] + exits + ([mtun] if mtun else []))]
-        if exits:
-            o.append(f'    oifname {self._set(exits)} accept comment "exit"')
+             % self._set(["lo"] + tuns + ([mtun] if mtun else []))]
+        if tuns:
+            o.append(f'    oifname {self._set(tuns)} accept comment "exit"')
+        if gate:
+            o += [f'    {m} accept comment "exit"'
+                  for m in self._gate_matches(gate, ev.vpn_nets)]
         if mtun:
             o += self._subnet_rules(mesh, "mesh through the network's tunnel",
                                     tail="", sel="daddr", oif=mtun)
@@ -2577,14 +2776,14 @@ class Firewall:
         o += self._dns_backstop(ev)
         o += self._subnet_rules(bypass, "bypass")
         o += self._subnet_rules(mgmt, "mgmt")
+        o += self._way_in_rules(p)
         o += [
               # IPv6 has no ARP: the kernel resolves a next hop with ICMPv6,
               # and unlike ARP those packets DO pass this hook. Dropped, no
               # IPv6 neighbour is ever resolved and a VPN whose server is
               # reached over IPv6 cannot complete its handshake. Link scope
               # only (hop limit 255) — they cannot leave the segment.
-              "    icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, "
-              'nd-router-solicit } accept comment "l2"',
+              f'    icmpv6 type {{ {ND_OUT} }} accept comment "l2"',
               '    udp sport 68 udp dport 67 accept comment "dhcp4"',
               '    udp sport 546 udp dport 547 accept comment "dhcp6"']
         if hs:
@@ -2592,6 +2791,13 @@ class Firewall:
             # that device: on any other it would be an open UDP path out.
             o.append(f'    oifname "{hs["device"]}" udp sport 67 udp dport 68 accept '
                      'comment "hotspot dhcp"')
+        if exits:
+            # The way out may not carry IPv6 while the LAN offers it. Say no at
+            # once, or a program waits for every name that has an IPv6 address
+            # (a connecting TCP socket only listens to a reset).
+            v6 = "    meta nfproto ipv6 "
+            o += [v6 + 'meta l4proto tcp counter reject with tcp reset comment "ks-drop-out ipv6"',
+                  v6 + 'counter reject with icmpv6 no-route comment "ks-drop-out ipv6"']
         o += ['    counter comment "ks-drop-out"',
               "  }"]
 
@@ -2637,9 +2843,13 @@ class Firewall:
                 # drops every other pairing, and so does the policy here
                 o += [f'    iifname "{hs["device"]}" oifname "{hs["tun"]}" accept comment "hotspot"',
                       f'    iifname "{hs["tun"]}" oifname "{hs["device"]}" accept comment "hotspot"']
+            if tuns:
+                o.append(f'    oifname {self._set(tuns)} accept comment "forward via exit"')
+            if gate:
+                o += [f'    {m} accept comment "forward via exit"'
+                      for m in self._gate_matches(gate, ev.vpn_nets)]
             if exits:
-                o += [f'    oifname {self._set(exits)} accept comment "forward via exit"',
-                      f'    iifname {self._set(exits)} ct state established,related accept']
+                o.append(f'    iifname {self._set(exits)} ct state established,related accept')
             if mtun:
                 o += self._subnet_rules(mesh, "mesh through the network's tunnel", oif=mtun)
                 o.append(f'    iifname "{mtun}" ct state established,related accept')
@@ -2677,7 +2887,7 @@ class Firewall:
             return []
         allow = subnets_of(p["bypass_subnets"]) + subnets_of(p["mgmt_subnets"])
         if truthy(p["allow_lan"]):
-            allow += Net.lan_subnets()
+            allow += Net.lan_subnets(keep_out=ev.vpn_nets) + ["fe80::/10"]
         for resolver in self._offtunnel_resolvers(ev):
             allow.append(resolver + ("/128" if is_ipv6(resolver) else "/32"))
         # a trusted node's uplink IS the permitted exit — filtering it here
@@ -2703,8 +2913,7 @@ class Firewall:
                   # WPA-Enterprise cannot associate at all if we drop it here —
                   # and it carries no IP payload, so it cannot leak an address
                   '    ether type 0x888e accept comment "eapol"',
-                  "    icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, "
-                  'nd-router-solicit } accept comment "l2"',
+                  f'    icmpv6 type {{ {ND_OUT} }} accept comment "l2"',
                   '    udp sport 68 udp dport 67 accept comment "dhcp4"',
                   '    udp sport 546 udp dport 547 accept comment "dhcp6"']
             o += self._endpoint_rules(ev.endpoints, "encapsulated vpn")
@@ -2720,6 +2929,7 @@ class Firewall:
                 # only) or came from a raw socket, which is root already
                 o += self._addr_rules(doh_ips, "tcp dport 443 ", "doh bootstrap")
             o += self._subnet_rules(allow, "allowed")
+            o += self._way_in_rules(p, ct="")   # no conntrack down here
             if hs and nic == hs["device"]:
                 # what an access point sends: leases, and the clients' answers
                 o += ['    udp sport 67 udp dport 68 accept comment "hotspot dhcp"']
@@ -2752,7 +2962,7 @@ class Firewall:
         return self._wrap(o, [])
 
     def network_open(self, exits, mesh, resolvers, p=None, force_dns=True,
-                     label="mesh off the network"):
+                     label="mesh off the network", gate=None, lan_dns=()):
         """A Kiwi network's `network` mode: the Internet stays open.
 
         Not a kill switch, and the status never says it is. What it does hold:
@@ -2760,9 +2970,11 @@ class Firewall:
         * the network's own subnets leave ONLY through the network — its tunnel,
           or a gateway that tunnels for it. With the tunnel down they would
           otherwise follow the default route onto whatever LAN this is, and a
-          LAN that happens to use the same 10.x range would get them. `mesh`
-          is already cut down to the subnets that do not overlap this machine's
-          own attached networks (see Net.local_overlap).
+          LAN that happens to use the same 10.x range would get them. A LAN
+          can also claim that range on purpose, so an overlap opens nothing:
+          there, that part of the LAN is out of reach (`bypass_subnets` can
+          name it), and the Internet still goes through its router. Only
+          networks this computer makes itself (Net.own_subnets) stay open.
         * every lookup goes to the network's resolvers (they carry its
           blocklist) and only through the network; with no path to them,
           lookups are dropped rather than sent anywhere else.
@@ -2781,30 +2993,53 @@ class Firewall:
 
         The person's own split VPN ("Only its networks") uses the same shape
         with `force_dns` off: its networks only through its tunnel, every other
-        name looked up as before."""
+        name looked up as before. `lan_dns` [(device, address)] are the LAN's
+        resolvers, which may lie in a range it shares with the VPN.
+
+        `gate` (uplink, address) is a gateway of the network that was
+        recognised on this LAN: a way in by its address, see _gate_matches."""
         p = p or {}
-        ex = [e for e in dict.fromkeys(exits) if valid_iface(e)]
+        ex = [e for e in dict.fromkeys(exits) if valid_iface(e) and not (gate and e == gate[0])]
+        mesh = list(dict.fromkeys(n for n in map(norm_subnet, mesh) if n))
+        through = self._gate_matches(gate, mesh) if gate else []
+        ways = ([f"oifname {self._set(ex)}"] if ex else []) + through
+        nets = [ipaddress.ip_network(n) for n in mesh]
+        own = [(dev, sn) for dev, sn in Net.own_subnets()
+               if any(n.version == ipaddress.ip_network(sn).version
+                      and n.overlaps(ipaddress.ip_network(sn)) for n in nets)]
         allowed = subnets_of(p.get("bypass_subnets", ""))
         if truthy(p.get("allow_lan")):
-            allowed += Net.lan_subnets()
+            allowed += Net.lan_subnets(keep_out=mesh)
         mgmt = subnets_of(p.get("mgmt_subnets", ""))
 
         def rules():
             out = []
             for r in dict.fromkeys(resolvers if force_dns else []):
-                if not (ex and is_literal_ip(r)):
+                if not is_literal_ip(r):
                     continue
                 fam = "ip6" if is_ipv6(r) else "ip"
-                out += [f'    oifname {self._set(ex)} {fam} daddr {r} udp dport 53 '
-                        'accept comment "network dns"',
-                        f'    oifname {self._set(ex)} {fam} daddr {r} tcp dport {{ 53, 853 }} '
-                        'accept comment "network dns"']
+                for w in ways:
+                    if f" {'ip' if fam == 'ip6' else 'ip6'} " in w:
+                        continue            # the other address family's match
+                    out += [f'    {w} {fam} daddr {r} udp dport 53 accept comment "network dns"',
+                            f'    {w} {fam} daddr {r} tcp dport {{ 53, 853 }} '
+                            'accept comment "network dns"']
             if force_dns:
                 out += ['    udp dport 53 counter drop comment "dns: the network\'s resolvers only"',
                         '    tcp dport { 53, 853 } counter drop comment "dns: the network\'s resolvers only"']
             out += self._subnet_rules(allowed, "bypass")
             out += self._subnet_rules(mgmt, "mgmt")
-            for sn in dict.fromkeys(n for n in map(norm_subnet, mesh) if n):
+            for dev, sn in own:
+                fam = "ip6" if is_ipv6(sn) else "ip"
+                out.append(f'    oifname "{dev}" {fam} daddr {sn} accept '
+                           'comment "a network of this computer"')
+            for dev, r in lan_dns:
+                fam = "ip6" if is_ipv6(r) else "ip"
+                out += [f'    oifname "{dev}" {fam} daddr {r} udp dport 53 accept comment "lan dns"',
+                        f'    oifname "{dev}" {fam} daddr {r} tcp dport {{ 53, 853 }} accept '
+                        'comment "lan dns"']
+            out += [f'    {m} accept comment "through the gateway"' for m in through]
+            for sn in mesh:
                 fam = "ip6" if is_ipv6(sn) else "ip"
                 via = f"oifname != {self._set(ex)} " if ex else ""
                 out.append(f'    {fam} daddr {sn} {via}counter drop comment "{label}"')
@@ -2814,6 +3049,7 @@ class Firewall:
              f"    type filter hook output priority {PRIO}; policy accept;",
              '    oifname "lo" accept',
              '    udp sport 68 udp dport 67 accept comment "dhcp4"']
+        o += self._way_in_rules(p)      # for a LAN that shares the mesh's range
         o += rules() + ["  }"]
         if p.get("hardening") in ("strict", "paranoid"):
             o += ["  chain forward {",
@@ -2835,7 +3071,10 @@ class Firewall:
              '    oifname "lo" accept',
              '    ct state established,related oifname "lo" accept']
         o += self._subnet_rules(mgmt, "mgmt")
-        o += ['    udp sport 68 udp dport 67 accept comment "dhcp4"',
+        o += self._way_in_rules(p)
+        o += [f"    icmpv6 type {{ {ND_OUT} }} accept comment \"l2\"",
+              '    udp sport 68 udp dport 67 accept comment "dhcp4"',
+              '    udp sport 546 udp dport 547 accept comment "dhcp6"',
               '    counter comment "ks-drop-out"',
               "  }", "  chain input {",
               f"    type filter hook input priority {PRIO}; policy drop;",
@@ -2844,7 +3083,10 @@ class Firewall:
         for prt in ports_of(p.get("allow_in_ports", "")):
             o.append(f'    tcp dport {prt} accept comment "mgmt port"')
         o += self._subnet_rules(mgmt, "mgmt", sel="saddr")
-        o += ['    counter comment "ks-drop-in"', "  }", "  chain forward {",
+        o += ["    icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-advert } "
+              'accept comment "l2"',
+              '    udp sport 547 udp dport 546 accept comment "dhcp6"',
+              '    counter comment "ks-drop-in"', "  }", "  chain forward {",
               f"    type filter hook forward priority {PRIO}; policy drop;",
               '    counter comment "ks-drop-fwd"', "  }", "}"]
         return self._wrap(o, [])
@@ -3570,6 +3812,11 @@ class KillSwitch:
         if (key in NET_DECIDES or key in LOCK_DECIDES
                 or (key == "hardening" and str(value).strip() == "standard")):
             return f"{key} is set by your network {pol.network} on this computer"
+        if key == "mgmt_subnets":
+            wide = [n for n in subnets_of(str(value)) if not is_private_net(n)]
+            if wide:
+                return (f"{key}: {', '.join(wide)} is not a private network; your network "
+                        f"{pol.network} allows only those on this computer")
         return ""
 
     @property
@@ -3611,7 +3858,8 @@ class KillSwitch:
 
     @staticmethod
     def _pin_present(rec):
-        for ln in run(["ip", "route", "show", "exact", rec["subnet"]]).stdout.splitlines():
+        fam = "-6" if is_ipv6(rec["subnet"]) else "-4"
+        for ln in run(["ip", fam, "route", "show", "exact", rec["subnet"]]).stdout.splitlines():
             f = ln.split()
             if (f"via {rec['gw']} " in ln + " " and f"dev {rec['dev']} " in ln + " "
                     and "metric" in f[:-1]
@@ -3640,11 +3888,13 @@ class KillSwitch:
         A held pin is not re-judged against "is it tunnel-routed": once pinned
         it no longer is, and asking would undo the pin immediately.
         """
-        want = subnets_of(p["mgmt_subnets"])
+        want = subnets_of(p["mgmt_subnets"]) + subnets_of(p.get("ways_in", ""))
         for rec in list(self.mgmt_routes):
             if not isinstance(rec, dict) or rec.get("subnet") not in want:
                 self._del_one_mgmt_route(rec)
-        gw, dev = Net.physical_gw()
+        uplink = {False: Net.physical_gw()}
+        if any(map(is_ipv6, want)):
+            uplink[True] = Net.physical_gw(six=True)
         changed = False
         for sn in want:
             rec = next((r for r in self.mgmt_routes if r.get("subnet") == sn), None)
@@ -3653,6 +3903,7 @@ class KillSwitch:
                 rec = {"subnet": sn, "rule": False, "gw": "", "dev": ""}
             was = dict(rec)
             fam = ["-6"] if is_ipv6(sn) else ["-4"]
+            gw, dev = uplink[is_ipv6(sn)]
 
             if self._rule_present(sn):
                 rec["rule"] = True          # ours by its signature; ours to remove
@@ -3825,11 +4076,17 @@ class KillSwitch:
         self._loaded = text if ok else None
         return ok
 
+    def settings(self):
+        """The settings in effect: the person's, less what a network's lock
+        takes out of them."""
+        p = self.cfg.settings()
+        pol = self.policy
+        return locked_settings(p) if pol is not None and pol.locked and not self.aside() else p
+
     def _load_fallback(self, p=None):
         """Something went wrong: block. True if SOME block got loaded."""
         try:
-            if self._load(self.fw.hard_block(p if p is not None
-                                             else self.cfg.settings())):
+            if self._load(self.fw.hard_block(p if p is not None else self.settings())):
                 return True
         except Exception as e:  # noqa: BLE001 — the rung below needs no input at all
             log(f"hard block could not be built: {e}")
@@ -4086,15 +4343,15 @@ class KillSwitch:
         subnets = subnets_of(entry.get("subnets", "")) or Net.split_subnets(vpn, tun)
         domains = _tokens(entry.get("domains", "")) or Net.split_domains(vpn)
         exits = [tun] if tun else []
-        block = []
-        for sn in subnets:
-            if Net.local_overlap(sn):
-                log_once(f"split:{sn}", f"split: {sn} overlaps a network this computer is "
-                                        "on — not blocking it off the tunnel")
-            else:
-                block.append(sn)
-        ok = self._load(self.fw.network_open(exits, block, [], p, force_dns=False,
-                                             label="its networks off its tunnel"))
+        shared = Net.lan_overlap(subnets)
+        lan_dns = []
+        if shared:
+            lan_dns = [(dev, r) for _gw, dev, _m in Net.default_routes()
+                       if Net.is_uplink(dev) and valid_iface(dev)
+                       for r in Net.device_dns(dev)]
+        ok = self._load(self.fw.network_open(exits, subnets, [], p, force_dns=False,
+                                             label="its networks off its tunnel",
+                                             lan_dns=list(dict.fromkeys(lan_dns))))
         if not ok:
             log("split ruleset rejected — falling back to a hard block")
             exits = []
@@ -4136,6 +4393,7 @@ class KillSwitch:
                 if ev.exit_silent:
                     detail += (f" — but {vpn} has no WireGuard session (its server is not "
                                "answering), so its networks cannot be reached")
+            detail += self._shared_note(subnets)
         self.status.update(armed=True, enforcing=enforcing, state=state, mode="split",
                            exit_iface=tun, vpn=vpn, dns_path=dns_path,
                            hardening=p["hardening"], node="", conflicts="", detail=detail)
@@ -4155,15 +4413,17 @@ class KillSwitch:
             return self.policy.vpn
         return str(self.cfg["vpn"])
 
-    def _mesh_to_block(self, pol):
-        out = []
-        for sn in pol.mesh:
-            if Net.local_overlap(sn):
-                log_once(f"mesh:{sn}", f"network: {sn} overlaps a network this computer "
-                                       "is on — not blocking it off the tunnel")
-            else:
-                out.append(sn)
-        return out
+    @staticmethod
+    def _shared_note(subnets):
+        """For the status: this LAN uses addresses of the VPN's networks."""
+        shared = Net.lan_overlap(subnets)
+        if not shared:
+            return ""
+        nets = ", ".join(shared)
+        log_once(f"shared:{nets}", f"this LAN ({nets}) uses addresses of the VPN's networks "
+                                   "— they stay closed on it")
+        return (f" — this LAN ({nets}) uses the same addresses, so its devices cannot be reached "
+                "(to allow them: Always-Allowed Destinations)")
 
     @staticmethod
     def _silent_note(pol, ev):
@@ -4186,7 +4446,10 @@ class KillSwitch:
             resolvers = [r for r in Net.conn_dns(pol.vpn) if is_literal_ip(r)]
         # a version 2 network's other masters' resolvers, for their own domains
         allowed = resolvers + [r for _lk, rs, _ds in ev.dns_extra for r in rs]
-        ok = self._load(self.fw.network_open(exits, self._mesh_to_block(pol), allowed, p))
+        gate = ((ev.gw_dev, [str(ev.gw_node["ip"])] + ev.gw_six)
+                if ev.gw_node and valid_iface(ev.gw_dev)
+                and is_literal_ip(str(ev.gw_node.get("ip", ""))) else None)
+        ok = self._load(self.fw.network_open(exits, pol.mesh, allowed, p, gate=gate))
         if not ok:
             # the same answer as node mode: a ruleset that will not load ends
             # in a block, even for a mode that is meant to be open
@@ -4230,6 +4493,7 @@ class KillSwitch:
                       "blocked, internet open")
             if ev.dns_link and ev.dns_detour:
                 detail += self._silent_note(pol, ev)
+            detail += self._shared_note(pol.mesh)
         # no "conflicts" here: the front-ends read that as "cannot reach its
         # server while armed", and with the Internet open another VPN can
         self.status.update(armed=True, enforcing=enforcing, state=state, mode=mode,
@@ -4323,6 +4587,8 @@ class KillSwitch:
                            "answering), so nothing gets through")
         if ev.conflicts and ev.complete:
             detail += f" — conflicting tunnel: {', '.join(ev.conflicts)}"
+        if truthy(p["allow_lan"]):
+            detail += self._shared_note(ev.vpn_nets)
 
         self.status.update(armed=True, enforcing=enforcing, state=state,
                            mode="full",
@@ -4804,7 +5070,16 @@ class Service:
                     var[k] = GLib.Variant("s", str(v))
             return GLib.Variant("(a{sv})", (var,))
         if method == "GetConfig":
-            return GLib.Variant("(a{ss})", (cfg.flat(),))
+            # What is IN EFFECT: staged changes are deliberately not merged in,
+            # and what a network's lock takes out is left out.
+            # `kiwi-killswitch config` showing a value that is not actually
+            # enforced is precisely the confusion the staging model exists to
+            # prevent. Callers that want the prospective view read GetPending
+            # too and overlay it themselves, as the settings app does so it can
+            # mark those rows.
+            p = self.ks.settings()
+            p["mgmt_subnets"] = p["mgmt_subnets"] or p.get("ways_in", "")
+            return GLib.Variant("(a{ss})", ({k: cfg._str(p[k]) for k in SETTABLE},))
         if method == "GetPending":
             return GLib.Variant("(a{ss})", ({k: str(v) for k, v in cfg["pending"].items()},))
         if method == "SetPending":
@@ -4842,6 +5117,9 @@ class Service:
             return GLib.Variant("(aa{ss})", (nodes,))
         if method == "WriteNode":
             entry = clean_node(params.unpack()[0])
+            if (len(cfg["nodes"]) >= MAX_NODES
+                    and not any(n.get("name") == entry["name"] for n in cfg["nodes"])):
+                raise ValueError(f"no more than {MAX_NODES} trusted nodes can be saved")
             with cfg.change(f"node {entry['name']}"):
                 cfg["nodes"] = [n for n in cfg["nodes"]
                                 if n.get("name") != entry["name"]] + [entry]
@@ -4897,7 +5175,15 @@ def restore_only():
     if not armed:
         return 0
     fw = Firewall(cfg)
-    for name, build in (("hard block", lambda: fw.hard_block(cfg.settings())),
+    p = cfg.settings()
+    try:
+        pol, _err, digest = read_network(cfg)
+        if pol is not None and pol.locked and cfg["network_aside"] != digest:
+            p = locked_settings(p)
+    except Exception as e:  # noqa: BLE001
+        log(f"boot: network policy unreadable ({e}) — keeping no management networks open")
+        p = locked_settings(p)
+    for name, build in (("hard block", lambda: fw.hard_block(p)),
                         ("bare lockdown", fw.lockdown)):
         try:
             if nft_apply(build(), path=BOOT_RULESET):
