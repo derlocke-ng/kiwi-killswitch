@@ -3,7 +3,7 @@
 Releases of kiwi-killswitch. The newest is on top; its heading is the
 version in kiwi.manifest.
 
-## Unreleased
+## 0.5.0 — 2026-12-22
 
 For computers that a Kiwi network manages.
 
