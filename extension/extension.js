@@ -11,7 +11,10 @@ const DEST = 'eu.kiwinetwork.KillSwitch';
 const OBJ = '/eu/kiwinetwork/KillSwitch';
 
 // Talk to kiwi-killswitchd over the system bus. Passwordless via its bus
-// policy, so there is no pkexec and no authentication dialog. This extension
+// policy, so there is no pkexec and no authentication dialog. The policy lets
+// administrators make every call. Everyone else may make two, which answer
+// only on a computer its network manages: GetNetworkStatus and ChooseMode.
+// This extension
 // is an unprivileged process and never touches the firewall itself — it only
 // asks the daemon, which is the whole reason for the split.
 //
@@ -35,6 +38,18 @@ function call(method, params, replyType, cancellable) {
 function cancelled(e) {
     return e instanceof GLib.Error &&
         e.matches(Gio.io_error_quark(), Gio.IOErrorEnum.CANCELLED);
+}
+
+// No admin rights: the bus did not pass the call on.
+function denied(e) {
+    return e instanceof GLib.Error &&
+        e.matches(Gio.dbus_error_quark(), Gio.DBusError.ACCESS_DENIED);
+}
+
+// The daemon answered, and its answer was no.
+function refused(e) {
+    return e instanceof GLib.Error &&
+        Gio.DBusError.get_remote_error(e) === `${DEST}.Error`;
 }
 
 // The daemon's reason for refusing, without the D-Bus error name in front.
@@ -76,6 +91,9 @@ const KillSwitchToggle = GObject.registerClass({
         this._busy = false;
         this._warned = false;
         this._gone = false;
+        // no admin rights: found out by the first refusal and remembered,
+        // because the bus writes every refusal to the journal
+        this._limited = false;
         this._serial = 0;
         this._menuKey = null;
         this._cancellable = new Gio.Cancellable();
@@ -108,7 +126,10 @@ const KillSwitchToggle = GObject.registerClass({
         // first refresh.
         this._watchId = Gio.bus_watch_name(Gio.BusType.SYSTEM, DEST,
             Gio.BusNameWatcherFlags.NONE,
-            () => this._refresh(), () => this._refresh());
+            () => {
+                this._limited = false;  // a new daemon, maybe a new bus policy
+                this._refresh();
+            }, () => this._refresh());
     }
 
     // Rebuilding the section under an open menu resets hover and focus, so
@@ -127,16 +148,18 @@ const KillSwitchToggle = GObject.registerClass({
     // switch under it says how much of it: "Only the network" off is `full`
     // (everything through it), on is `network`. Picking one of your own
     // connections protects it with your own settings (`own`), as before.
-    // Locked: only the network's entry, its switch fixed as the file says.
+    // Locked: only the network's entry, its switch fixed as the file says —
+    // or free, where the network leaves that to the person (network_choice).
     _buildModeList(st, vpns) {
         const modes = String(st.network_modes || '').split(' ').filter(m => m);
         const locked = Boolean(st.network_locked);
+        const choice = !locked || Boolean(st.network_choice);
         const mode = String(st.network_mode || '');
         const own = locked ? [] : vpns.filter(([name]) => name !== st.network_vpn);
         // network_default is in the key: from Off, picking the network means
         // its default, and a new default with nothing else changed left the
         // entry asking for the old one
-        if (this._same(['net', st.network, modes, mode, locked, own, st.vpn, st.split,
+        if (this._same(['net', st.network, modes, mode, locked, choice, own, st.vpn, st.split,
             st.network_default]))
             return;
         this.menu.setHeader('network-vpn-symbolic', _('Kiwi Kill Switch'), '');
@@ -166,11 +189,12 @@ const KillSwitchToggle = GObject.registerClass({
                 mode === 'network');
             only.connect('toggled', (_item, on) => this._act('SetMode',
                 new GLib.Variant('(s)', [on ? 'network' : 'full'])));
-            only.setSensitive(!locked);
+            only.setSensitive(choice);
             this._vpns.addMenuItem(only);
         }
         if (locked) {
-            const note = new PopupMenu.PopupMenuItem(_('Set by your network'));
+            const note = new PopupMenu.PopupMenuItem(onNet && usable.length === 2 && choice
+                ? _('The rest is set by your network') : _('Set by your network'));
             note.setSensitive(false);
             this._vpns.addMenuItem(note);
             return;
@@ -234,6 +258,17 @@ const KillSwitchToggle = GObject.registerClass({
         this._vpns.addMenuItem(item);
     }
 
+    // No admin rights, and no network that lets everyone see the status.
+    _buildAdminsOnly() {
+        if (this._same(['admins']))
+            return;
+        this.menu.setHeader('network-vpn-symbolic', _('Kiwi Kill Switch'), '');
+        this._vpns.removeAll();
+        const item = new PopupMenu.PopupMenuItem(_('Only administrators can use the kill switch here'));
+        item.setSensitive(false);
+        this._vpns.addMenuItem(item);
+    }
+
     _openSettings() {
         try {
             Gio.Subprocess.new(['kiwi-killswitch-settings'], Gio.SubprocessFlags.NONE);
@@ -243,6 +278,12 @@ const KillSwitchToggle = GObject.registerClass({
     }
 
     _onClicked() {
+        if (this._limited) {
+            // turning it on or off is for administrators; the switch goes back
+            Main.notify(_('Kiwi Kill Switch'), _('Only an administrator can turn this on or off.'));
+            this._refresh();
+            return;
+        }
         this._act(this.checked ? 'Arm' : 'Disarm',
             this.checked ? new GLib.Variant('(s)', ['']) : null);
     }
@@ -255,10 +296,13 @@ const KillSwitchToggle = GObject.registerClass({
         this.subtitle = method === 'Disarm' ? _('Turning off…')
             : method === 'Arm' ? _('Arming…') : _('Switching…');
         try {
-            await call(method, params, null, this._cancellable);
+            await call(this._limited && method === 'SetMode' ? 'ChooseMode' : method,
+                params, null, this._cancellable);
         } catch (e) {
             if (cancelled(e))
                 return;
+            // The switch flipped itself, the daemon did not: build it again
+            this._menuKey = null;
             // e.g. "set by your network home: this computer stays on full"
             Main.notify(_('Kiwi Kill Switch'), reason(e));
         }
@@ -275,15 +319,15 @@ const KillSwitchToggle = GObject.registerClass({
         const serial = ++this._serial;
         let st = null;
         let vpns = [];
+        let admins = false;
         try {
-            const r = await call('GetStatus', null,
-                new GLib.VariantType('(a{sv})'), this._cancellable);
+            const r = await this._status();
             const dict = r.deepUnpack()[0];
             st = {};
             for (const k in dict)
                 st[k] = dict[k].deepUnpack();
             // your own connections, unless a network locks this computer
-            if (!st.network || !st.network_locked) {
+            if (!this._limited && (!st.network || !st.network_locked)) {
                 const v = await call('ListVpns', null,
                     new GLib.VariantType('(a(sss))'), this._cancellable);
                 vpns = v.deepUnpack()[0];
@@ -291,13 +335,41 @@ const KillSwitchToggle = GObject.registerClass({
         } catch (e) {
             if (cancelled(e))
                 return;
+            admins = this._limited && (denied(e) || refused(e));
         }
         if (this._gone || serial !== this._serial)
             return;
-        this._render(st, vpns);
+        this._render(st, vpns, admins);
     }
 
-    _render(st, vpns) {
+    // Everything for an administrator; what the network lets everyone see for
+    // anyone else, or an error when there is nothing they may see.
+    async _status() {
+        const type = new GLib.VariantType('(a{sv})');
+        if (!this._limited) {
+            try {
+                return await call('GetStatus', null, type, this._cancellable);
+            } catch (e) {
+                if (!denied(e))
+                    throw e;
+                this._limited = true;
+            }
+        }
+        return call('GetNetworkStatus', null, type, this._cancellable);
+    }
+
+    _render(st, vpns, admins = false) {
+        if (st === null && admins) {
+            // It said "Not running — state unknown" to them, with an icon in
+            // the panel for good.
+            this.checked = false;
+            this.reactive = false;
+            this.in_panel = false;
+            this.iconName = 'dialog-information-symbolic';
+            this.subtitle = _('For administrators only');
+            this._buildAdminsOnly();
+            return;
+        }
         if (st === null) {
             // Not "off": the rules it last loaded may well still be blocking.
             // Not clickable either: there is nobody to ask.

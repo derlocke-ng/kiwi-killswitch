@@ -73,6 +73,63 @@ async function gone() {
     ext.disable();
 }
 
+// A person without admin rights (lab.py rights): the bus lets them make two
+// calls. First on a computer whose network leaves them the choice, then with
+// the choice taken back, then with no network at all.
+async function limited() {
+    const ext = new KiwiKillSwitchExtension();
+    ext.enable();
+    const indicator = Stubs.added[0];
+    const toggle = indicator.quickSettingsItems[0];
+    const items = () => toggle._vpns.items;
+    const labels = () => JSON.stringify(items().map(i => i.label));
+    const only = () => items().find(i => i.label === 'Only the network');
+    const idle = () => !toggle._busy;
+    await until(() => only());
+    check('no admin rights: the network, its switch, and nothing of their own',
+        labels() === JSON.stringify(['home2 (Kiwi network)', 'Only the network',
+            'The rest is set by your network']), labels());
+    check('...the switch is theirs, the rest is not', only().sensitive && !items()[0].sensitive);
+    check('...the status is the real one', toggle.checked
+        && toggle.subtitle === 'Blocking everything · set by your network', toggle.subtitle);
+    only().toggle();
+    await until(() => idle() && only()?.state === true && toggle.subtitle.startsWith('Only home2'));
+    check('...on: only the network, the Internet direct',
+        toggle.subtitle.startsWith('Only home2 — internet direct') && only().state === true, toggle.subtitle);
+    only().toggle();
+    await until(() => idle() && Stubs.notifications.length > 0 && only()?.state === true);
+    check('...back at once: told to wait, and the switch says what is in force',
+        Stubs.notifications.some(n => n.includes('a moment ago')) && only().state === true,
+        JSON.stringify(Stubs.notifications));
+    await sleep(2100);
+    only().toggle();
+    await until(() => idle() && only()?.state === false && toggle.subtitle.startsWith('Blocking'));
+    check('...and off a little later: everything through it', only().state === false, toggle.subtitle);
+
+    toggle.checked = false;
+    toggle.emit('clicked');
+    await until(() => toggle.checked);
+    check('switching the kill switch off is for administrators, and it goes back on',
+        toggle.checked && Stubs.notifications.some(n => n.includes('Only an administrator')),
+        JSON.stringify(Stubs.notifications));
+
+    rewritePolicy(p => {
+        p.choice = false;
+    });
+    await until(() => only() && !only().sensitive);
+    check('the network takes the choice back: shown, fixed, set by your network',
+        !only().sensitive && labels().includes('"Set by your network"'), labels());
+
+    GLib.unlink(policyPath);
+    await until(() => toggle.subtitle === 'For administrators only');
+    check('no network: for administrators only, not "not running", and no icon in the panel',
+        toggle.subtitle === 'For administrators only' && !toggle.checked && !toggle.reactive
+        && !indicator._indicator.visible, toggle.subtitle);
+    check('...and the menu says so', labels()
+        === JSON.stringify(['Only administrators can use the kill switch here']), labels());
+    ext.disable();
+}
+
 async function main() {
     const ext = new KiwiKillSwitchExtension();
     ext.enable();
@@ -196,6 +253,8 @@ async function main() {
 try {
     if (System.programArgs[1] === 'gone')
         await gone();
+    else if (System.programArgs[1] === 'limited')
+        await limited();
     else
         await main();
     print('END');

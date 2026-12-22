@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # kiwi-killswitch — terminal client for kiwi-killswitchd (talks D-Bus).
 #
-# Passwordless for members of `wheel` via the daemon's bus policy. Needs no
+# Passwordless for members of `wheel` via the daemon's bus policy; on a computer
+# its network manages, everyone may see the status and pick a mode where the
+# network leaves it to them. Needs no
 # network of its own, which matters: this is the tool you reach for from a TTY
 # when the kill switch has blocked everything.
 set -euo pipefail
@@ -27,6 +29,10 @@ BUS = (Gio.BusType.SESSION if os.environ.get("KIWI_KILLSWITCH_BUS") == "--sessio
        else Gio.BusType.SYSTEM)
 
 
+# what the bus lets everyone call instead (see the bus policy)
+EVERYONE = {"GetStatus": "GetNetworkStatus", "SetMode": "ChooseMode"}
+
+
 def call(method, sig=None, args=()):
     try:
         bus = Gio.bus_get_sync(BUS, None)
@@ -34,6 +40,11 @@ def call(method, sig=None, args=()):
                           GLib.Variant(sig, tuple(args)) if sig else None,
                           None, Gio.DBusCallFlags.NONE, 30000, None)
     except GLib.Error as e:
+        if e.matches(Gio.dbus_error_quark(), Gio.DBusError.ACCESS_DENIED):
+            if method in EVERYONE:
+                return call(EVERYONE[method], sig, args)
+            sys.exit("only administrators can do this (members of the admin group; "
+                     "a new member has to log in again)")
         # the daemon's reason, without "GDBus.Error:<its error name>: "
         sys.exit(re.sub(r"^GDBus\.Error:[\w.-]+: ", "", e.message))
     return r.unpack() if r is not None else ()
@@ -128,8 +139,8 @@ usage: kiwi-killswitch <command>
                          full: the network, everything through it; network:
                          the network, only the network; own: your own
                          connection and settings, as without a network (or:
-                         arm <name>); off. Refused only when the network
-                         locks this computer
+                         arm <name>); off. When the network locks this
+                         computer: only what it leaves to you, if anything
 
   split                  which of your own connections carry only their networks
   split on|off [vpn]     "Only its networks" for vpn (default: the connection you
@@ -183,6 +194,7 @@ case "${1:-status}" in
               # your own connections, off
               modes="$(sed -n 's/^network_modes = //p' <<<"$st")"
               locked=""; grep -qx 'network_locked = true' <<<"$st" && locked=1
+              choice=""; grep -qx 'network_choice = true' <<<"$st" && choice=1
               case "$(sed -n 's/^network_mode = //p' <<<"$st")" in
                   full)    now="$net (Kiwi network), everything through it" ;;
                   network) now="$net (Kiwi network), only the network" ;;
@@ -190,7 +202,7 @@ case "${1:-status}" in
                   *)       now="off" ;;
               esac
               echo "now:     $now${locked:+  (set by your network)}"
-              if [[ -n $locked ]]; then
+              if [[ -n $locked && -z $choice ]]; then
                   echo "choices: none — set by your network"
               else
                   echo "choices:"
@@ -198,8 +210,10 @@ case "${1:-status}" in
                       echo "  kiwi-killswitch mode full      $net (Kiwi network), everything through it"
                   [[ " $modes " == *" network "* ]] && \
                       echo "  kiwi-killswitch mode network   $net (Kiwi network), only the network"
-                  echo "  kiwi-killswitch arm <name>     one of your own connections (see: kiwi-killswitch list)"
-                  echo "  kiwi-killswitch mode off       off"
+                  if [[ -z $locked ]]; then
+                      echo "  kiwi-killswitch arm <name>     one of your own connections (see: kiwi-killswitch list)"
+                      echo "  kiwi-killswitch mode off       off"
+                  fi
               fi
               echo "detail:  $(sed -n 's/^detail = //p' <<<"$st")" ;;
     list)     py vpns || exit 1 ;;
@@ -229,7 +243,7 @@ case "${1:-status}" in
               if py do Disarm 2>/dev/null; then
                   echo "disarmed"
               else
-                  echo "daemon not answering — tearing it down directly (needs root)" >&2
+                  echo "the daemon did not turn it off — tearing it down directly (needs root)" >&2
                   # whichever way to root this system has: sudo (Fedora,
                   # Debian, Ubuntu…), doas (Alpine), run0, or pkexec
                   for r in sudo doas run0 pkexec; do

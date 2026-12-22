@@ -53,6 +53,7 @@ computer, a file that cannot be used, and a file that goes away
 | `version` | `2`. |
 | `network`, `modes`, `default`, `locked` | As in version 1. |
 | `masters` | 1 to 8 masters. Each has a `name`, its connection `vpn` (WireGuard), its VPN ranges `mesh` (at least one), its resolvers `dns`, which must lie in its own ranges, and its DNS `domains`. No two masters may share a name, a connection, a range or a domain. |
+| `choice` | Optional; only with `locked` set to `true`. `true` lets the person switch between `full` and `network`; `modes` may then not contain `off` ([Leaving the choice to the person](network.md#leaving-the-choice-to-the-person)). |
 | `prefer` | The master whose resolvers get every name while no master is the default route: on a gateway's LAN, and in `network` mode. Optional; the first master when it is left out. |
 | `gateways` | As in version 1, plus an optional `check`: up to 4 `address:port` (TCP) where the agent checks that this LAN is the network's own. |
 | `verified` | Optional. The agent's record that it checked a gateway: the gateway's `name`, the network card (`device`), that card's NetworkManager activation (`nmcli -g GENERAL.CON-PATH device show <device>`) and NetworkManager's current run (`nm_invocation`: `systemctl show -p InvocationID --value NetworkManager.service`). All four are required. A fifth, `link_losses`, is optional: how often that card had lost its link when the check began ([Recognising home](#recognising-home)). |

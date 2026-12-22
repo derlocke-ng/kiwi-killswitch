@@ -218,6 +218,40 @@ def states(app):
           and not win.only_net.get_sensitive())
     win.destroy()
 
+    home = dict(NET_CASES[0][1], network_locked=True, network_modes="full network", network_choice=True)
+    win = window(FakeDaemon(home), app)
+    check("locked with a choice: “Only the network” can be switched, on and off cannot",
+          win.only_net is not None and win.only_net.get_sensitive() and not win.arm_switch.get_sensitive()
+          and "You choose" in win.list_group.get_description()
+          and not win._settings["dns_mode"].row.get_sensitive(), win.list_group.get_description())
+    win.only_net.set_active(True)
+    check("...and asks for that mode", ("set_mode", ("network",)) in win.d.calls, str(win.d.calls))
+    win.destroy()
+    # a person without admin rights
+    fake = FakeDaemon({k: v for k, v in home.items() if k in _ksd.EVERYONE_READS})
+    fake.limited = True
+    win = window(fake, app)
+    check("no admin rights: the status and the choice, nothing else",
+          win.hero_title.get_label() == "Protected" and win.only_net is not None and win.only_net.get_sensitive()
+          and [i["kind"] for i, _r, _c in win._entry_rows] == ["net"] and pills(win, "net") == ["PROTECTING"]
+          and not win.arm_switch.get_visible() and not win.own_group.get_visible()
+          and not win.every_group.get_visible() and len(win._list_rows) == 2
+          and not win.banner.get_revealed() and not win.bar.get_revealed(), str(len(win._list_rows)))
+    win.only_net.set_active(True)
+    check("...the choice is asked for", fake.calls == [("set_mode", ("network",))], str(fake.calls))
+    fake._status = dict(fake._status, network_locked=False)
+    win.nav.push_by_tag("dns")
+    win.refresh()
+    check("...no network that lets them see it: for administrators only, not “daemon unavailable”",
+          win.hero_title.get_label() == "For administrators only" and not win.list_group.get_visible()
+          and "systemctl" not in win.hero_sub.get_label() and win.nav.get_visible_page() is win._root
+          and not win._retry, win.hero_title.get_label())
+    fake.limited = False
+    win.refresh()
+    check("...an administrator again: everything is back", win.own_group.get_visible()
+          and win.every_group.get_visible() and win.arm_switch.get_visible() and win.list_group.get_visible())
+    win.destroy()
+
     win = window(FakeDaemon(dict(NET_CASES[0][1], network_vpn="work-ovpn")), app)
     check("the network's own connection is not in your list",
           [i["name"] for i, _r, _c in rows(win, "vpn")] == ["wg-home"])

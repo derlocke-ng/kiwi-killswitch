@@ -45,7 +45,7 @@ by a rename, never edited in place. The kill switch only reads it.
 | `vpn` | The network's own NetworkManager connection (WireGuard). It is the protected connection. |
 | `modes` | The network's modes it offers this computer, at least one: `full`, `network`, `off`. (`own` is never in the file: it is the person's.) |
 | `default` | The mode the computer starts in. It must be one of `modes`. |
-| `locked` | `true` makes this a managed computer: the network's file decides the mode, and the person can neither change it nor use their own VPN. |
+| `locked` | `true` makes this a managed computer: the network's file decides the mode, and the person can neither change it nor use their own VPN. A version 2 file can leave them the choice between `full` and `network` ([Leaving the choice to the person](#leaving-the-choice-to-the-person)). |
 | `gateways` | Machines that already tunnel for the network. On their LAN they stand in for the VPN. Each has a `name`, an `ip` and one or more `macs`. |
 | `dns` | The network's resolvers. |
 | `mesh` | The network's VPN subnets, the addresses that are reached through the network. |
@@ -175,6 +175,41 @@ kept, but not used while the computer is locked: `standard` counts as
 `strict`, and the others as empty or off. `kiwi-killswitch config` shows what
 is in effect. The auto-disarm timer (deadman) does not turn a locked computer
 off.
+
+### Leaving the choice to the person
+
+A version 2 file can say `"choice": true` next to `"locked": true`. The person
+then switches between the file's `modes`, which may be only `full` and
+`network`: everything through the network, or only the network. `default` is
+where the computer starts. Everything else stays locked as described above.
+They cannot turn the kill switch off or use their own VPN.
+
+| The network wants | `modes` | `default` | `locked` | `choice` |
+|---|---|---|---|---|
+| everything through it, always | `["full"]` | `full` | `true` | not needed |
+| only the network through it, always | `["network"]` | `network` | `true` | not needed |
+| the person to choose | `["full", "network"]` | either | `true` | `true` |
+
+The pick stays through restarts and new files, also when `default` changes.
+When the network takes the choice back, the computer uses `default` again at
+once. In `full` mode the network's gateways still stand in for the VPN on
+their LAN. Leave `gateways` empty only if every computer must always leave
+through the master.
+
+A kill switch older than 0.5.0 ignores `choice` and keeps the computer on
+`default`.
+
+### Without admin rights
+
+On a computer that is not locked, only members of the admin group can see and
+use the kill switch. On a locked one, everyone who uses the computer can see
+whether and how it is protected, in Quick Settings, in the app and with
+`kiwi-killswitch status`, and can switch between `full` and `network` where the
+file leaves that to them. They do not see the network's gateways, resolvers or
+address ranges, and every setting stays with the admin group. After a switch
+they have to wait two seconds for the next one.
+
+### Getting in and out
 
 To administer a locked computer over SSH from the LAN, allow it: put the LAN
 under **Management Networks** (`mgmt_subnets`), and keep the port under

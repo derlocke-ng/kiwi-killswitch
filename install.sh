@@ -8,6 +8,11 @@
 #   KIWI_SCOPE=system  -> root backend: daemon, CLI, bus policy, systemd units
 #   KIWI_SCOPE=user    -> GNOME extension + GTK settings app (skipped headless)
 #
+# On a managed computer one copy of the app and the extension can serve
+# everybody: while /etc/kiwi-killswitch/gui-for-all exists (root creates it),
+# the system scope installs them under /usr/local as well, and the user scope
+# only takes a person's older copy away, which would hide that one.
+#
 # `uninstall --purge` (or KIWI_PURGE=1) also removes the saved settings. A plain
 # uninstall keeps them, so a reinstall picks up where you left off.
 #
@@ -32,6 +37,10 @@ APP_ID="eu.kiwinetwork.KiwiKillSwitch"
 # here looked exactly like "the daemon is not answering".
 CLI=/usr/local/bin/kiwi-killswitch
 DAEMON=/usr/local/sbin/kiwi-killswitchd
+FOR_ALL=/etc/kiwi-killswitch/gui-for-all
+ALL_LIB=/usr/local/lib/kiwi-killswitch
+ALL_BIN=/usr/local/bin/kiwi-killswitch-settings
+ALL_DATA=/usr/local/share
 
 say()  { printf ':: %s\n' "$*"; }
 warn() { printf 'warning: %s\n' "$*" >&2; }
@@ -59,6 +68,46 @@ want_gui() {
     [[ -n ${KIWI_GUI:-} ]] && return 0
     [[ -e /usr/lib64/girepository-1.0/Gtk-4.0.typelib ||
        -e /usr/lib/girepository-1.0/Gtk-4.0.typelib ]]
+}
+
+# ---------------- the app and the extension, for one person or for all -------
+# gui_files <lib dir> <launcher> <data dir>
+gui_files() {
+    local lib="$1" bin="$2" data="$3" f
+    mkdir -p "$lib/data" "$(dirname "$bin")" "$data/gnome-shell/extensions/$EXT_UUID"
+    for f in extension.js metadata.json; do
+        install -m644 "$SRC/extension/$f" "$data/gnome-shell/extensions/$EXT_UUID/$f"
+    done
+    rm -rf "${lib:?}/kiwi_killswitch"
+    cp -r "$SRC/src/kiwi_killswitch" "$lib/kiwi_killswitch"
+    find "$lib" -name __pycache__ -type d -prune -exec rm -rf {} +
+    # readable for everybody, whatever the umask and the source's modes were
+    chmod -R u=rwX,go=rX "$lib/kiwi_killswitch"
+    # the stock icon, kept for "back to the stock icon" in Preferences
+    install -m644 "$SRC/data/kiwi-killswitch.svg" "$lib/data/kiwi-killswitch.svg"
+    # -P: a folder named like the package in the current directory must not
+    # stand in for it
+    cat > "$bin" <<EOW
+#!/usr/bin/env bash
+export PYTHONPATH="$lib\${PYTHONPATH:+:\$PYTHONPATH}"
+exec python3 -P -m kiwi_killswitch.ui "\$@"
+EOW
+    chmod 755 "$bin"
+    install -Dm644 "$SRC/data/kiwi-killswitch.desktop" "$data/applications/$APP_ID.desktop"
+}
+
+gui_files_remove() {
+    local lib="$1" bin="$2" data="$3"
+    rm -rf "$data/gnome-shell/extensions/$EXT_UUID" "${lib:?}"
+    rm -f "$bin" "$data/applications/$APP_ID.desktop" \
+          "$data/icons/hicolor/scalable/apps/$APP_ID.svg"
+}
+
+gui_caches() {
+    command -v gtk-update-icon-cache >/dev/null 2>&1 && \
+        gtk-update-icon-cache -qtf "$1/icons/hicolor" 2>/dev/null || true
+    command -v update-desktop-database >/dev/null 2>&1 && \
+        update-desktop-database -q "$1/applications" 2>/dev/null || true
 }
 
 # ---------------- system scope (root): the daemon ---------------------------
@@ -138,6 +187,19 @@ sys_install() {
         warn "the daemon is not answering on $BUS_NAME — check: journalctl -u kiwi-killswitchd"
     fi
 
+    if [[ -e $FOR_ALL ]]; then
+        say "installing the settings app and the GNOME extension for everybody -> /usr/local"
+        # a strict umask of root's must not make folders nobody else can enter
+        (umask 022; gui_files "$ALL_LIB" "$ALL_BIN" "$ALL_DATA")
+        install -Dm644 "$SRC/data/kiwi-killswitch.svg" \
+            "$ALL_DATA/icons/hicolor/scalable/apps/$APP_ID.svg"
+        gui_caches "$ALL_DATA"
+    elif [[ -d $ALL_LIB ]]; then
+        say "$FOR_ALL is gone — removing the app and the extension for everybody"
+        gui_files_remove "$ALL_LIB" "$ALL_BIN" "$ALL_DATA"
+        gui_caches "$ALL_DATA"
+    fi
+
     if systemctl is-active --quiet firewalld; then
         say "firewalld is active — that is fine. Our chains run at priority -10,"
         say "ahead of firewalld's at 10, so both apply."
@@ -173,17 +235,23 @@ sys_uninstall() {
           /etc/systemd/system/kiwi-killswitchd.service \
           /etc/systemd/system/kiwi-killswitch-boot.service \
           /run/kiwi-killswitch.nft /run/kiwi-killswitch-boot.nft
+    if [[ -d $ALL_LIB ]]; then
+        gui_files_remove "$ALL_LIB" "$ALL_BIN" "$ALL_DATA"
+        gui_caches "$ALL_DATA"
+    fi
     busctl call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus \
         ReloadConfig 2>/dev/null || true
     systemctl daemon-reload
     if [[ $PURGE == 1 ]]; then
         # our own files only: network.json is a Kiwi network's, written by
-        # kiwi-server's agent, and not ours to delete
+        # kiwi-server's agent, and not ours to delete; nor is gui-for-all
         rm -f /etc/kiwi-killswitch/config.json /etc/kiwi-killswitch/config.json.bak \
               /etc/kiwi-killswitch/config.json.tmp /etc/kiwi-killswitch/config.json.bak.tmp
         rmdir /etc/kiwi-killswitch 2>/dev/null || true
         if [[ -e /etc/kiwi-killswitch/network.json ]]; then
             say "removed, settings included (--purge). Kept network.json — it belongs to your Kiwi network."
+        elif [[ -e $FOR_ALL ]]; then
+            say "removed, settings included (--purge). Kept $FOR_ALL — whoever manages this computer made it."
         else
             say "removed, settings included (--purge)."
         fi
@@ -223,29 +291,23 @@ user_install() {
         say "no GTK4/GNOME stack (or KIWI_GUI=0) — skipping extension + settings app"
         return
     fi
-    local ext_dir="${XDG_DATA_HOME:-$HOME/.local/share}/gnome-shell/extensions/$EXT_UUID"
-    say "installing GNOME extension -> $ext_dir"
-    mkdir -p "$ext_dir"
-    cp "$SRC/extension/extension.js" "$SRC/extension/metadata.json" "$ext_dir/"
-
-    say "installing the settings app -> $APP_LIB"
-    mkdir -p "$APP_LIB" "$(dirname "$APP_BIN")"
-    rm -rf "${APP_LIB:?}/kiwi_killswitch" "$APP_LIB/data"
-    cp -r "$SRC/src/kiwi_killswitch" "$APP_LIB/kiwi_killswitch"
-    find "$APP_LIB" -name __pycache__ -type d -prune -exec rm -rf {} +
-    # the stock icon, kept for "back to the stock icon" in Preferences
-    install -Dm644 "$SRC/data/kiwi-killswitch.svg" "$APP_LIB/data/kiwi-killswitch.svg"
-    # -P: a folder named like the package in the current directory must not
-    # stand in for it
-    cat > "$APP_BIN" <<EOW
-#!/usr/bin/env bash
-export PYTHONPATH="$APP_LIB\${PYTHONPATH:+:\$PYTHONPATH}"
-exec python3 -P -m kiwi_killswitch.ui "\$@"
-EOW
-    chmod 755 "$APP_BIN"
     local data="${XDG_DATA_HOME:-$HOME/.local/share}"
-    install -Dm644 "$SRC/data/kiwi-killswitch.desktop" \
-        "$data/applications/$APP_ID.desktop"
+    if [[ -d $ALL_LIB/kiwi_killswitch ]]; then
+        # A copy in the home folder comes first for GNOME Shell and for the
+        # app grid, and nobody would update it any more. The extension stays
+        # enabled: it is the same one, from /usr/local now.
+        if [[ -e $APP_LIB || -e $APP_BIN || -e $data/gnome-shell/extensions/$EXT_UUID ]]; then
+            gui_files_remove "$APP_LIB" "$APP_BIN" "$data"
+            gui_caches "$data"
+            say "removed your own copy: this computer has the app and the extension for everybody, in /usr/local"
+            say "log out and back in to load that extension"
+        else
+            say "nothing to install: this computer has the app and the extension for everybody, in /usr/local"
+        fi
+        return
+    fi
+    say "installing the GNOME extension and the settings app -> $data/gnome-shell/extensions/$EXT_UUID, $APP_LIB"
+    gui_files "$APP_LIB" "$APP_BIN" "$data"
     # one scalable icon rather than a pile of bitmaps, as kiwi-updater does
     local icon="$data/icons/hicolor/scalable/apps/$APP_ID.svg"
     if custom_icon && [[ -f $icon ]]; then
@@ -263,17 +325,14 @@ sys.exit(1 if icon.apply(INFO, Store(INFO, {})) else 0)' 2>/dev/null; then
         custom_icon && warn "the app icon chosen in Preferences cannot be made (its file is gone?) — the stock icon instead"
         install -Dm644 "$SRC/data/kiwi-killswitch.svg" "$icon"
     fi
-    command -v gtk-update-icon-cache >/dev/null 2>&1 && \
-        gtk-update-icon-cache -qtf "$data/icons/hicolor" 2>/dev/null || true
-    command -v update-desktop-database >/dev/null 2>&1 && \
-        update-desktop-database -q "$data/applications" 2>/dev/null || true
+    gui_caches "$data"
 
     command -v gnome-extensions >/dev/null 2>&1 && \
         gnome-extensions enable "$EXT_UUID" 2>/dev/null || true
 
     local grp; grp="$(admin_group)" || grp=wheel
     id -nG "$USER" | tr ' ' '\n' | grep -qx "$grp" || \
-        warn "$USER is not in the '$grp' group — the daemon's bus policy will deny it. Fix: sudo usermod -aG $grp $USER, then log in again"
+        warn "$USER is not in the '$grp' group — only administrators can use the kill switch, except for what a Kiwi network that manages this computer allows. To make $USER one: sudo usermod -aG $grp $USER, then log in again"
 
     say "installed — log out and back in (or Alt+F2 'r' on X11) to load the extension"
 }
@@ -281,19 +340,12 @@ sys.exit(1 if icon.apply(INFO, Store(INFO, {})) else 0)' 2>/dev/null; then
 user_update() { user_install; }
 
 user_uninstall() {
-    local ext_dir="${XDG_DATA_HOME:-$HOME/.local/share}/gnome-shell/extensions/$EXT_UUID"
-    command -v gnome-extensions >/dev/null 2>&1 && \
-        gnome-extensions disable "$EXT_UUID" 2>/dev/null || true
-    rm -rf "$ext_dir"
     local data="${XDG_DATA_HOME:-$HOME/.local/share}"
-    rm -f "$APP_BIN" \
-          "$data/applications/$APP_ID.desktop" \
-          "$data/icons/hicolor/scalable/apps/$APP_ID.svg"
-    rm -rf "${APP_LIB:?}"
-    command -v gtk-update-icon-cache >/dev/null 2>&1 && \
-        gtk-update-icon-cache -qtf "$data/icons/hicolor" 2>/dev/null || true
-    command -v update-desktop-database >/dev/null 2>&1 && \
-        update-desktop-database -q "$data/applications" 2>/dev/null || true
+    # not while everybody's copy is there: it is the same extension
+    [[ -d $ALL_LIB/kiwi_killswitch ]] || ! command -v gnome-extensions >/dev/null 2>&1 || \
+        gnome-extensions disable "$EXT_UUID" 2>/dev/null || true
+    gui_files_remove "$APP_LIB" "$APP_BIN" "$data"
+    gui_caches "$data"
     if [[ $PURGE == 1 ]]; then
         rm -rf "${APP_CONFIG:?}"
         say "extension + settings app removed, its window size and icon choice too (--purge)"

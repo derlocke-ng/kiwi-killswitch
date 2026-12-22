@@ -5,6 +5,41 @@ as the code.
 
 ## Done
 
+### 2026-12-22 — a person's own OpenVPN, guests of this computer, a restart
+
+On a test VM of its own, with Riseup's OpenVPN over TCP and everything that
+leaves both cards captured. Nothing left outside the VPN in any step: VPN down,
+coming up while armed, OpenVPN killed, tunnel down or deleted, a server that
+goes silent, another VPN instead, daemon killed, rules flushed, resolved and
+NetworkManager restarted, card lost, containers and hotspot guests, and a
+restart while armed (captured from before NetworkManager; 250 attempts dropped,
+protected again by itself through `connection.secondaries`).
+
+- **Found and fixed:** a guest whose network is in `mgmt_subnets` got no address
+  while armed: DHCP starts from 0.0.0.0, which no subnet rule matches
+  (`Firewall._guest_dhcp`; lab: `fwd` +5). docs/usage.md now names containers
+  and shared connections as well, which need the same setting for names.
+- Not ours, the same with the kill switch off: OpenVPN does not leave a silent
+  server while its tunnel is the default route; 9.9.9.9 refuses queries from
+  Riseup's exits; over UDP that VM's uplink loses large packets.
+
+### 2026-12-22 — managed desktops: a choice for the person, rights for people who are no admins, one app for everybody
+
+The owner's decisions: on a managed desktop a person picks between full and
+split only, and only where the network allows it; without admin rights they see
+the status and make that pick, nothing else; in the office the gateway still
+carries the Internet, also for a forced full tunnel.
+
+- `choice` in network.json version 2, `network_choice` in the status.
+- Bus policy: everyone may call `GetNetworkStatus` and `ChooseMode`, by name.
+- The toggle and the app told a person without admin rights that the daemon was
+  not running. They say "For administrators only" now.
+- `install.sh`: `/etc/kiwi-killswitch/gui-for-all` puts one copy of the app and
+  the toggle into `/usr/local`; the per-person install of kiwi-server's agent 45
+  would not run under its fapolicyd rules.
+- Lab: new groups `netchoice`, `rights` (the shipped bus policy on a real
+  dbus-daemon, seen without admin rights) and `forall`; `gui` +7.
+
 ### 2026-12-22 — deleted rules came back only at the next tick
 
 kiwi-server's session deleted the table as root on a test desktop: 8 s open in

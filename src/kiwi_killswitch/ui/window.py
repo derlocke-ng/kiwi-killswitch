@@ -26,7 +26,7 @@ from gi.repository import Adw, GLib, Gtk
 
 from .. import INFO
 from ..core import view
-from ..core.daemon import reason
+from ..core.daemon import AdminsOnly, reason
 from ..kit import geometry, header, worker
 from ..kit.prefs import Preferences
 from ..kit.settings import Store
@@ -150,11 +150,13 @@ class Window(Pages, Adw.ApplicationWindow):
         tv.add_bottom_bar(self.bar)
         self.set_content(tv)
 
-        self.nav.add(self._root_page())
+        self._root = self._root_page()
+        self.nav.add(self._root)
         for page in self.build_pages():
             self.nav.add(page)
 
         self._gone = False  # the window is closed: late answers are dropped
+        self._limited = False  # no admin rights: only what the network lets everyone see
         self._offline = False  # the daemon is not answering
         self._set_hero("off", "content-loading-symbolic", "Checking…", "")
         self.arm_switch.set_sensitive(False)
@@ -426,7 +428,9 @@ class Window(Pages, Adw.ApplicationWindow):
         self.only_net = None
         net = view.net_of(st)
         if view.is_locked(st):
-            self.list_group.set_description(view.LOCKED)
+            self.list_group.set_description(
+                view.CHOICE if only and only[0] and only[2] else view.LOCKED
+            )
         elif net:
             self.list_group.set_description(view.VPN_BESIDE.format(net=net))
         else:
@@ -566,6 +570,8 @@ class Window(Pages, Adw.ApplicationWindow):
             self.list_group.add(row)
             self._list_rows.append(row)
             self.only_net = row
+        if self._limited:
+            return  # its gateways, resolvers and ranges are for administrators
         facts = Adw.ActionRow(
             title=GLib.markup_escape_text(f"Settings from {net}"),
             subtitle="its connection, gateways, resolvers, mesh subnets and domains",
@@ -591,7 +597,11 @@ class Window(Pages, Adw.ApplicationWindow):
     def _fetch(self):
         try:
             st = self.d.status()
+            if self.d.limited:
+                return st, {}, {}, [], [], {}  # the rest is for administrators
             cfg, pend = self.d.config(), self.d.pending()
+        except AdminsOnly as err:
+            return err
         except GLib.Error as err:
             # Not running (stopped, restarting): expected, and the window
             # says so. Raised, it put a traceback in the journal for every
@@ -654,6 +664,19 @@ class Window(Pages, Adw.ApplicationWindow):
             self._retry = GLib.timeout_add(self._retry_ms, self._retry_now)
             self._retry_ms = min(self._retry_ms * 2, 30000)
 
+    def _admins_only(self) -> None:
+        """No admin rights, and no network that lets everyone see the status.
+        It used to say the daemon was not running, and how to start it. The
+        daemon's signals reach everyone, so a network's file that changes this
+        brings the window back; nothing to retry."""
+        self._offline, self._st = False, {}
+        self._set_hero("off", "dialog-information-symbolic", "For administrators only",
+                       view.ADMINS_ONLY)
+        self.header.kit_title.set_subtitle("For administrators only")
+        self.bar.set_revealed(False)
+        self.banner.set_revealed(False)
+        self._done()
+
     def _retry_now(self) -> bool:
         self._retry = 0
         self.refresh()
@@ -666,6 +689,16 @@ class Window(Pages, Adw.ApplicationWindow):
             self._unavailable(got)
             return
         self._retry_ms = 1000
+        self._limited = bool(self.d.limited)
+        for group in (self.own_group, self.every_group):
+            group.set_visible(not self._limited)
+        self.list_group.set_visible(not isinstance(got, AdminsOnly))
+        self.arm_switch.set_visible(not self._limited)
+        if self._limited and self.nav.get_visible_page() is not self._root:
+            self.nav.pop_to_tag("root")
+        if isinstance(got, AdminsOnly):
+            self._admins_only()
+            return
         self._st, self._cfg, self._pend, self._vpns, self._nodes, self._splits = got
         st = self._st
         self._offline = False
@@ -710,7 +743,8 @@ class Window(Pages, Adw.ApplicationWindow):
         conflicts = str(st.get("conflicts") or "")
         net_error = str(st.get("network_error") or "")
         provisional = (
-            bool(st.get("armed"))
+            not self._limited  # confirming is for administrators
+            and bool(st.get("armed"))
             and str(st.get("hardening")) == "paranoid"
             and cfg.get("hardening_confirmed") != "1"
             # only the full kill switch has a Paranoid layer to confirm

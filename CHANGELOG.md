@@ -3,6 +3,32 @@
 Releases of kiwi-killswitch. The newest is on top; its heading is the
 version in kiwi.manifest.
 
+## Unreleased
+
+For computers that a Kiwi network manages.
+
+- **The network can leave the choice of the tunnel to the person.** With
+  `"choice": true` in the network's file, the person switches between
+  "everything through the network" and "only the network", and the rest stays
+  locked: they cannot turn the kill switch off or use a VPN of their own. See
+  [Leaving the choice to the person](docs/network.md#leaving-the-choice-to-the-person).
+- **People without admin rights see the status on a managed computer**, in
+  Quick Settings, in the app and with `kiwi-killswitch status`, and make that
+  choice where the network allows it. All settings stay with administrators.
+- **One app for everybody.** Root can install the settings app and the Quick
+  Settings toggle once for all people on the computer. See
+  [One copy for everybody](docs/install.md#one-copy-for-everybody).
+- **Without admin rights, the toggle and the app no longer say that the daemon
+  is not running.** They say that the kill switch is for administrators.
+
+For everybody:
+
+- **Virtual machines and hotspot guests get their address again.** With their
+  network under Management Networks, as the guide says, a new guest still got
+  no address while the kill switch was on: its first request comes from no
+  address at all, and the rule did not match it. See
+  [Virtual machines, containers and a shared connection](docs/usage.md#virtual-machines-containers-and-a-shared-connection).
+
 ## 0.4.6 — 2026-12-22
 
 - **Deleted firewall rules are back at once.** When another program removed

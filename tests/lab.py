@@ -2105,6 +2105,318 @@ def t_netlocked():
           and "policy drop" in chain("output"), str(ks.status))
 
 
+def t_netchoice():
+    """A managed computer whose person may pick between full and network."""
+    net_world()
+    v2_world()
+    both = ["full", "network"]
+    base = dict(POLICY2, locked=True, choice=True, modes=both)
+    P = ksd.NetworkPolicy
+    check("choice: read, and kept in the copy of the last good file", P.from_dict(base).choice is True
+          and P.from_dict(P.from_dict(base).to_dict()).choice is True and "choice" not in P.from_dict(POLICY2).to_dict())
+    for what, bad in (("not true or false", dict(base, choice="yes")), ("1 is not true", dict(base, choice=1)),
+                      ("without a lock", dict(base, locked=False)), ("off as a choice", dict(base, modes=[*both, "off"]))):
+        check(f"choice: {what} refuses the file", raised(P.from_dict, bad).startswith("choice:"), raised(P.from_dict, bad))
+    check("...choice false is a plain lock", P.from_dict(dict(base, choice=False, modes=["full", "off"])).choice is False)
+
+    cfg, ks = on_network(d=base)
+    svc = ksd.Service.__new__(ksd.Service)
+    svc.cfg, svc.ks, svc.conn = cfg, ks, None
+    V = ksd.GLib.Variant
+
+    def ask(mode):
+        ks._chosen_at = -ksd.CHOOSE_SEC
+        return raised(svc._dispatch, "ChooseMode", V("(s)", (mode,)))
+
+    check("starts in the default, locked, with a choice", ks.network_mode() == "full" and ks.status["network_locked"] is True
+          and ks.status["network_choice"] is True and "policy drop" in chain("output"), str(ks.status))
+    check("anyone picks network: the Internet direct, the masters' ranges only through them", not ask("network")
+          and ks.network_mode() == "network" and ks.status["state"] == "dns-only" and "policy accept" in chain("output")
+          and "mesh off the network" in chain("output"), str(ks.status))
+    check("...and full again: closed", not ask("full") and ks.network_mode() == "full" and "policy drop" in chain("output"))
+    for m in ("off", "own", "split", ""):
+        check(f"...{m or 'nothing'} is refused, for an admin as well", ask(m) and raised(ks.request_mode, m)
+              and ks.network_mode() == "full" and "policy drop" in chain("output"), ask(m))
+    check("...so are Disarm, an own VPN and the settings that open it", all(
+          "set by your network" in raised(svc._dispatch, *a) for a in (
+              ("Disarm", None), ("SetPending", V("(ss)", ("bypass_subnets", "0.0.0.0/0"))),
+              ("SetPending", V("(ss)", ("vpn", "other-vpn"))), ("WriteSplit", V("(a{ss})", ({"vpn": "x", "split": "1"},)))))
+          and raised(svc._dispatch, "Arm", V("(s)", ("other-vpn",))) and cfg["armed"])
+    ks._chosen_at = -ksd.CHOOSE_SEC
+    svc._dispatch("ChooseMode", V("(s)", ("network",)))
+    n = len(FAKE["calls"])
+    why = raised(svc._dispatch, "ChooseMode", V("(s)", ("full",)))
+    check("two switches in a row: the second has to wait, and does no work", "a moment ago" in why
+          and ks.network_mode() == "network" and len(FAKE["calls"]) == n, why)
+    check("...asking for what is in force is not a switch", not raised(svc._dispatch, "ChooseMode", V("(s)", ("network",))))
+
+    now = svc._dispatch("GetNetworkStatus", None).unpack()[0]
+    check("what everyone may read: how it is protected and the choice", now["network_mode"] == "network"
+          and now["network_choice"] is True and now["state"] == "dns-only" and now["enforcing"] is True, str(now))
+    check("...no gateway, resolver, range or setting", set(now) <= set(ksd.EVERYONE_READS)
+          and not any(x in str(now) for x in ("10.9.0.2", "10.99.0.1", "10.99.0.0", "home gateway")), str(now))
+    real, asked = ksd.nft_present, []
+    ksd.nft_present = lambda *a, **k: asked.append(1) or real(*a, **k)
+    svc._everyone = None
+    for _ in range(50):
+        svc._dispatch("GetNetworkStatus", None)
+    ksd.nft_present = real
+    check("...fifty questions at once ask the kernel once", len(asked) == 1, str(len(asked)))
+    ksd.nft_drop_tables()
+    svc._everyone = None
+    now = svc._dispatch("GetNetworkStatus", None).unpack()[0]
+    check("...missing rules are said to everyone too", now["state"] == "unprotected" and now["enforcing"] is False, str(now))
+    ks._loaded = None
+    ks.sync()
+
+    net_file(d=dict(base, default="network", prefer="b"))
+    ks.load_policy()
+    ks.follow_policy()
+    ks2 = ksd.KillSwitch(ksd.Config(), None)
+    ks2.load_policy()
+    check("the pick stays through a new file and a restart", ks.network_mode() == ks2.network_mode() == "network")
+    ask("full")
+    check("...also when it is not the new default", ks.network_mode() == "full" and ks.status["network_default"] == "network")
+    net_file(d=dict(base, choice=False, default="network"))
+    ks.load_policy()
+    ks.follow_policy()
+    check("the network takes the choice back: its default at once, and no more picking", ks.network_mode() == "network"
+          and "set by your network" in ask("full") and ks.status["network_choice"] is False, ask("full"))
+    net_file(d=dict(base, modes=["full"]))
+    ks.load_policy()
+    ks.follow_policy()
+    check("one mode left: that one", ks.network_mode() == "full" and "set by your network" in ask("network"))
+
+    net_file(d=base)
+    ks.load_policy()
+    ks.follow_policy()
+    ksd.panic()
+    ks3 = ksd.KillSwitch(ksd.Config(), None)
+    ks3._notify = lambda: None
+    ks3.load_policy()
+    ks3.follow_policy()
+    svc.cfg, svc.ks, ks = ks3.cfg, ks3, ks3
+    check("after root's panic it stays off: only an admin brings it back", "an administrator" in ask("full")
+          and ks3.network_mode() == "off" and "kiwi_ks" not in tables()
+          and not raised(ks3.request_mode, "full") and "kiwi_ks" in tables(), ask("full"))
+    for what, d in (("a network that does not lock it", dict(POLICY2)), ("no network", None)):
+        net_file(d=d) if d else net_gone()
+        ks3.load_policy()
+        ks3.follow_policy()
+        check(f"{what}: both calls are for administrators", "only administrators" in ask("network")
+              and "only administrators" in raised(svc._dispatch, "GetNetworkStatus", None))
+
+
+def t_rights():
+    """The shipped bus policy on a real bus, seen by a person who is neither
+    root nor in the admin group: what gets through, and what the command, the
+    app's client and the Quick Settings toggle make of it."""
+    if subprocess.run(["sh", "-c", "command -v dbus-daemon"], capture_output=True).returncode:
+        print("  skip  (dbus-daemon not installed)")
+        return
+    import xml.etree.ElementTree as ET
+    with open(os.path.join(HERE, "..", "data", "dbus", "eu.kiwinetwork.KillSwitch.conf")) as fh:
+        shipped = fh.read()
+    root = ET.fromstring(shipped)
+    everyone = [r for p in root.iter("policy") if p.get("context") == "default" for r in p]
+    check("the policy lets everyone make two calls, by name, and nothing else",
+          sorted(r.get("send_member") or "ANY" for r in everyone) == ["ChooseMode", "GetNetworkStatus"]
+          and all(r.tag == "allow" and r.get("send_interface") == ksd.BUS_NAME
+                  and r.get("send_type") == "method_call" for r in everyone),
+          str([r.attrib for r in everyone]))
+    # In this namespace everybody is root, so root's right to call (not its
+    # right to own the name) and the admin group's block are taken out.
+    for p in list(root):
+        if p.get("group"):
+            root.remove(p)
+        elif p.get("user") == "root":
+            for r in [r for r in p if not r.get("own")]:
+                p.remove(r)
+    rules = "".join(ET.tostring(p, encoding="unicode") for p in root)
+    conf = os.path.join(SCR, "bus.conf")
+    with open(conf, "w") as fh:          # the system bus's own defaults, then ours
+        fh.write('<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN" '
+                 '"http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd"><busconfig>'
+                 f'<type>session</type><listen>unix:path={SCR}/bus</listen><auth>EXTERNAL</auth>'
+                 '<policy context="default"><allow user="*"/><deny own="*"/><deny send_type="method_call"/>'
+                 '<allow send_type="signal"/><allow send_requested_reply="true" send_type="method_return"/>'
+                 '<allow send_requested_reply="true" send_type="error"/><allow receive_type="method_call"/>'
+                 '<allow receive_type="method_return"/><allow receive_type="error"/><allow receive_type="signal"/>'
+                 '<allow send_destination="org.freedesktop.DBus" send_interface="org.freedesktop.DBus"/>'
+                 f'</policy>{rules}</busconfig>')
+    addr = f"unix:path={SCR}/bus"
+    env = dict(os.environ, DBUS_SESSION_BUS_ADDRESS=addr, DBUS_SYSTEM_BUS_ADDRESS=addr, GIO_USE_VFS="local",
+               KIWI_KILLSWITCH_BUS="--session", LAB_NETWORK_JSON=ksd.NETWORK_JSON, LAB_VPNS="own-wg:wireguard")
+    bus = subprocess.Popen(["dbus-daemon", f"--config-file={conf}", "--nofork"], stderr=subprocess.DEVNULL)
+    net_world()
+    net_file(d=POLICY2, locked=True, choice=True, modes=["full", "network"])
+    child = None
+
+    def call(method, *args):
+        r = subprocess.run(["gdbus", "call", "--session", "-d", ksd.BUS_NAME, "-o", ksd.OBJ_PATH,
+                            "-m", f"{ksd.BUS_NAME}.{method}", *args], capture_output=True, text=True, env=env)
+        return (r.stdout + r.stderr).strip()
+
+    def until(cond, secs=8):
+        end = time.time() + secs
+        while time.time() < end and not cond(call("GetNetworkStatus")):
+            time.sleep(0.2)
+        return call("GetNetworkStatus")
+
+    def cli(*args):
+        r = subprocess.run(["bash", os.path.join(HERE, "..", "bin", "kiwi-killswitch"), *args],
+                           capture_output=True, text=True, env=env)
+        return r.returncode, r.stdout.strip(), r.stderr.strip()
+
+    try:
+        for _ in range(50):
+            if os.path.exists(f"{SCR}/bus"):
+                break
+            time.sleep(0.1)
+        child = subprocess.Popen([sys.executable, "-B", __file__, "_serve", "fast"], env=env)
+        out = until(lambda o: "'network': <'home2'>" in o)
+        check("a person without admin rights reads the network's status", "'network_choice': <true>" in out, out)
+        methods = {m.name: m for m in ksd.Gio.DBusNodeInfo.new_for_xml(ksd.INTROSPECTION).interfaces[0].methods}
+        sample = {"s": "''", "a{ss}": "{'name': 'x', 'vpn': 'x'}"}
+        through = [n for n, m in methods.items()
+                   if "AccessDenied" not in call(n, *[sample[a.signature] for a in m.in_args])]
+        check(f"...of all {len(methods)} methods only those two get through",
+              sorted(through) == ["ChooseMode", "GetNetworkStatus"], str(through))
+        rc, out, err = cli("status")
+        check("CLI status works, with less in it", rc == 0 and "network_mode = full" in out
+              and "network_dns" not in out and "network_gateways" not in out, out + err)
+        rc, out, err = cli("mode")
+        check("CLI mode offers the two modes, no own VPN and no off", rc == 0 and "mode full" in out
+              and "mode network" in out and "arm <name>" not in out and "mode off" not in out, out + err)
+        rc, out, err = cli("mode", "network")
+        check("CLI mode network switches", rc == 0 and "only the network" in out.splitlines()[0]
+              and "'network_mode': <'network'>" in call("GetNetworkStatus"), out + err)
+        time.sleep(ksd.CHOOSE_SEC)
+        for args, want in ((("mode", "off"), "set by your network"), (("disarm",), "only administrators"),
+                           (("set", "allow_lan", "1"), "only administrators"), (("config",), "only administrators")):
+            rc, out, err = cli(*args)
+            check(f"CLI {' '.join(args)}: refused, in words, exit 1", rc == 1 and want in err and "GDBus" not in err, f"{rc} {out} {err}")
+        r = subprocess.run([sys.executable, "-B", "-P", "-c", """
+import sys, time
+from gi.repository import Gio, GLib
+from kiwi_killswitch.core.daemon import AdminsOnly, Daemon
+d = Daemon(Gio.bus_get_sync(Gio.BusType.SESSION, None))
+st = d.status(); print(d.limited, st["network_mode"], "network_dns" in st)
+d.set_mode("full"); print(d.status()["network_mode"])
+"""], capture_output=True, text=True, env=dict(env, PYTHONPATH=os.path.join(HERE, "..", "src")))
+        check("the app's client finds out by itself, and switches", r.stdout.split() == ["True", "network", "False", "full"],
+              r.stdout + r.stderr)
+        if subprocess.run(["sh", "-c", "command -v gjs"], capture_output=True).returncode == 0:
+            time.sleep(ksd.CHOOSE_SEC)
+            r = subprocess.run(["gjs", "-m", os.path.join(HERE, "extension_smoke.js"), ext_dir(), "limited"],
+                               env=env, capture_output=True, text=True, timeout=90)
+            for ln in r.stdout.splitlines():
+                if ln.startswith(("  ok", "  FAIL")):
+                    print(ln)
+                    RESULTS["ok" if ln.startswith("  ok") else "fail"] += 1
+            check("the extension ran to the end without admin rights", "END" in r.stdout.splitlines(),
+                  (r.stderr or r.stdout)[-800:])
+        net_gone()
+        out = until(lambda o: "only administrators" in o)
+        rc, _out, err = cli("status")
+        check("no network: nothing for everyone, and the command says why", "only administrators" in out
+              and rc == 1 and "only administrators can see" in err, f"{out} | {rc} {err}")
+    finally:
+        for p in (child, bus):
+            if p:
+                p.kill()
+                p.wait()
+
+
+def t_forall():
+    """One copy of the app and the extension for everybody on the computer:
+    the root half of install.sh with a stand-in /usr/local and /etc."""
+    repo = os.path.realpath(os.path.join(HERE, ".."))
+    stub = os.path.join(SCR, "stubs")
+    os.makedirs(stub, exist_ok=True)
+    for c in ("busctl", "systemctl", "gnome-extensions", "gtk-update-icon-cache", "update-desktop-database", "nft"):
+        with open(os.path.join(stub, c), "w") as fh:
+            fh.write(f'#!/bin/sh\necho "{c} $*" >> "{SCR}/stub-calls"\nexit 0\n')
+        os.chmod(os.path.join(stub, c), 0o755)
+    keep = {f: open(f).read() for f in ("/etc/group", "/etc/passwd")}
+    sh("mount", "-t", "tmpfs", "t", os.path.realpath("/usr/local"))
+    sh("mount", "-t", "tmpfs", "t", "/etc")
+    for f, text in keep.items():
+        with open(f, "w") as fh:
+            fh.write(text)
+    if not (os.access("/usr/local", os.W_OK) and not os.path.exists("/etc/systemd")):
+        check("a stand-in /usr/local and /etc", False)
+        return
+    home = os.path.join(SCR, "home")
+    env = dict(os.environ, HOME=home, XDG_DATA_HOME=f"{home}/.local/share", XDG_CONFIG_HOME=f"{home}/.config",
+               PATH=f"{stub}:/usr/sbin:/usr/bin", USER="root")
+    flag, uuid, app = "/etc/kiwi-killswitch/gui-for-all", "kiwi-killswitch@kiwi-network.eu", "eu.kiwinetwork.KiwiKillSwitch"
+
+    def files(lib, binary, data):
+        return [f"{lib}/kiwi_killswitch/ui/app.py", f"{lib}/data/kiwi-killswitch.svg", binary,
+                f"{data}/gnome-shell/extensions/{uuid}/extension.js", f"{data}/gnome-shell/extensions/{uuid}/metadata.json",
+                f"{data}/applications/{app}.desktop", f"{data}/icons/hicolor/scalable/apps/{app}.svg"]
+    everybody = files("/usr/local/lib/kiwi-killswitch", "/usr/local/bin/kiwi-killswitch-settings", "/usr/local/share")
+    mine = files(f"{home}/.local/lib/kiwi-killswitch", f"{home}/.local/bin/kiwi-killswitch-settings", f"{home}/.local/share")
+
+    def there(paths):
+        return [os.path.exists(p) for p in paths]
+
+    def inst(scope, *a, mask=0o022):
+        r = subprocess.run(["bash", os.path.join(repo, "install.sh"), *a], capture_output=True, text=True, cwd="/",
+                           env=dict(env, KIWI_SCOPE=scope, KIWI_GUI="1"), preexec_fn=lambda: os.umask(mask))
+        return r.returncode, r.stdout + r.stderr
+
+    rc, out = inst("system", "install")
+    check("root half as always: no app in /usr/local", rc == 0 and not any(there(everybody))
+          and os.path.exists("/usr/local/sbin/kiwi-killswitchd"), out[-500:])
+    rc, out = inst("user", "install")
+    check("a person's own copy, as always", rc == 0 and all(there(mine)), out[-500:])
+    open(flag, "w").close()
+    rc, out = inst("system", "update", mask=0o077)
+    check("with gui-for-all: the app, its launcher, its icon and the extension for everybody",
+          rc == 0 and all(there(everybody)), f"{there(everybody)} {out[-500:]}")
+    closed = [os.path.join(d, n) for top in ("/usr/local/lib", "/usr/local/share", "/usr/local/bin")
+              for d, ds, fs in os.walk(top) for n in ds + fs
+              if os.stat(os.path.join(d, n)).st_mode & (0o055 if n in ds else 0o044) != (0o055 if n in ds else 0o044)
+              or os.stat(os.path.join(d, n)).st_mode & 0o022]
+    check("...everyone can read it, only root can write it, with a strict umask as well", not closed, str(closed[:6]))
+    text = open("/usr/local/bin/kiwi-killswitch-settings").read()
+    check("...the launcher runs that copy", 'PYTHONPATH="/usr/local/lib/kiwi-killswitch' in text
+          and "$HOME" not in text and home not in text and os.access("/usr/local/bin/kiwi-killswitch-settings", os.X_OK), text)
+    r = subprocess.run([sys.executable, "-P", "-c", "from kiwi_killswitch import INFO; print(INFO.stock_icon)"], cwd="/",
+                       env=dict(env, PYTHONPATH="/usr/local/lib/kiwi-killswitch"), capture_output=True, text=True)
+    check("...and finds its icon there", r.stdout.strip() == os.path.realpath("/usr/local/lib/kiwi-killswitch/data/kiwi-killswitch.svg"), r.stdout + r.stderr)
+    choice = f"{home}/.config/kiwi-killswitch/settings.json"
+    os.makedirs(os.path.dirname(choice), exist_ok=True)
+    with open(choice, "w") as fh:
+        fh.write("{}")
+    open(f"{SCR}/stub-calls", "w").close()
+    rc, out = inst("user", "update")
+    calls = open(f"{SCR}/stub-calls").read()
+    check("the person's copy, which would hide it, goes at their next update", rc == 0 and not any(there(mine))
+          and all(there(everybody)) and "removed your own copy" in out and os.path.exists(choice), out[-500:])
+    check("...the extension is not switched off by that", "gnome-extensions disable" not in calls, calls)
+    rc, out = inst("user", "install")
+    check("...and none comes back", rc == 0 and not any(there(mine)) and "nothing to install" in out, out[-300:])
+    rc, out = inst("user", "uninstall")
+    check("...a person's uninstall leaves everybody's alone", rc == 0 and all(there(everybody))
+          and "gnome-extensions disable" not in open(f"{SCR}/stub-calls").read(), out[-300:])
+    old = "/usr/local/lib/kiwi-killswitch/kiwi_killswitch/gone.py"
+    open(old, "w").close()
+    inst("system", "update")
+    check("an update replaces the whole package", not os.path.exists(old) and all(there(everybody)))
+    os.remove(flag)
+    rc, out = inst("system", "update")
+    check("gui-for-all goes: so do its files, the rest of /usr/local stays", rc == 0 and not any(there(everybody))
+          and os.path.exists("/usr/local/bin/kiwi-killswitch") and os.path.isdir("/usr/local/share"), out[-400:])
+    open(flag, "w").close()
+    inst("system", "install")
+    rc, out = inst("system", "uninstall", "--purge")
+    check("uninstall takes everybody's copy too, and keeps the managers' file", rc == 0 and not any(there(everybody))
+          and os.path.exists(flag) and "Kept " + flag in out, out[-400:])
+
+
 def t_netown():
     """A network's file adds its modes; unless it locks the computer, the
     person's own VPN, nodes and DNS stay, as `own`."""
@@ -2820,6 +3132,22 @@ def t_netdbus():
         child.kill()
 
 
+def ext_dir():
+    """The extension with stand-ins for the Shell's modules."""
+    ext = os.path.join(SCR, "ext")
+    os.makedirs(ext, exist_ok=True)
+    with open(os.path.join(HERE, "..", "extension", "extension.js")) as fh:
+        src = fh.read()
+    src, n = re.subn(r"'resource:///org/gnome/shell/[^']+'", "'./ext_stubs.js'", src)
+    with open(os.path.join(ext, "extension.js"), "w") as fh:
+        fh.write(src)
+    with open(os.path.join(HERE, "ext_stubs.js")) as src_fh, \
+            open(os.path.join(ext, "ext_stubs.js"), "w") as fh:
+        fh.write(src_fh.read())
+    check("the extension's four Shell imports are stood in for", n == 4, str(n))
+    return ext
+
+
 def t_ext():
     """The real Quick Settings extension under gjs, against the real daemon.
     See tests/extension_smoke.js; the Shell modules are tests/ext_stubs.js."""
@@ -2836,17 +3164,7 @@ def t_ext():
                                "-m", f"{ksd.BUS_NAME}.GetStatus"], capture_output=True).returncode == 0:
                 break
             time.sleep(0.2)
-        ext = os.path.join(SCR, "ext")
-        os.makedirs(ext, exist_ok=True)
-        with open(os.path.join(HERE, "..", "extension", "extension.js")) as fh:
-            src = fh.read()
-        src, n = re.subn(r"'resource:///org/gnome/shell/[^']+'", "'./ext_stubs.js'", src)
-        with open(os.path.join(ext, "extension.js"), "w") as fh:
-            fh.write(src)
-        with open(os.path.join(HERE, "ext_stubs.js")) as src_fh, \
-                open(os.path.join(ext, "ext_stubs.js"), "w") as fh:
-            fh.write(src_fh.read())
-        check("the extension's four Shell imports are stood in for", n == 4, str(n))
+        ext = ext_dir()
         env = dict(os.environ, DBUS_SYSTEM_BUS_ADDRESS=os.environ["DBUS_SESSION_BUS_ADDRESS"],
                    GIO_USE_VFS="local", LAB_NETWORK_JSON=ksd.NETWORK_JSON)
         r = subprocess.run(["gjs", "-m", os.path.join(HERE, "extension_smoke.js"), ext],
@@ -3691,6 +4009,51 @@ def t_fwd():
         check("...and still cannot reach anything else", not ping("203.0.113.9"))
         lan_to_guest = "1 received" in lan.run("ping", "-c1", "-W2", "10.88.0.2")
         check("...and the LAN cannot open a connection INTO the guest", not lan_to_guest)
+
+        # The guest asks this computer for an address. It has none yet, so the
+        # question comes from 0.0.0.0 and both ways are broadcasts.
+        def lease():
+            srv = subprocess.Popen([sys.executable, "-c", """
+import select, socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, b"vm0")
+s.bind(("0.0.0.0", 67))
+print("up", flush=True)
+if select.select([s], [], [], 3)[0]:
+    s.recv(100); print("asked", flush=True)
+    try: s.sendto(b"offer", ("255.255.255.255", 68))
+    except OSError: pass
+"""], stdout=subprocess.PIPE, text=True)
+            srv.stdout.readline()
+            got = guest.run(sys.executable, "-c", r"""
+import socket, struct, time
+s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0800))
+s.bind(("g0", 0x0800)); s.settimeout(0.4)
+udp = struct.pack("!HHHH", 68, 67, 11, 0) + b"ask"
+h = struct.pack("!BBHHHBBH4s4s", 69, 0, 20 + len(udp), 1, 0, 64, 17, 0, bytes(4), b"\xff" * 4)
+c = sum(struct.unpack("!10H", h)); c = (c & 65535) + (c >> 16); c = ~((c & 65535) + (c >> 16)) & 65535
+s.send(b"\xff" * 6 + s.getsockname()[4] + b"\x08\x00" + h[:10] + struct.pack("!H", c) + h[12:] + udp)
+end = time.time() + 2
+while time.time() < end:
+    try: r = s.recv(2000)
+    except OSError: continue
+    if r[-5:] == b"offer": print("offer from", socket.inet_ntoa(r[26:30])); break
+""")
+            return srv.communicate(timeout=10)[0].split() + got.split()
+        ksd.nft_drop_tables()
+        whole = ["asked", "offer", "from", "10.88.0.1"]
+        check("baseline: a guest without an address gets one", lease() == whole, str(lease()))
+        ksd.nft_apply(ks.fw.full(mkev(), cfg.settings(), []))
+        check("armed: this computer's own services are closed to guests", lease() == [], str(lease()))
+        cfg, ks = fresh(mgmt_subnets="10.88.0.0/24")
+        ksd.nft_apply(ks.fw.full(mkev(), cfg.settings(), []))
+        check("its network in mgmt_subnets: the guest gets an address", lease() == whole, str(lease()))
+        check("...and still nothing but broadcasts leaves as a DHCP server", "sport 67" in chain("output") and
+              all("255.255.255.255" in ln for ln in chain("output").splitlines() if "sport 67" in ln), chain("output"))
+        cfg, ks = fresh(mgmt_subnets="fd00:88::/64")
+        ksd.nft_apply(ks.fw.full(mkev(), cfg.settings(), []))
+        check("...no IPv4 network there, no such rule", "mgmt dhcp" not in chain("output") + chain("input"))
     finally:
         lan.close()
         guest.close()
@@ -4210,6 +4573,7 @@ GROUPS = {"validate": t_validate, "limits": t_limits, "rulesets": t_rulesets, "f
           "netfile": t_netfile, "netabsent": t_netabsent, "netfull": t_netfull,
           "nexthop": t_nexthop, "gatecut": t_gatecut, "wayin": t_wayin, "lanrange": t_lanrange, "netgateway": t_netgateway, "netv2": t_netv2, "netv2dns": t_netv2dns,
           "netnetwork": t_netnetwork, "netoff": t_netoff, "netbad": t_netbad, "netlocked": t_netlocked,
+          "netchoice": t_netchoice, "rights": t_rights, "forall": t_forall,
           "netown": t_netown, "netsettings": t_netsettings, "ownsplit": t_ownsplit,
           "netfallback": t_netfallback, "netdbus": t_netdbus, "ext": t_ext}
 

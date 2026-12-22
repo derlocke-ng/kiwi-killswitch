@@ -67,7 +67,7 @@ the old one. `kiwi-killswitch nodes` lists them. Up to 64 can be saved.
 
 Every entry here is a hole in the kill switch, so keep the lists short. A
 list takes up to 256 entries, the inbound ports up to 128.
-[Virtual machines](usage.md#virtual-machines) compares the three subnet
+[Virtual machines, containers and a shared connection](usage.md#virtual-machines-containers-and-a-shared-connection) compares the three subnet
 settings.
 
 | Row in the app | Key | Default | What it does |

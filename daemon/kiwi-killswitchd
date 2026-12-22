@@ -167,7 +167,7 @@ NET_FIELDS = ("version", "network", "vpn", "modes", "default", "locked",
 # and domains, up at once. The agent that writes the file owns those
 # connections; the kill switch only reads them (docs/network.md, "Version 2").
 NET2_FIELDS = ("version", "network", "modes", "default", "locked", "gateways", "masters")
-NET2_OPTIONAL = ("prefer", "verified")
+NET2_OPTIONAL = ("prefer", "verified", "choice")
 # NetworkManager's active connection on a device: a new one on every activation
 # — but numbered from 1 again whenever NetworkManager starts, so it is only
 # unique together with systemd's ID for NetworkManager's run (_INVOCATION_RE)
@@ -186,7 +186,16 @@ NET_DECIDES = ("vpn", "mode", "trusted_node", "auto_node", "dns_mode",
 # another name. (hardening=standard is checked by value: it reopens forwarding.)
 LOCK_DECIDES = ("bypass_subnets", "allow_lan", "developer_mode",
                 "deadman_sec")
-
+# GetNetworkStatus: what anyone on a managed computer may read. How it is
+# protected, and the choice the network leaves them; not its addresses,
+# resolvers or settings, which stay with GetStatus and the admin group.
+EVERYONE_READS = ("version", "armed", "enforcing", "state", "detail", "mode", "vpn", "exit_iface",
+                  "dns_path", "hardening", "conflicts", "network", "network_mode", "network_modes",
+                  "network_default", "network_vpn", "network_locked", "network_choice",
+                  "network_aside")
+# Seconds between two switches by ChooseMode. Every switch reloads the rules
+# on the main loop, and any program on the computer can ask for one.
+CHOOSE_SEC = 2
 
 
 # What IPv6 needs on its own link, as ARP is for IPv4. The listener reports are
@@ -248,6 +257,8 @@ INTROSPECTION = f"""
     <method name="SetMode"><arg type="s" name="mode" direction="in"/></method>
     <method name="WriteSplit"><arg type="a{{ss}}" name="split" direction="in"/></method>
     <method name="ListSplit"><arg type="aa{{ss}}" name="split" direction="out"/></method>
+    <method name="GetNetworkStatus"><arg type="a{{sv}}" name="status" direction="out"/></method>
+    <method name="ChooseMode"><arg type="s" name="mode" direction="in"/></method>
     <signal name="Changed"/>
   </interface>
 </node>
@@ -636,6 +647,8 @@ class NetworkPolicy:
 
     MAX_GATEWAYS, MAX_MACS, MAX_MESH, MAX_LIST, MAX_DNS = 256, 16, 64, 32, 8
     MAX_MASTERS, MAX_CHECKS = 8, 4
+    # version 2, on a locked computer: the person may pick among `modes`
+    choice = None
 
     def __init__(self, **fields):
         self.__dict__.update(fields)
@@ -809,6 +822,15 @@ class NetworkPolicy:
             raise ValueError("missing " + ", ".join(missing))
         name = cls._name(d["network"], "network")
         modes, default, locked = cls._modes(d)
+        choice = d.get("choice")
+        if choice is not None and type(choice) is not bool:
+            raise ValueError(f"choice: true or false, not {_show(choice)}")
+        # On a computer that is not locked the person chooses anyway; `off` as a
+        # choice would be a lock that anyone on the computer can open.
+        if choice and not locked:
+            raise ValueError("choice: only a locked computer's file may say it")
+        if choice and "off" in modes:
+            raise ValueError("choice: only between full and network, so off may not be in modes")
         gateways = cls._gateways(d, checks=True)
         if len({g["name"] for g in gateways}) != len(gateways):
             raise ValueError("gateways: a name is listed twice")
@@ -883,6 +905,7 @@ class NetworkPolicy:
         pm = next(m for m in masters if m["name"] == prefer)
         return cls(version=2, network=name, modes=modes, default=default, locked=locked,
                    gateways=gateways, masters=masters, prefer=prefer, verified=verified,
+                   choice=choice,
                    # what a version 1 file says in one place, for the status and
                    # for every reader of the policy as a whole; KillSwitch._v2_view
                    # narrows vpn, dns and domains to the master in use
@@ -978,7 +1001,8 @@ def read_network(cfg):
 def network_mode_of(pol, chosen, aside, digest):
     """The mode a policy puts this computer in.
 
-    `locked` means the file decides: always its default. Otherwise the person's
+    `locked` means the file decides: always its default, or with `choice` the
+    person's pick among the file's modes, and nothing else. Otherwise the person's
     pick: `own` and `off` always (the file adds modes, it takes none away), a
     network mode while the file still lists it — a file that drops it moves
     the computer to the default. `--panic` can set one policy aside (by its
@@ -988,7 +1012,7 @@ def network_mode_of(pol, chosen, aside, digest):
     if aside and aside == digest:
         return "off"
     if pol.locked:
-        return pol.default
+        return chosen if pol.choice and chosen in pol.modes else pol.default
     if chosen in PERSON_MODES:
         return chosen
     return chosen if chosen in pol.modes else pol.default
@@ -2655,6 +2679,19 @@ class Firewall:
             out.append(f'    {pre}{fam} {sel} {sn} {tail}accept comment "{comment}"')
         return out
 
+    @staticmethod
+    def _guest_dhcp(mgmt, way):
+        """A guest of this computer (a virtual machine, a phone on its hotspot)
+        whose network is in mgmt_subnets asks for its address from 0.0.0.0, to
+        everybody: no address in the subnet yet, so the rules above miss it.
+        On every card, since the guests' bridge may appear after arming, and
+        for broadcasts only, which never leave the link they are sent on."""
+        if not any(n and not is_ipv6(n) for n in map(norm_subnet, mgmt)):
+            return []
+        return ['    ip saddr 0.0.0.0 ip daddr 255.255.255.255 udp sport 68 udp dport 67 '
+                'accept comment "mgmt dhcp"' if way == "in" else
+                '    ip daddr 255.255.255.255 udp sport 67 udp dport 68 accept comment "mgmt dhcp"']
+
     def _endpoint_rules(self, eps, comment):
         """The selected VPN's server — and only the protocol and port the tunnel
         itself uses, wherever we know them.
@@ -2846,6 +2883,7 @@ class Firewall:
         o += self._dns_backstop(ev)
         o += self._subnet_rules(bypass, "bypass")
         o += self._subnet_rules(mgmt, "mgmt")
+        o += self._guest_dhcp(mgmt, "out")
         o += self._way_in_rules(p)
         o += [
               # IPv6 has no ARP: the kernel resolves a next hop with ICMPv6,
@@ -2888,6 +2926,7 @@ class Firewall:
             o.append(f'    tcp dport {prt} accept comment "mgmt port"')
         o += self._check_rules(ev, "in")
         o += self._subnet_rules(mgmt, "mgmt", sel="saddr")
+        o += self._guest_dhcp(mgmt, "in")
         if hs:
             o.append(f'    iifname "{hs["device"]}" udp sport 68 udp dport 67 accept '
                      'comment "hotspot dhcp"')
@@ -3621,6 +3660,7 @@ class KillSwitch:
         self.resolver = Resolver(cfg)
         self.dns = Dns(cfg)
         self.on_change = on_change
+        self._chosen_at = -CHOOSE_SEC       # the last switch by ChooseMode
         # INVARIANT 5: `armed` is intent (persisted, what the user asked for);
         # `enforcing` is verified reality (our table is really loaded). They
         # differ exactly when something went wrong — which is when the UI must
@@ -3677,7 +3717,8 @@ class KillSwitch:
     def _net_fields(self):
         pol = self.policy
         f = {"network": "", "network_mode": "", "network_modes": "", "network_vpn": "",
-             "network_default": "", "network_locked": False, "network_aside": False,
+             "network_default": "", "network_locked": False, "network_choice": False,
+             "network_aside": False,
              "network_error": self.policy_error, "network_gateways": "",
              "network_dns": "", "network_mesh": "", "network_domains": "",
              "network_version": 0, "network_masters": "", "network_exit": "",
@@ -3686,7 +3727,8 @@ class KillSwitch:
             f.update(network=pol.network, network_mode=self.network_mode(),
                      network_vpn=pol.vpn,
                      network_modes=" ".join(pol.modes), network_default=pol.default,
-                     network_locked=pol.locked, network_aside=self.aside(),
+                     network_locked=pol.locked, network_choice=bool(pol.choice),
+                     network_aside=self.aside(),
                      network_gateways=", ".join(f"{g['name']} {g['ip']}" for g in pol.gateways),
                      network_dns=" ".join(pol.dns), network_mesh=" ".join(pol.mesh),
                      network_domains=" ".join(pol.domains), network_version=pol.version)
@@ -3774,7 +3816,8 @@ class KillSwitch:
                 conns = (f"masters {', '.join(m['name'] for m in pol.masters)}"
                          if pol.version == 2 else f"protected connection {pol.vpn}")
                 log(f"network: {pol.network} — modes {' '.join(pol.modes)}, "
-                    f"default {pol.default}{', locked' if pol.locked else ''}, "
+                    f"default {pol.default}{', locked' if pol.locked else ''}"
+                    f"{' (the person may choose)' if pol.choice else ''}, "
                     f"{conns}, {len(pol.gateways)} gateway(s)")
         if err and err != before[1]:
             log(f"network: network.json refused — {err}; "
@@ -3807,7 +3850,7 @@ class KillSwitch:
             self._notify()
             return
         chosen = self.cfg["network_mode"]
-        if (chosen and not pol.locked and chosen not in PERSON_MODES
+        if (chosen and (pol.choice or not pol.locked) and chosen not in PERSON_MODES
                 and chosen not in pol.modes):
             log(f"network: {pol.network} no longer allows {chosen} — "
                 f"moving to its default, {pol.default}")
@@ -3836,7 +3879,10 @@ class KillSwitch:
                     f"(there is no {NETWORK_JSON})")
         if mode not in ALL_MODES:
             return f"mode must be one of {', '.join(ALL_MODES)}"
-        if pol.locked and mode != pol.default:
+        if pol.choice and mode not in pol.modes:
+            return (f"set by your network {pol.network}: this computer uses "
+                    f"{' or '.join(pol.modes)}")
+        if pol.locked and not pol.choice and mode != pol.default:
             return f"set by your network {pol.network}: this computer stays on {pol.default}"
         if mode in PERSON_MODES:
             return ""           # the network adds modes; it takes none away
@@ -3855,6 +3901,26 @@ class KillSwitch:
         self.cfg["network_aside"] = ""
         self.cfg.save()
         self.follow_policy()
+
+    def choose_mode(self, mode):
+        """The same pick, by anyone on the computer (ChooseMode): only what the
+        network's file leaves to the person, never what an admin decided."""
+        pol = self.policy
+        if pol is None or not pol.locked:
+            raise ValueError("only administrators can change the kill switch on this computer")
+        if self.aside():
+            raise ValueError("an administrator has turned the kill switch off on this computer")
+        why = self._refuse_mode(mode)
+        if why:
+            raise ValueError(why)
+        if mode == self.network_mode():
+            return
+        now = time.monotonic()
+        if now - self._chosen_at < CHOOSE_SEC:
+            raise ValueError("it was switched a moment ago, try again")
+        self._chosen_at = now
+        log(f"network: {mode} chosen on this computer")
+        self.request_mode(mode)
 
     def arm_network(self, vpn=""):
         """Arm() on a computer with a network's file.
@@ -5231,6 +5297,33 @@ class Service:
         else:
             self.ks._status_disarmed()
 
+    def _status(self):
+        s = dict(self.ks.status, version=VERSION)
+        # INVARIANT 4/5: never serve a stale `enforcing` — ask the kernel at
+        # read time, so a table that disappeared since the last apply shows
+        # up right here instead of at the next tick.
+        if s.get("armed"):
+            s["enforcing"] = nft_present()
+            if not s["enforcing"]:
+                s["state"] = "unprotected"
+                s["detail"] = "NOT PROTECTED — ruleset missing, re-asserting"
+        s["pending"] = len(self.cfg["pending"])
+        # "" when what is in effect is also what a restart brings back
+        s["unsaved"] = self.cfg.unsaved
+        return s
+
+    @staticmethod
+    def _as_variant(s):
+        var = {}
+        for k, v in s.items():
+            if isinstance(v, bool):
+                var[k] = GLib.Variant("b", v)
+            elif isinstance(v, int):
+                var[k] = GLib.Variant("i", v)
+            else:
+                var[k] = GLib.Variant("s", str(v))
+        return GLib.Variant("(a{sv})", (var,))
+
     def _dispatch(self, method, params):
         cfg = self.cfg
         if method == "Arm":
@@ -5272,28 +5365,23 @@ class Service:
         if method == "Confirm":
             self.ks.confirm()
             return None
+        if method == "ChooseMode":
+            self.ks.choose_mode(str(params.unpack()[0]).strip())
+            return None
+        if method == "GetNetworkStatus":
+            pol = self.ks.policy
+            if pol is None or not pol.locked:
+                raise ValueError("only administrators can see the kill switch on this computer")
+            # Anyone may ask, as often as they like, and each answer asks the
+            # kernel: one a second is enough, and none while nothing changed.
+            now, was = time.monotonic(), getattr(self, "_everyone", None)
+            if was is None or now - was[0] >= 1 or was[1] != self.ks.status:
+                s = self._status()
+                was = self._everyone = (now, dict(self.ks.status),
+                                        {k: s[k] for k in EVERYONE_READS if k in s})
+            return self._as_variant(was[2])
         if method == "GetStatus":
-            s = dict(self.ks.status, version=VERSION)
-            # INVARIANT 4/5: never serve a stale `enforcing` — ask the kernel at
-            # read time, so a table that disappeared since the last apply shows
-            # up right here instead of at the next tick.
-            if s.get("armed"):
-                s["enforcing"] = nft_present()
-                if not s["enforcing"]:
-                    s["state"] = "unprotected"
-                    s["detail"] = "NOT PROTECTED — ruleset missing, re-asserting"
-            s["pending"] = len(cfg["pending"])
-            # "" when what is in effect is also what a restart brings back
-            s["unsaved"] = cfg.unsaved
-            var = {}
-            for k, v in s.items():
-                if isinstance(v, bool):
-                    var[k] = GLib.Variant("b", v)
-                elif isinstance(v, int):
-                    var[k] = GLib.Variant("i", v)
-                else:
-                    var[k] = GLib.Variant("s", str(v))
-            return GLib.Variant("(a{sv})", (var,))
+            return self._as_variant(self._status())
         if method == "GetConfig":
             # What is IN EFFECT: staged changes are deliberately not merged in,
             # and what a network's lock takes out is left out.

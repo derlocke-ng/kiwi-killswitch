@@ -619,7 +619,7 @@ is set; the hardware test caught exactly that, a tunnel coming up next to the
 gateway. "Down" happens once, on the way into `off` or `own`, so a person who
 brings it up by hand meanwhile is left alone.
 
-**Locked.** A locked policy refuses `SetMode` to anything but the default
+**Locked.** A locked policy without `choice` refuses `SetMode` to anything but the default
 (`own` included), `Disarm`, `Arm` with another connection and the settings of
 `own`, all with a reason. It also refuses
 the settings that would turn `full` into `off` by another name (`bypass_subnets`,
@@ -631,6 +631,19 @@ force aside by its hash (`network_aside`) until the network sends a different
 file. Without that, the restarted daemon would arm again at once, and a locked
 computer could never be recovered, nor uninstalled: `install.sh uninstall`
 falls back to `--panic` when `disarm` is refused.
+
+**Choice, and people without admin rights.** `choice` (version 2, only with
+`locked`) lets a pick among the file's modes through; `off` may not be one of
+them, so a choice can never be a way out. A missing or false field is the plain
+lock, and an older daemon ignores it, so the mistake is always the closed side.
+People outside the admin group get two methods of their own instead of a check
+inside `SetMode`: who may call what is then decided by the bus alone, in one
+file, and the daemon needs no idea of users and groups. `GetNetworkStatus` is a
+list of allowed fields (`EVERYONE_READS`), so a new status field stays private
+until someone adds it. Both are open to every process on the computer, so they
+are cheap by construction: the status is worked out once a second at most, and
+`ChooseMode` reloads the rules at most every two seconds. A policy that root set
+aside with `--panic` is not brought back by `ChooseMode`.
 
 **The file is noticed within a second** through a directory monitor on
 `/etc/kiwi-killswitch` (GIO, local backend only), and the 15-second reconcile
