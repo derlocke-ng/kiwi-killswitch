@@ -37,7 +37,11 @@ rules again, but there is no reason to open that gap.
 - **A trusted node saved without a MAC address** is matched on its gateway
   address alone, and any network that hands out that address opens the kill
   switch.
-- **Allow the Local Network** means private IPv4 ranges only. A network that
+- **A second router on a trusted gateway's LAN is not a way out.** Add the
+  networks behind it under Always-Allowed Destinations. For IPv6 the gateway
+  has to be the IPv6 router too, with the same MAC address; otherwise there is
+  no IPv6 there, and programs use IPv4.
+- **Allow the Local Network** means private ranges only. A network that
   calls a public range "local" is not believed. Add such a range under
   Always-Allowed Destinations if you really mean it.
 - `paranoid` filters the network cards that exist when the rules are loaded.

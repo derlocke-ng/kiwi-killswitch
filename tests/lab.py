@@ -19,10 +19,12 @@ import itertools
 import json
 import os
 import re
+import select
 import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -980,6 +982,363 @@ def t_netv2dns():
         peer.close()
 
 
+def t_nexthop():
+    """A trusted gateway lets out what goes to that gateway, not the whole card
+    (scan of 2026-12-20). The peer is the gateway, a second router and the
+    attacker at once: 10.9.0.66 is somebody else on the LAN."""
+    peer = Peer()
+    box = None
+    try:
+        real = lan(peer)
+        for a in ("10.9.0.66/24", "198.51.100.1/32", "192.0.2.77/32", "10.99.0.5/32"):
+            peer.run("ip", "addr", "add", a, "dev", "peer0")
+        peer.run("ip", "link", "add", "other0", "link", "peer0", "type", "macvlan", "mode", "bridge")
+        peer.run("ip", "link", "set", "other0", "up")
+        for a, d in (("fd00:9::66/64", "other0"), ("fe80::66/64", "other0"), ("fe80::2/64", "peer0"),
+                     ("2001:db8::1/128", "peer0"), ("2001:db8:66::1/128", "peer0")):
+            peer.run("ip", "-6", "addr", "add", a, "dev", d, "nodad")
+        peer.run("ip", "-6", "route", "add", "default", "via", "fd00:9::1", "dev", "peer0")
+        FAKE["active"], FAKE["all"], FAKE["show"] = [], [], {}
+        cfg, ks = fresh(nodes=[{"name": "m1", "ip": "10.9.0.2", "mac": real, "dns": "10.9.0.2"}],
+                        trusted_node="m1")
+        # a more specific route, a range claimed to be on-link, an IPv6 router:
+        # what a DHCP server, a redirect or a router advertisement can do
+        sh("ip", "route", "add", "198.51.100.0/24", "via", "10.9.0.66", "dev", "lan0")
+        sh("ip", "route", "add", "192.0.2.64/26", "dev", "lan0")
+        sh("ip", "-6", "route", "add", "default", "via", "fe80::66", "dev", "lan0")
+        targets = [("internet", socket.AF_INET, "203.0.113.9"),
+                   ("lan-device", socket.AF_INET, "10.9.0.66"),
+                   ("other-hop", socket.AF_INET, "198.51.100.1"),
+                   ("on-link", socket.AF_INET, "192.0.2.77"),
+                   ("ipv6", socket.AF_INET6, "2001:db8::1")]
+        got = probe(peer, targets)
+        check("(the LAN itself delivers all five without the kill switch)",
+              got == {t[0] for t in targets}, str(got))
+        ks.arm()
+        check("trusted node: recognised", ks.status["state"] == "trusted-node", str(ks.status))
+        got = probe(peer, targets)
+        check("...the Internet through it, and devices on its LAN", {"internet", "lan-device"} <= got,
+              str(got))
+        check("...nothing through another router on the same card", "other-hop" not in got, str(got))
+        check("...nor to a range somebody claims is on this LAN", "on-link" not in got, str(got))
+        check("...no IPv6 through a router that was never recognised", "ipv6" not in got, str(got))
+        t0 = time.monotonic()
+        why = ""
+        try:
+            socket.create_connection(("2001:db8::1", 443), timeout=4).close()
+        except OSError as e:
+            why = type(e).__name__ + str(e)
+        check("...and a program is told so at once, instead of waiting for IPv6",
+              why and time.monotonic() - t0 < 0.5, f"{why} {time.monotonic() - t0:.1f}s")
+        # the same with a tunnel that carries no IPv6, on a LAN that does
+        ksd.nft_apply(ks.fw.full(mkev(exit="wg9"), cfg.settings(), []))
+        t0 = time.monotonic()
+        try:
+            socket.create_connection(("2001:db8::1", 443), timeout=4).close()
+        except OSError:
+            pass
+        check("...with a VPN as the exit as well", time.monotonic() - t0 < 0.5
+              and "ipv6" not in probe(peer, targets), f"{time.monotonic() - t0:.1f}s")
+        ks._loaded = None
+        ks.sync()
+
+        # the gateway itself as the IPv6 router: the same MAC, so the same machine
+        sh("ip", "-6", "route", "replace", "default", "via", "fe80::2", "dev", "lan0")
+        sh("ip", "-6", "route", "add", "2001:db8:66::/48", "via", "fe80::66", "dev", "lan0")
+        check("the gateway announces IPv6 too: noticed", Net.fingerprint() != ks._fp
+              if hasattr(ks, "_fp") else True)
+        ks.sync()
+        six = [("six", socket.AF_INET6, "2001:db8::1"), ("six-other", socket.AF_INET6, "2001:db8:66::1"),
+               ("six-lan", socket.AF_INET6, "fd00:9::66")]
+        got = probe(peer, six)
+        check("...IPv6 goes through it, and to devices on its LAN", {"six", "six-lan"} <= got, f"{got} {LOG[-3:]}")
+        check("...not through another IPv6 router beside it", "six-other" not in got, str(got))
+        before = Net.fingerprint()
+        sh("ip", "-6", "neigh", "replace", "fe80::2", "lladdr", "02:de:ad:00:00:01", "dev", "lan0",
+           "nud", "permanent")
+        check("...its address moving to another machine is noticed at the next look",
+              Net.fingerprint() != before)
+        ks.sync()
+        check("...and ends it", "ip6 nexthop" not in chain("output"), chain("output"))
+        sh("ip", "-6", "neigh", "del", "fe80::2", "dev", "lan0")
+        ks.sync()
+        check("...until it is the gateway again", "rt ip6 nexthop fe80::2 accept" in chain("output")
+              and "rt ip6 nexthop fe80::2 accept" in chain("forward"), chain("output"))
+        cfg["nodes"] = [{"name": "m1", "ip": "10.9.0.2", "mac": "", "dns": ""}]
+        ks.sync()
+        check("...the same for a node saved without a MAC: the machine that has its address",
+              "rt ip6 nexthop fe80::2 accept" in chain("output"), chain("output"))
+        cfg["nodes"] = [{"name": "m1", "ip": "10.9.0.2", "mac": real, "dns": "10.9.0.2"}]
+        sh("ip", "-6", "route", "del", "default")
+        sh("ip", "-6", "route", "add", "default", "proto", "ra", "metric", "1024",
+           "nexthop", "via", "fe80::66", "dev", "lan0", "nexthop", "via", "fe80::2", "dev", "lan0")
+        check("...two routers in one route are told apart", Net.routers6()
+              == [("fe80::66", "lan0"), ("fe80::2", "lan0")], str(Net.routers6()))
+        ks.sync()
+        check("...and only the gateway is let out", "nexthop fe80::2 " in chain("output")
+              and "nexthop fe80::66" not in chain("output"), chain("output"))
+
+        # an open connection must not follow a route that changes under it
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("203.0.113.9", 51820))
+        s.send(b"before")
+        sh("ip", "route", "add", "203.0.113.0/24", "via", "10.9.0.66", "dev", "lan0")
+        got = probe(peer, [("moved", socket.AF_INET, "203.0.113.9")])
+        check("...nor a destination whose route moves to another router later", not got, str(got))
+        s.close()
+        sh("ip", "route", "del", "203.0.113.0/24")
+
+        # containers and VMs
+        box = Peer()
+        sh("ip", "link", "add", "c0", "type", "veth", "peer", "name", "c1")
+        sh("ip", "link", "set", "c1", "netns", box.pid)
+        sh("ip", "addr", "add", "10.50.0.1/24", "dev", "c0")
+        sh("ip", "link", "set", "c0", "up")
+        sh("sysctl", "-qw", "net.ipv4.ip_forward=1")
+        for c in (("addr", "add", "10.50.0.2/24", "dev", "c1"), ("link", "set", "c1", "up"),
+                  ("route", "add", "default", "via", "10.50.0.1")):
+            box.run("ip", *c)
+        peer.run("ip", "route", "add", "10.50.0.0/24", "via", "10.9.0.1")
+        rx = peer.popen("python3", "-c", RECV, "3", "51820")
+        time.sleep(0.6)
+        for _ in range(3):
+            box.run("python3", "-c", "import socket\ns=socket.socket(2,2)\n"
+                    "for a in ('203.0.113.9','198.51.100.1'):\n"
+                    " s.sendto(b'fwd-'+a[:3].encode(),(a,51820))")
+        got = set(rx.communicate()[0].split())
+        check("...the same for containers: through the gateway, not through another router",
+              got == {"fwd-203"}, str(got))
+        ks.disarm()
+
+        # a network's `network` mode: its ranges through the recognised gateway only
+        net_world()
+        gws = [dict(POLICY["gateways"][0], macs=[real])]
+        cfg, ks = on_network(default="network", gateways=gws)
+        got = probe(peer, [("mesh", socket.AF_INET, "10.99.0.5")])
+        check("network mode at the gateway: the mesh goes through it", got == {"mesh"},
+              f"{got} {ks.status}")
+        sh("ip", "route", "add", "10.99.0.0/24", "via", "10.9.0.66", "dev", "lan0")
+        got = probe(peer, [("mesh", socket.AF_INET, "10.99.0.5")])
+        check("...not through another router on its LAN", not got, str(got))
+        got = probe(peer, [("dns", socket.AF_INET, "10.99.0.1")], port=53)
+        check("...and no lookup goes there either", not got, str(got))
+        sh("ip", "route", "del", "10.99.0.0/24")
+        sh("ip", "addr", "add", "10.99.0.50/24", "dev", "lan0")
+        ks.sync()
+        got = probe(peer, [("mesh", socket.AF_INET, "10.99.0.5"), ("lan", socket.AF_INET, "10.9.0.66")])
+        check("...nor to a device, when the gateway's LAN uses the mesh's range", got == {"lan"}, str(got))
+        net_gone()
+    finally:
+        if box:
+            box.close()
+        peer.close()
+
+
+def t_wayin():
+    """A locked computer can be reached over SSH from the LAN when somebody
+    allows it, and then only in that direction."""
+    peer = Peer()
+    srv = {}
+    try:
+        real = lan(peer)
+        peer.run("ip", "-6", "addr", "add", "fd00:9::2/64", "dev", "peer0", "nodad")
+        for fam, addr in ((socket.AF_INET, "0.0.0.0"), (socket.AF_INET6, "::")):
+            x = socket.socket(fam, socket.SOCK_STREAM)
+            x.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if fam == socket.AF_INET6:
+                x.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            x.bind((addr, 22))
+            x.listen(8)
+            srv[fam] = x
+
+        def serve():
+            while True:
+                r, _, _ = select.select(list(srv.values()), [], [])
+                for x in r:
+                    c, _ = x.accept()
+                    c.send(b"SSH-2.0-lab")
+                    c.close()
+        threading.Thread(target=serve, daemon=True).start()
+
+        def ssh(addr="10.9.0.1"):
+            return "SSH-2.0-lab" in peer.run("python3", "-c",
+                "import socket,sys\ns=socket.create_connection((sys.argv[1],22),2)\nprint(s.recv(20))", addr)
+
+        def out():
+            return probe(peer, [("out", socket.AF_INET, "10.9.0.2")], secs=2.5, port=5353)
+        net_world()
+        cfg, ks = on_network(locked=True, modes=["full", "off"])
+        svc = ksd.Service.__new__(ksd.Service)
+        svc.cfg, svc.ks, svc.conn = cfg, ks, None
+
+        def put(key, val):
+            why = raised(svc._dispatch, "SetPending", ksd.GLib.Variant("(ss)", (key, val)))
+            svc._dispatch("Apply", None)
+            return why
+        check("locked, nothing allowed: no way in from the LAN", not ssh(), str(ks.status))
+        why = put("mgmt_subnets", "10.9.0.0/24 0.0.0.0/1")
+        check("...a network that is not private is refused, with the reason",
+              "0.0.0.0/1 is not a private network" in why and not ssh(), why)
+        why = put("mgmt_subnets", "10.9.0.0/24 fd00:9::/64")
+        check("...the LAN allowed as a management network: SSH in works", not why and ssh(),
+              f"{why} {chain('output')}")
+        check("...over IPv6 too", ssh("fd00:9::1"), chain("output"))
+        check("...and nothing on the computer can open a connection to it", not out())
+        put("allow_in_ports", "2222")
+        check("...only on the inbound ports that are open", not ssh(), chain("input"))
+        put("allow_in_ports", "22")
+        put("hardening", "paranoid")
+        check("...the same in paranoid", ssh() and not out() and "table netdev" in tables(),
+              sh("nft", "list", "ruleset"))
+        put("hardening", "strict")
+        ksd.nft_drop_tables()
+        ks._loaded = None
+        check("...and under the block at boot, IPv6 included", ksd.restore_only() == 0 and ssh()
+              and ssh("fd00:9::1") and not out(), sh("nft", "list", "ruleset"))
+        ksd.nft_drop_tables()
+        ks._loaded = None
+        gws = [dict(POLICY["gateways"][0], macs=[real])]
+        net_file(locked=True, modes=["full", "off"], gateways=gws)
+        ks.load_policy()
+        ks.follow_policy()
+        check("...at its network's gateway", ks.status["state"] == "trusted-node" and ssh(),
+              str(ks.status))
+        tunnel_up(default=True)
+        ks.sync()
+        check("...and there with the tunnel as the exit", ks.status["exit_iface"] == "kiwi-home"
+              and ssh() and not out(), f"{ks.status} {chain('output')}")
+        put("mgmt_subnets", "")
+        check("...taken back: closed again", not ssh(), chain("output"))
+        net_gone()
+        ks.load_policy()
+        ks.follow_policy()
+        tunnel_down()
+
+        # not locked: allow_lan and the management networks, over IPv6
+        cfg, ks = fresh(allow_lan=True)
+        ks.arm()
+        got = probe(peer, [("v4", socket.AF_INET, "10.9.0.2"), ("v6", socket.AF_INET6, "fd00:9::2")])
+        check("allow_lan means the LAN's IPv6 as well (ULA)", got == {"v4", "v6"}, str(got))
+        ks.disarm()
+        check("...a public IPv6 prefix announced as on-link is not the LAN", "2001:db8" not in
+              " ".join(Net.lan_subnets()) and sh("ip", "-6", "addr", "add", "2001:db8:1::5/64", "dev",
+                                                  "lan0", "nodad") is not None
+              and not any("2001" in n for n in Net.lan_subnets()), str(Net.lan_subnets()))
+        cfg["allow_lan"] = False
+        sh("ip", "link", "add", "wg6", "type", "wireguard")
+        sh("ip", "-6", "addr", "add", "fd77::5/128", "dev", "wg6")
+        sh("ip", "link", "set", "wg6", "up")
+        sh("ip", "-6", "route", "add", "fd77::/16", "dev", "wg6")
+        sh("ip", "-6", "route", "add", "default", "via", "fd00:9::2", "dev", "lan0")
+        cfg["mgmt_subnets"] = "fd77:1::/64"
+        ks.arm()
+        r = sh("ip", "-6", "route", "show", "exact", "fd77:1::/64")
+        check("an IPv6 management network behind a VPN is kept on the uplink",
+              "via fd00:9::2 dev lan0" in r, f"{r} {LOG[-3:]}")
+        n = len(LOG)
+        ks.sync()
+        check("...its route is found again, not added again", ks._pin_present(ks.mgmt_routes[0])
+              and not any("mgmt" in line for line in LOG[n:]), str(LOG[n:]))
+        ks.disarm()
+        check("...and removed on disarm", not sh("ip", "-6", "route", "show", "exact", "fd77:1::/64"))
+        sh("ip", "link", "del", "wg6")
+    finally:
+        for x in srv.values():
+            x.close()
+        peer.close()
+
+
+def t_lanrange():
+    """The LAN picks its own range: one that overlaps a VPN's networks must
+    not open them (scan of 2026-12-20)."""
+    peer = Peer()
+    try:
+        lan(peer)
+        for a in ("10.99.0.2/24", "10.99.0.5/24", "10.7.0.5/32"):
+            peer.run("ip", "addr", "add", a, "dev", "peer0")
+        # this LAN leases an address inside the mesh
+        sh("ip", "addr", "add", "10.99.0.50/24", "dev", "lan0")
+        lan_dev = [("mesh", socket.AF_INET, "10.99.0.5")]
+
+        net_world()
+        cfg, ks = on_network(default="network")
+        got = probe(peer, lan_dev + [("lan", socket.AF_INET, "10.9.0.2"),
+                                     ("internet", socket.AF_INET, "203.0.113.9")])
+        check("network mode on a LAN that uses the mesh's range: the mesh stays closed there",
+              "mesh" not in got, str(got))
+        check("...the rest of the LAN and the Internet are reachable", {"lan", "internet"} <= got, str(got))
+        check("...and the status says why its devices are not",
+              "10.99.0.0/24" in ks.status["detail"] and "same addresses" in ks.status["detail"],
+              ks.status["detail"])
+        tunnel_up()
+        ks.sync()
+        check("...the same with the tunnel up: the LAN's route is the more specific one",
+              Net.route_dev("10.99.0.5") == "lan0" and not probe(peer, lan_dev))
+        cfg["allow_lan"] = True
+        ks.sync()
+        got = probe(peer, lan_dev + [("lan", socket.AF_INET, "10.9.0.2")])
+        check("...and allow_lan opens the LAN without that part", got == {"lan"}, str(got))
+        cfg["bypass_subnets"] = "10.99.0.5/32"
+        ks.sync()
+        check("...only naming it opens it", probe(peer, lan_dev) == {"mesh"})
+        cfg["allow_lan"], cfg["bypass_subnets"] = False, ""
+
+        # what this computer makes itself is not the LAN
+        sh("ip", "link", "add", "br-own", "type", "bridge")
+        sh("ip", "addr", "add", "10.99.200.1/24", "dev", "br-own")
+        sh("ip", "link", "set", "br-own", "up")
+        ks.sync()
+        check("...a container network of this computer inside the range stays reachable",
+              'oifname "br-own" ip daddr 10.99.200.0/24 accept' in chain("output"), chain("output"))
+        sh("ip", "link", "del", "br-own")
+
+        ks.request_mode("full")
+        cfg["allow_lan"] = True
+        ks.sync()
+        got = probe(peer, lan_dev + [("lan", socket.AF_INET, "10.9.0.2")])
+        check("full mode with allow_lan: the LAN, not the part inside the mesh", got == {"lan"}, str(got))
+        check("...and the status says so there too", "same addresses" in ks.status["detail"]
+              and "10.9.0.0/24" not in ks.status["detail"], ks.status["detail"])
+        ks.request_mode("off")
+        net_gone()
+        ks.load_policy()
+        ks.follow_policy()
+        tunnel_down()
+
+        # a VPN of the person's own, no network
+        FAKE["show"][("ipv4.routes", "corp")] = "ipv4.routes:10.99.0.0/16, 10.7.0.0/16"
+        FAKE["all"] = ["corp:wireguard"]
+        cfg, ks = fresh(vpn="corp", allow_lan=True)
+        ks.arm()
+        got = probe(peer, lan_dev + [("lan", socket.AF_INET, "10.9.0.2")])
+        check("the person's own VPN with allow_lan: its networks stay out of the LAN", got == {"lan"},
+              str(got))
+        ks.disarm()
+        cfg["allow_lan"] = False
+        cfg["split"] = {"corp": {"split": True, "subnets": "", "domains": ""}}
+        FAKE["show"][("IP4.DNS,IP6.DNS", "lan0")] = "IP4.DNS[1]:10.99.0.2"
+        ks.arm()
+        got = probe(peer, lan_dev + [("internet", socket.AF_INET, "203.0.113.9")])
+        check("only its networks: the same LAN does not get them, the Internet goes on",
+              got == {"internet"}, str(got))
+        check("...with the reason in the status", "same addresses" in ks.status["detail"],
+              ks.status["detail"])
+        got = probe(peer, [("dns", socket.AF_INET, "10.99.0.2"), ("other", socket.AF_INET, "10.99.0.5")],
+                    port=53)
+        check("...and the LAN's own resolver still answers, or no name would resolve at all",
+              got == {"dns"}, str(got))
+        ks.disarm()
+        one = ksd.ipaddress.ip_network
+        check("cutting a range out of a LAN leaves exactly the rest",
+              sum(n.num_addresses for n in Net._without(one("10.0.0.0/8"), [one("10.99.0.0/16")]))
+              == 2 ** 24 - 2 ** 16
+              and Net._without(one("10.99.1.0/24"), [one("10.99.0.0/16")]) == []
+              and Net._without(one("10.1.0.0/16"), [one("fd00::/8"), one("10.2.0.0/16")])
+              == [one("10.1.0.0/16")])
+    finally:
+        peer.close()
+
+
 def t_netgateway():
     peer = Peer()
     try:
@@ -1058,7 +1417,8 @@ def t_netgateway():
         out = chain("output")
         check("...in the rules: the mesh through kiwi-home, nothing more",
               'oifname "kiwi-home" ip daddr 10.99.0.0/16 accept' in out
-              and 'oifname { "lo", "lan0", "kiwi-home" }' in out.replace("\n", " "), out)
+              and 'oifname { "lo", "kiwi-home" } accept' in out.replace("\n", " ")
+              and 'oifname "lan0" rt ip nexthop 10.9.0.2 accept' in out, out)
 
         # A gateway that routes its LAN into its own tunnel swallows ours:
         # kiwi-home never gets a session, and with every lookup inside it no
@@ -1273,8 +1633,9 @@ def t_netnetwork():
         ks.follow_policy()
         out = chain("output")
         got = probe(peer, [("lan", socket.AF_INET, "10.9.0.2")])
-        check("a mesh subnet this computer's LAN sits in is not blocked off the tunnel",
-              "10.9.0.0/16 " not in out and "10.99.0.0/16" in out and "lan" in got, out)
+        check("a mesh subnet this computer's LAN sits in stays closed off the tunnel: a LAN "
+              "can pick that range on purpose",
+              "ip daddr 10.9.0.0/16 " in out and "10.99.0.0/16" in out and "lan" not in got, out)
 
         # full -> network: the connection gives up the default route
         net_file()
@@ -1400,7 +1761,10 @@ def t_netlocked():
     check("...Disarm", "set by your network" in raised(svc._dispatch, "Disarm", None)
           and cfg["armed"] and "kiwi_ks" in tables())
     check("...Arm with another connection", "not other-vpn" in raised(svc._dispatch, "Arm", V("(s)", ("other-vpn",))))
-    for key, val in (("bypass_subnets", "0.0.0.0/0"), ("allow_lan", "1"), ("mgmt_subnets", "0.0.0.0/1"),
+    check("...SetPending mgmt_subnets=0.0.0.0/1: private networks only", "not a private network" in
+          raised(svc._dispatch, "SetPending", V("(ss)", ("mgmt_subnets", "0.0.0.0/1")))
+          and "mgmt_subnets" not in cfg["pending"])
+    for key, val in (("bypass_subnets", "0.0.0.0/0"), ("allow_lan", "1"),
                      ("hardening", "standard"), ("developer_mode", "1"), ("deadman_sec", "60"),
                      ("vpn", "other-vpn"), ("dns_mode", "custom")):
         check(f"...SetPending {key}={val}", "set by your network" in
@@ -1416,6 +1780,46 @@ def t_netlocked():
     check("...the mode it is in may be asked for again, and Arm('') changes nothing",
           not raised(ks.request_mode, "full") and not raised(svc._dispatch, "Arm", V("(s)", ("",)))
           and ks.network_mode() == "full")
+    before = {"bypass_subnets": "0.0.0.0/0 ::/0", "mgmt_subnets": "172.31.0.0/16 128.0.0.0/1",
+              "allow_lan": True, "hardening": "standard", "developer_mode": True,
+              "deadman_sec": "60"}
+    was = {k: cfg[k] for k in before}
+    cfg.data.update(before)                                 # set before the lock came
+    cfg.save()
+    ks.sync()
+    out = chain("output")
+    check("...a hole set before the lock is closed by it: always-allowed, LAN, management",
+          "bypass" not in out and "mgmt" not in out and "0.0.0.0/0" not in out, out)
+    check("...of the management networks only the way in is left: the inbound ports' answers",
+          'ip daddr 172.31.0.0/16 tcp sport 22 ct state established ct direction reply accept' in out
+          and out.count("172.31.0.0/16") == 1 and "172.31.0.0/16" in sh("ip", "rule"), out)
+    check("...forwarded traffic is covered although hardening was standard",
+          "ks-drop-fwd" in chain("forward"), chain("forward"))
+    now = svc._dispatch("GetConfig", None).unpack()[0]
+    check("...what is shown is what is in effect", now["bypass_subnets"] == "" and now["mgmt_subnets"] == "172.31.0.0/16"
+          and now["allow_lan"] == "0" and now["hardening"] == "strict", str(now))
+    ksd.nft_drop_tables()
+    ks._loaded = None
+    ks._load_fallback()
+    check("...the fallback block has no management hole either", "mgmt" not in chain("output")
+          and "ks-drop-out" in chain("output"), chain("output"))
+    ksd.nft_drop_tables()
+    check("...nor has the block at boot", ksd.restore_only() == 0 and "kiwi_ks" in tables()
+          and '"mgmt"' not in sh("nft", "list", "ruleset"), sh("nft", "list", "ruleset"))
+    ksd.nft_drop_tables()
+    ks._loaded = None
+    net_file(locked=False, modes=["full", "network", "off"])
+    ks.load_policy()
+    ks.follow_policy()
+    check("...and they are the person's again when the lock ends",
+          'ip daddr 172.31.0.0/16 accept comment "mgmt"' in chain("output")
+          and svc._dispatch("GetConfig", None).unpack()[0]["mgmt_subnets"]
+          == "172.31.0.0/16 128.0.0.0/1")
+    cfg.data.update(was)
+    cfg.save()
+    net_file(locked=True, modes=["full", "network", "off"])
+    ks.load_policy()
+    ks.follow_policy()
     cfg["developer_mode"], cfg["deadman_sec"] = True, 30
     ks._deadman_expired()
     check("...and the person's own VPN is not on offer", "set by your network" in
@@ -1705,7 +2109,9 @@ def t_netsettings():
             ("mgmt_subnets", "172.31.0.0/16", {}, False,
              dict({c: (A, both(has('ip daddr 172.31.0.0/16 accept comment "mgmt"'),
                                lambda c: "to 172.31.0.0/16 lookup main" in c["rules"]))
-                   for c in CASES[:4]}, locked=R)),
+                   for c in CASES[:4]},
+                  locked=(A, both(has("ip daddr 172.31.0.0/16 tcp sport 22 ct state established "
+                                      "ct direction reply accept"), lacks('comment "mgmt"'))))),
             ("strict_input", "1", {"trusted_node": "m1"}, True,
              dict({c: (A, has("ct state established,related iifname")) for c in CASES},
                   network=(M, lacks("chain input")))),
@@ -1856,7 +2262,20 @@ def t_ownsplit():
         del FAKE["wg"]["corp"]
         ks.sync()
 
+        # networks the connection routes itself, as nmcli prints them: the
+        # field's name in front of the first one, a next hop and a metric after
+        FAKE["show"][("ipv4.routes", "corp")] = \
+            "ipv4.routes:10.51.0.0/16, 10.53.0.0/16 10.50.0.1 50, 0.0.0.0/0"
+        FAKE["show"][("ipv6.routes", "corp")] = "ipv6.routes:fd51::/48"
+        peers = FAKE["show"].pop(("wireguard.peers", "corp"))
         corp_down()
+        ks.sync()
+        got = probe(peer, [("first", socket.AF_INET, "10.51.0.9")])
+        check("the connection's own routes, all of them: the first one is not lost",
+              Net.split_subnets("corp", "") == ["10.51.0.0/16", "10.53.0.0/16", "fd51::/48"]
+              and not got, f"{Net.split_subnets('corp', '')} {got}")
+        FAKE["show"][("wireguard.peers", "corp")] = peers
+        del FAKE["show"][("ipv4.routes", "corp")], FAKE["show"][("ipv6.routes", "corp")]
         ks.sync()
         got = probe(peer, [("leak", socket.AF_INET, "10.51.0.9"), ("internet", socket.AF_INET, "203.0.113.9")])
         check("corp down: its networks are blocked, not sent onto the LAN; the Internet still direct",
@@ -2246,12 +2665,50 @@ def t_validate():
           and ksd.valid_iface("id-bluefin-dev") and ksd.valid_iface("enp3s0.10"))
 
 
+def t_limits():
+    """Entries that are each fine must not add up without end: every change
+    copies and writes the whole configuration (scan of 2026-12-20)."""
+    cfg, ks = fresh()
+    svc = ksd.Service.__new__(ksd.Service)
+    svc.cfg, svc.ks, svc.conn = cfg, ks, None
+    V = ksd.GLib.Variant
+
+    def stage(key, val):
+        return raised(svc._dispatch, "SetPending", V("(ss)", (key, val)))
+
+    nets = [f"10.{i // 256}.{i % 256}.0/24" for i in range(257)]
+    check("256 networks can be listed", stage("bypass_subnets", " ".join(nets[:256])) == "")
+    for key, val in (("bypass_subnets", " ".join(nets)), ("mgmt_subnets", " ".join(nets)),
+                     ("allow_in_ports", " ".join(map(str, range(1, 130)))),
+                     ("doh_servers", " ".join(f"192.0.2.{i}" for i in range(17))),
+                     ("dns_search", " ".join(f"d{i}.example" for i in range(257)))):
+        check(f"...{key}: more is refused, with the limit", "too many entries" in stage(key, val),
+              stage(key, val))
+    check("a single value has a limit too", "too long" in stage("doh_path", "/" + "a" * 20000)
+          and "too long" in stage("vpn", "x" * 20000))
+    check("...and what was staged before is untouched",
+          len(cfg["pending"]["bypass_subnets"].split()) == 256)
+
+    def node(name):
+        return raised(svc._dispatch, "WriteNode",
+                      V("(a{ss})", ({"name": name, "ip": "192.0.2.1", "mac": "", "dns": ""},)))
+    first = [node(f"n{i}") for i in range(ksd.MAX_NODES)]
+    check(f"{ksd.MAX_NODES} trusted nodes can be saved", not any(first), str(first[-1]))
+    check("...one more is refused", "no more than" in node("one-more")
+          and len(cfg["nodes"]) == ksd.MAX_NODES)
+    check("...changing one of them is not", node("n3") == "" and len(cfg["nodes"]) == ksd.MAX_NODES)
+    check("a connection's domains have a limit", "too many" in raised(
+        ksd.clean_split, {"vpn": "x", "domains": " ".join(f"d{i}.example" for i in range(257))}))
+    check("the configuration stays small", os.path.getsize(ksd.CONFIG_JSON) < 200000,
+          str(os.path.getsize(ksd.CONFIG_JSON)))
+
+
 def t_rulesets():
     """Every shape of ruleset must actually load — one bad line loses them all."""
     sh("ip", "link", "add", "nic0", "type", "dummy")
     sh("ip", "link", "add", "nic1", "type", "dummy")
     fake_physical("nic0", "nic1")
-    Net.lan_subnets = staticmethod(lambda: ["192.168.50.0/24"])
+    Net.lan_subnets = staticmethod(lambda dev="", keep_out=(): ["192.168.50.0/24"])
     node = {"name": "m1", "ip": "192.168.50.1", "mac": "", "dns": "192.168.50.1"}
     exits = (("none", {}), ("tunnel", {"exit": "wg9"}),
              ("node", {"exit": "nic0", "tunnel": False, "node": node}))
@@ -3418,12 +3875,12 @@ def t_install():
           now() == "missing" and not os.path.exists(os.path.dirname(choice)), out[-300:])
 
 
-GROUPS = {"validate": t_validate, "rulesets": t_rulesets, "failclosed": t_failclosed,
+GROUPS = {"validate": t_validate, "limits": t_limits, "rulesets": t_rulesets, "failclosed": t_failclosed,
           "inject": t_inject, "mgmt": t_mgmt, "endpoints": t_endpoints, "net6": t_net6,
           "arp": t_arp, "classify": t_classify, "nm": t_nm, "fwd": t_fwd, "churn": t_churn,
           "monitor": t_monitor, "dbus": t_dbus, "install": t_install, "hotspot": t_hotspot,
           "netfile": t_netfile, "netabsent": t_netabsent, "netfull": t_netfull,
-          "netgateway": t_netgateway, "netv2": t_netv2, "netv2dns": t_netv2dns,
+          "nexthop": t_nexthop, "wayin": t_wayin, "lanrange": t_lanrange, "netgateway": t_netgateway, "netv2": t_netv2, "netv2dns": t_netv2dns,
           "netnetwork": t_netnetwork, "netoff": t_netoff, "netbad": t_netbad, "netlocked": t_netlocked,
           "netown": t_netown, "netsettings": t_netsettings, "ownsplit": t_ownsplit,
           "netfallback": t_netfallback, "netdbus": t_netdbus, "ext": t_ext}

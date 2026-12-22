@@ -137,6 +137,14 @@ hands out your router's IP address. It does not stop an attacker who is
 already on your LAN and forges the MAC address. That is a deliberate
 trade-off.
 
+A trusted gateway is the way out, not its whole LAN. Traffic leaves through
+that network card only when the gateway is its next hop, or when it goes to a
+device in the LAN's private address range. A route through another router on the
+same same LAN is blocked. IPv6 works when the gateway is the IPv6 router as well:
+the kill switch compares the MAC address of each IPv6 router on that card with
+the gateway's, and lets IPv6 out only through a router that has the same one.
+Any other IPv6 router stays blocked.
+
 ## A kiwi-hotspot
 
 [kiwi-hotspot](https://github.com/derlocke-ng/kiwi-hotspot) makes this

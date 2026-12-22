@@ -61,17 +61,18 @@ them on the app's page **kiwi-nodes** (the + button), with four fields:
 address is matched on its IP address alone, which is weaker: any network can
 then impersonate it. Changes to nodes take effect at once.
 A node keeps its name: to rename one, add it under the new name and remove
-the old one. `kiwi-killswitch nodes` lists them.
+the old one. `kiwi-killswitch nodes` lists them. Up to 64 can be saved.
 
 ## Reachable while armed
 
-Every entry here is a hole in the kill switch, so keep the lists short.
+Every entry here is a hole in the kill switch, so keep the lists short. A
+list takes up to 256 entries, the inbound ports up to 128.
 [Virtual machines](usage.md#virtual-machines) compares the three subnet
 settings.
 
 | Row in the app | Key | Default | What it does |
 |---|---|---|---|
-| Allow the Local Network | `allow_lan` | `0` | Allows outgoing traffic to the subnets your network cards are on, such as printers and a NAS. Only private IPv4 ranges count: `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` and `169.254.0.0/16`. |
+| Allow the Local Network | `allow_lan` | `0` | Allows outgoing traffic to the subnets your network cards are on, such as printers and a NAS. Only private ranges count: `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` and `169.254.0.0/16`, and for IPv6 `fc00::/7` and `fe80::/10`. A part of the LAN that uses the addresses of your VPN's networks is left out. |
 | Always-Allowed Destinations | `bypass_subnets` | empty | Networks this computer may reach outside the tunnel. Outgoing only: replies come back, but nothing on these networks can open a connection to the computer. |
 | Inbound Ports to Keep Open | `allow_in_ports` | `22` | TCP ports that accept incoming connections on every interface while the kill switch is armed. Port numbers from 1 to 65535. |
 | Management Networks | `mgmt_subnets` | empty | Networks that may open connections to this computer, and that it may reach. Their traffic is kept off the tunnel: the kill switch adds a route and a policy rule (priority 90) so that it uses the physical uplink. Put the network you administer from over SSH here, and the subnet of a virtual machine behind NAT. |

@@ -88,9 +88,12 @@ gateway) is there.
 **`network` is not leak protection.** Traffic outside the network leaves with
 your real address. Quick Settings and the app never show it as protected.
 
-A mesh subnet that overlaps a network the computer is already on, for example
-a gateway's LAN inside the mesh, is not blocked on the other interfaces: that
-would block the LAN itself. The journal says so.
+A LAN can use the same addresses as the mesh, by chance or on purpose. The
+mesh stays blocked there: devices on that part of the LAN cannot be reached,
+the Internet through its router still works, and the status says so. If you do
+need one of those devices, add its address under **Always-Allowed
+Destinations** (`bypass_subnets`). Networks this computer makes itself, for
+containers and virtual machines, stay reachable.
 
 ## Picking a mode
 
@@ -139,8 +142,8 @@ netsettings` checks every cell of this table.
 | `mode` | `full` (kill switch) or `node` (DNS only) | stored; the network's mode | stored; the network's mode | refused |
 | `trusted_node`, `auto_node` | your trusted nodes may stand in for your VPN | stored; the network's gateways stand in | stored; the network's gateways carry the network | refused |
 | `dns_mode`, `dns_custom`, `dns_dot`, `dns_search` | where your lookups go | stored; every name goes to the network's resolvers | stored; every name goes to the network's resolvers | refused |
-| `bypass_subnets`, `allow_lan` | reachable around the tunnel, outbound | applies | applies: reachable around the mesh block, never for DNS | refused (a value already set stays) |
-| `mgmt_subnets` | reachable both ways, kept off the tunnel | applies | applies: outbound around the mesh block, and the routing rule | refused (a value already set stays) |
+| `bypass_subnets`, `allow_lan` | reachable around the tunnel, outbound | applies | applies: reachable around the mesh block, never for DNS | refused; a value set before is kept, but not used |
+| `mgmt_subnets` | reachable both ways, kept off the tunnel | applies | applies: outbound around the mesh block, and the routing rule | applies, but only as a way in: private networks only, and this computer can answer them but not connect to them |
 | `allow_in_ports`, `strict_input` | what may come in | applies | nothing inbound is filtered in this mode | applies |
 | `hardening` | standard, strict (forwarded traffic), paranoid (the network card) | applies | `strict` gives forwarded traffic the same DNS and mesh rules; `paranoid` acts as `strict` | `strict` and `paranoid` apply; `standard` is refused |
 | `hardening_confirmed`, `hardening_confirm_sec` | confirming paranoid, and its deadline | applies | nothing to confirm: no paranoid layer | applies |
@@ -165,10 +168,21 @@ reason, and so are the settings of `own`: `vpn`, `mode`, `trusted_node`,
 
 The settings that would let traffic leave outside the tunnel, or switch the
 protection off unattended, are refused as well: `bypass_subnets`,
-`allow_lan`, `mgmt_subnets`, `developer_mode`, `deadman_sec`, and `hardening`
-set to `standard`. A change to one of them that was staged before the lock
-came is dropped at Apply. The auto-disarm timer (deadman) does not turn a
-locked computer off.
+`allow_lan`, `developer_mode`, `deadman_sec`, and `hardening` set to
+`standard`. A change to one of them that was staged before the lock
+came is dropped at Apply. A value that was in effect before the lock came is
+kept, but not used while the computer is locked: `standard` counts as
+`strict`, and the others as empty or off. `kiwi-killswitch config` shows what
+is in effect. The auto-disarm timer (deadman) does not turn a locked computer
+off.
+
+To administer a locked computer over SSH from the LAN, allow it: put the LAN
+under **Management Networks** (`mgmt_subnets`), and keep the port under
+**Inbound Ports to Keep Open** (`allow_in_ports`, 22 by default). Both can be
+set while the computer is locked. There they only let you in: the computer
+answers connections from those networks on those ports and opens none to them,
+and only private networks are accepted. Through the network's own connection
+you can always reach it on those ports.
 
 Root still has a way out: `kiwi-killswitchd --panic` (or `kiwi-killswitch
 panic`) removes all protection and sets the network's current policy aside

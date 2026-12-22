@@ -5,6 +5,54 @@ as the code.
 
 ## Done
 
+### 2026-12-22 — findings of an outside security scan
+
+Each reproduced on 0.4.3 with real packets first, then fixed.
+
+- **A trusted gateway let out its whole card.** Another router on the same
+  LAN (a more specific route, a redirect), an address range claimed to be
+  on-link, and any IPv6 router advertisement got around it; containers too.
+  The exit is now its address: `rt ip nexthop` in `output`, for established
+  connections and in `forward` (`Firewall._gate_matches`), plus devices in the
+  LAN's private range.
+- **IPv6 through a trusted gateway**, asked for by the owner: an IPv6 router
+  is let out when its neighbour entry has the gateway's MAC
+  (`Situation._gate_routers6`), so with the same certainty as IPv4. The MACs
+  of the routers on that card are part of the fingerprint. Everything else in
+  IPv6 is refused at once while there is an exit, a VPN included: programs
+  waited 4 s for each name with an IPv6 address (TCP needs a reset: a
+  connecting socket ignores the ICMP error until its first retry, 1 s).
+  `allow_lan` takes in ULA and link-local, IPv6 management networks behind a
+  VPN are pinned (their route never was: the IPv4 gateway was used), the block
+  at boot lets neighbour discovery through, and listener reports (MLD) go out,
+  or a switch that filters multicast cuts IPv6 off after a while.
+- **A lock did not cover what was set before it.** `refuse_setting` only
+  refuses changes. `locked_settings()` now takes `bypass_subnets`,
+  `allow_lan`, `standard` hardening and the deadman out of the settings in
+  effect: in the rules, the fallback block and the block at boot.
+  `mgmt_subnets` becomes a way in only (private networks, answers of
+  `allow_in_ports`), and may be set while locked: the owner wants SSH from the
+  LAN when it is allowed, not all the time.
+- **A LAN picks its own range.** One that overlaps the mesh, or the VPN's own
+  networks, took them out of the block (`Net.local_overlap`, gone) or was
+  opened by `allow_lan`. The overlap now stays closed, and the status says so.
+  Networks this computer makes itself stay open, pinned to their device. With
+  "Only its networks", the LAN's own resolvers stay reachable, or no name
+  would resolve there.
+- **No limits on lists and nodes.** Now 256 entries a list (ports 128, DoH
+  servers 16), 16 KiB a value, 64 nodes.
+- Found on the way: **"Only its networks" lost the first network of a
+  connection's own routes.** `nmcli -t` prints `ipv4.routes:10.1.0.0/16, …`,
+  and the pattern took the colon along. With the VPN down, that network went
+  out over the LAN. WireGuard peers' `allowed-ips` were read correctly, and
+  the lab only had those.
+- Not changed: a gateway is still recognised by IP and MAC, which can be
+  forged on the same LAN. A version 2 network adds the agent's check of the
+  place, also with a single master.
+- Lab: new groups `nexthop`, `wayin`, `lanrange`, `limits`; `netlocked` +5,
+  `ownsplit` +1. 963 → 1037. Dev VM: new `tests/hw-gateway.sh`, 19 checks,
+  4 failing on 0.4.3.
+
 ### 2026-12-19 — version 2: names went to a master that was away
 
 kiwi-server measured it on a test desktop with 0.4.2: its agent writes no
