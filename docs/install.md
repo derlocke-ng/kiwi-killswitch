@@ -44,7 +44,10 @@ openSUSE and Alpine, `sudo` on Debian and Ubuntu. Members of that group
 control the kill switch without a password ([Security](security.md#control-without-a-password)).
 If none of the three exists, only root can control it. The user half warns if
 you are not in the group and names the fix:
-`sudo usermod -aG <group> $USER`, then log in again.
+`sudo usermod -aG <group> $USER`, then log in again. On a computer that its
+Kiwi network manages, people outside the group can see the status and, where
+the network allows it, pick a mode
+([Without admin rights](network.md#without-admin-rights)).
 
 ## Install with kiwi
 
@@ -101,6 +104,37 @@ The user half:
 | `~/.local/share/gnome-shell/extensions/kiwi-killswitch@kiwi-network.eu/` | the Quick Settings toggle, enabled by the installer |
 | `~/.local/lib/kiwi-killswitch/` and three more files | the settings app; see [Where it is installed](app.md#where-it-is-installed) |
 
+### One copy for everybody
+
+On a managed computer, root can install the toggle and the app once for
+everybody instead. Create the empty file `/etc/kiwi-killswitch/gui-for-all`
+before you install or update the system half:
+
+```bash
+sudo mkdir -p /etc/kiwi-killswitch
+sudo touch /etc/kiwi-killswitch/gui-for-all
+sudo ./install.sh install
+```
+
+While that file exists, the system half also installs these, and each update
+replaces them:
+
+| Path | What |
+|---|---|
+| `/usr/local/share/gnome-shell/extensions/kiwi-killswitch@kiwi-network.eu/` | the Quick Settings toggle |
+| `/usr/local/lib/kiwi-killswitch/` | the settings app |
+| `/usr/local/bin/kiwi-killswitch-settings` | the command that starts the app |
+| `/usr/local/share/applications/`, `/usr/local/share/icons/` | the app's launcher and icon |
+
+The installer cannot enable the toggle for everybody. Do that with a dconf
+default for `enabled-extensions` in `org.gnome.shell`, or let each person
+enable it in the Extensions app.
+
+A person's own copy in the home folder would hide the shared one. When the
+user half is installed or updated on such a computer, it removes that copy and
+installs nothing. When the file `gui-for-all` is gone, the next update of the
+system half removes the shared copy.
+
 ## Update
 
 `./install.sh update` does the same as `install` and keeps your settings.
@@ -121,6 +155,7 @@ install starts where you left off.
 
 Add `--purge` to remove the settings too. `--purge` never removes
 `/etc/kiwi-killswitch/network.json`: that file belongs to your Kiwi network.
+It keeps `/etc/kiwi-killswitch/gui-for-all` as well.
 For the user half, `--purge` also removes `~/.config/kiwi-killswitch` (the
 app's window size and icon choice).
 

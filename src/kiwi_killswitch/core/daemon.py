@@ -1,7 +1,9 @@
 """The daemon, as the app reaches it: kiwi-killswitchd on the D-Bus system bus.
 
 No pkexec, no polkit prompts: the daemon's bus policy lets the admin group
-(wheel, or sudo on Debian) call it, so everything here is passwordless. The
+(wheel, or sudo on Debian) call it, so everything here is passwordless. Anyone
+else is let through to two calls, which answer only on a computer its network
+manages: GetNetworkStatus and ChooseMode (`limited` below). The
 daemon checks every value itself; a refusal comes back as a D-Bus error whose
 message is the daemon's own reason (see `reason`).
 
@@ -25,12 +27,28 @@ def reason(err) -> str:
     return re.sub(r"^GDBus\.Error:\S+\s+", "", getattr(err, "message", None) or str(err))
 
 
+def denied(err) -> bool:
+    """The bus did not let this person make the call: no admin rights."""
+    return isinstance(err, GLib.Error) and err.matches(
+        Gio.dbus_error_quark(), Gio.DBusError.ACCESS_DENIED
+    )
+
+
+class AdminsOnly(Exception):
+    """No admin rights, and no network that lets everyone see the status."""
+
+
 class Daemon:
     """A thin synchronous client. `bus` is for the tests, which run the real
-    daemon on a private bus; the app always uses the system bus."""
+    daemon on a private bus; the app always uses the system bus.
+
+    `limited`: this person has no admin rights here. Found out by the first
+    refusal and remembered, because the bus writes every refusal to the
+    journal; asked again when the daemon comes back (`watch_name`)."""
 
     def __init__(self, bus: Gio.DBusConnection | None = None) -> None:
         self.bus = bus or Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        self.limited = False
 
     def _call(self, method, variant=None, reply=None):
         return self.bus.call_sync(
@@ -45,7 +63,22 @@ class Daemon:
             return False
 
     def status(self) -> dict:
-        return dict(self._call("GetStatus", None, GLib.VariantType("(a{sv})")).unpack()[0])
+        """What is enforced. Without admin rights: what the network lets
+        everyone see, or AdminsOnly."""
+        kind = GLib.VariantType("(a{sv})")
+        if not self.limited:
+            try:
+                return dict(self._call("GetStatus", None, kind).unpack()[0])
+            except GLib.Error as err:
+                if not denied(err):
+                    raise
+                self.limited = True
+        try:
+            return dict(self._call("GetNetworkStatus", None, kind).unpack()[0])
+        except GLib.Error as err:
+            if denied(err) or Gio.DBusError.get_remote_error(err) == f"{DEST}.Error":
+                raise AdminsOnly from None
+            raise
 
     def config(self) -> dict:
         """What is in effect. Staged values are in `pending`."""
@@ -97,8 +130,9 @@ class Daemon:
         self._call("Arm", GLib.Variant("(s)", (vpn,)))
 
     def set_mode(self, mode: str) -> None:
-        """A Kiwi network's mode: full, network, own or off."""
-        self._call("SetMode", GLib.Variant("(s)", (mode,)))
+        """A Kiwi network's mode: full, network, own or off. Without admin
+        rights only those the network leaves to the person."""
+        self._call("ChooseMode" if self.limited else "SetMode", GLib.Variant("(s)", (mode,)))
 
     def disarm(self) -> None:
         """Off. On a Kiwi network the daemon makes this the mode `off`."""
@@ -108,9 +142,13 @@ class Daemon:
         """Call back when the daemon starts answering on the bus and when it
         goes away — it says nothing itself when it stops (an update restarts
         it). Also called once at once with whichever is true now."""
+
+        def back(*_a) -> None:
+            self.limited = False  # a new daemon, maybe with a new bus policy
+            appeared()
+
         return Gio.bus_watch_name_on_connection(
-            self.bus, DEST, Gio.BusNameWatcherFlags.NONE,
-            lambda *_a: appeared(), lambda *_a: vanished(),
+            self.bus, DEST, Gio.BusNameWatcherFlags.NONE, back, lambda *_a: vanished()
         )
 
     def unwatch_name(self, watch_id: int) -> None:

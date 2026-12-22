@@ -10,7 +10,9 @@ Quick Settings toggle and the app.
 `kiwi-killswitch` without a command shows the status. It talks to the daemon
 over the D-Bus system bus and needs no network, so it also works from a text
 console when everything is blocked. Members of the admin group need no
-password ([Install](install.md#what-it-needs)).
+password ([Install](install.md#what-it-needs)). Everyone else can use `status`
+and `mode`, and only on a computer that its Kiwi network manages
+([Without admin rights](network.md#without-admin-rights)).
 
 | Command | What it does |
 |---|---|
@@ -65,5 +67,7 @@ read-only disk).
 | `unsaved` | Shown only when the daemon could not save its settings to disk: what is in effect now would be lost at the next restart. |
 
 On a Kiwi network the status also has `network`, `network_mode`,
-`network_locked`, `network_error` and more fields from the network's policy
+`network_locked`, `network_choice` (whether the person may switch between the
+network's modes on a locked computer), `network_error` and more fields from
+the network's policy
 ([On a Kiwi network](network.md)).

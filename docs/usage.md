@@ -59,6 +59,7 @@ The line under **Kill Switch** in Quick Settings says what is enforced now:
 | *your connection* carries everything — no kill switch | **Only its networks** is on, but the connection is still set to carry all traffic: everything goes through it, and out directly if it drops. Set the connection to carry only its own networks in GNOME Settings. |
 | Only *network* — internet direct | A Kiwi network's mode `network` ([On a Kiwi network](network.md#the-modes)). |
 | Off | The kill switch is off. |
+| For administrators only | Your account is not in the admin group, and no Kiwi network manages this computer. Only administrators can see and use the kill switch here ([Install](install.md#what-it-needs)). |
 | Not running — state unknown | The daemon does not answer, for example while an update restarts it. The rules it last loaded stay as they are, so nobody can say what is blocked. The toggle cannot be switched and the menu offers nothing until the daemon is back; it comes back by itself. |
 
 "· unapplied changes" at the end means that changed settings wait for Apply.
@@ -122,7 +123,7 @@ kiwi-killswitch apply
 [Recovery](recovery.md#before-you-work-on-a-remote-machine) has more ways to
 keep a remote machine reachable.
 
-## Virtual machines
+## Virtual machines, containers and a shared connection
 
 A **bridged** virtual machine has its own address on the LAN and never sends
 its traffic through the host, so the kill switch does not touch it with
@@ -132,10 +133,25 @@ leave, so they would be dropped.
 
 A virtual machine behind **NAT** sends its traffic through the host. `strict`
 (the default) forwards that traffic out through the tunnel and blocks it when
-the tunnel is down, which is usually what you want. Add its subnet (for
-example `192.168.122.0/24`) to `mgmt_subnets` as well, so that its DHCP and
-DNS requests reach the host. Those requests come *in* to the host, and
-`bypass_subnets` and `allow_lan` only allow traffic *out*.
+the tunnel is down, which is usually what you want. The same goes for system
+containers (Podman as root, Docker) and for phones and computers that use this
+one's Internet, through a hotspot or a shared connection in GNOME Settings.
+
+They also ask the host itself for something: an address (DHCP) and names (DNS;
+containers find each other by name this way). Those requests come *in* to the
+host, and the kill switch drops them. Add the guests' subnet to
+`mgmt_subnets`, and they reach the host again, for example:
+
+| Guests | Their subnet, unless you changed it |
+|---|---|
+| virtual machines in GNOME Boxes or virt-manager | `192.168.122.0/24` |
+| a hotspot or shared connection from GNOME Settings | `10.42.0.0/24` |
+| a Podman network as root | `podman network inspect <name>` shows it |
+
+`bypass_subnets` and `allow_lan` do not help here: they only allow traffic
+*out*. A person's own containers (Podman without root) need nothing. On a
+computer that a Kiwi network locks, `mgmt_subnets` only lets administrators
+in, so guests there get no address and no names from the host.
 
 | Setting | Outbound | Inbound | Kept off the tunnel |
 |---|---|---|---|

@@ -153,6 +153,14 @@ VPN_BESIDE = (
     "connect and disconnect your own connections in GNOME Settings."
 )
 LOCKED = "Set by your network."
+CHOICE = (
+    "Set by your network. You choose whether everything goes through it, or only "
+    "the network itself."
+)
+ADMINS_ONLY = (
+    "Only administrators can see and change the kill switch on this computer. Your "
+    "account is not in the admin group."
+)
 STAGED = "Staged — not applied yet"
 
 
@@ -176,6 +184,12 @@ def net_of(st: dict) -> str:
 
 def is_locked(st: dict) -> bool:
     return bool(net_of(st) and st.get("network_locked"))
+
+
+def may_choose(st: dict) -> bool:
+    """Can the person pick between the network's modes? On a computer the
+    network locks, only where its file leaves that to them."""
+    return not is_locked(st) or bool(st.get("network_choice"))
 
 
 def net_modes(st: dict) -> list[str]:
@@ -224,7 +238,7 @@ def only_network(st: dict) -> tuple[bool, bool, bool]:
     what the file says and cannot be changed (the list says why, once)."""
     modes = net_modes(st)
     on = str(st.get("network_mode") or network_target(st)) == "network"
-    return "full" in modes and "network" in modes, on, not is_locked(st)
+    return "full" in modes and "network" in modes, on, may_choose(st)
 
 
 # What a setting does in each case, by the table "Which setting applies where"
@@ -456,10 +470,15 @@ def entries(
     out: list[dict] = []
     if net:
         nvpn = str(st.get("network_vpn") or st.get("vpn") or "")
-        gw = " or the network's gateway" if st.get("network_gateways") else ""
+        # without admin rights neither the gateways nor the connections are
+        # listed: go by what is in force
+        gated = st.get("network_gateways") or now == "trusted-node"
+        gw = " or the network's gateway" if gated else ""
         target = network_target(st)
         title, what = NET_MODES.get(target, ("Off", NET_MODES["off"][1]))
-        up = any(n == nvpn and a == "yes" for n, _t, a in vpns)
+        up = any(n == nvpn and a == "yes" for n, _t, a in vpns) or (
+            not vpns and bool(st.get("exit_iface"))
+        )
         if (
             kind == "net"
             and st.get("network_mode") == "full"
@@ -604,5 +623,12 @@ def network_facts(st: dict) -> list[tuple[str, str]]:
         ("Resolvers", str(st.get("network_dns") or "") or "the ones its connection gives"),
         ("Mesh Subnets", str(st.get("network_mesh") or "") or "none"),
         ("Domains", str(st.get("network_domains") or "") or "none"),
-        ("Locked", "yes: only its modes, set by your network" if is_locked(st) else "no"),
+        (
+            "Locked",
+            "no"
+            if not is_locked(st)
+            else "yes: you choose between its modes"
+            if may_choose(st)
+            else "yes: only its modes, set by your network",
+        ),
     ]

@@ -4,6 +4,11 @@ Used by tests/gui_smoke.py (what the window says in each state) and
 tests/gui_shots.py (pictures of it). The settings round trip in gui_smoke.py
 talks to the real daemon instead.
 """
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
+from kiwi_killswitch.core.daemon import AdminsOnly  # noqa: E402
 
 CONFIG = {"vpn": "wg-home", "mode": "full", "trusted_node": "", "auto_node": "0",
           "dns_mode": "tunnel", "dns_custom": "", "dns_dot": "0", "dns_search": "",
@@ -28,8 +33,11 @@ class FakeDaemon:
             {"name": "m1", "ip": "192.168.50.1", "mac": "", "dns": "192.168.50.1"}]
         self._splits = splits or []         # ListSplit: [{vpn, split, subnets, domains}]
         self.calls = []                     # (method, args) of every action asked for
+        self.limited = False                # True: a person without admin rights
 
     def status(self):
+        if self.limited and not self._status.get("network_locked"):
+            raise AdminsOnly
         return dict(self._status)
 
     def config(self):

@@ -40,8 +40,12 @@ Settings:
 
 You connect and disconnect your own VPN connections in GNOME Settings; the
 kill switch never does. On a computer the network locks, the list shows only
-the network's entry, marked "Set by your network", and nothing can be changed.
+the network's entry, marked "Set by your network", and nothing can be changed,
+except the switch "Only the network" when the network leaves that to you.
 See [On a Kiwi network](network.md) for the modes.
+
+Without admin rights, the app shows the status card and the network's entry on
+a computer that its network locks, and "For administrators only" on any other.
 
 Each of your own connections opens to the switch **Only its networks**, for a
 VPN that carries only some networks, such as a work VPN. With it on, that
