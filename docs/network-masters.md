@@ -161,10 +161,16 @@ node.
 
 With Auto-connect on, the computer's traffic goes through the network's
 gateway on a LAN the agent checked, and through the VPN everywhere else. With
-it off, everything goes through the VPN on that LAN too. The agent does this:
-it moves the default route between the connections. The kill switch changes no
-connection for it, and what may leave the computer is the same with it on and
-off.
+it off, everything goes through the VPN on that LAN too. The agent does this;
+the kill switch changes no connection for it, and its rules are the same with
+the switch on and off.
+
+Behind a trusted gateway the agent may take the masters' connections down. The
+kill switch does not bring them up again: the Internet, the LAN and the
+masters' ranges then go through the gateway, and every name is asked there.
+When the computer leaves that LAN, `full` blocks everything except the
+masters' servers until one of the connections is up and carries the traffic.
+So bring it up at once.
 
 The kill switch offers the switch in the Quick Settings menu and keeps the
 person's pick. It does so only when the file has `auto_connect`, and only
@@ -209,7 +215,8 @@ computer leaves the network. A change sends the D-Bus signal `Changed`.
   while a gateway carries the Internet: when a LAN is swapped behind a switch,
   nothing on this computer changes.
 - Follow the mode: in `own` and `off` bring the masters' connections down,
-  and in `full` and `network` up. The kill switch does this for a version 1
+  and in `full` and `network` up, except behind a trusted gateway
+  ([Auto-connect](#auto-connect)). The kill switch does this for a version 1
   file's connection; with version 2 it changes none. The mode is in the
   kill switch's status (`network_mode`, over D-Bus or `kiwi-killswitch
   status`).

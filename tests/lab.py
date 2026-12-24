@@ -4173,6 +4173,71 @@ def t_near():
         peer.close()
 
 
+def t_nodeonly():
+    """At home the network's agent takes the masters' connections down and the
+    node carries everything: the Internet, the LAN and the network's other
+    sites. On leaving, nothing gets out until a master's connection is up."""
+    peer = Peer()
+    try:
+        real = lan(peer)
+        v2_world()
+        v2_route("kiwi-a")
+        cfg, ks = fresh()
+        gws = [dict(POLICY2["gateways"][0], macs=[real])]
+        FAKE["show"][("GENERAL.CON-PATH", "lan0")] = f"GENERAL.CON-PATH:{ACTIVE7}"
+        FAKE["nm_invocation"] = NM_RUN
+        here = {"gateway": "home gateway", "device": "lan0", "activation": ACTIVE7, "nm_invocation": NM_RUN}
+        net_file(d=dict(POLICY2, gateways=gws, verified=here, locked=True, modes=["full"]))
+        ks.load_policy()
+        ks.follow_policy()
+        # home: the agent took both connections down
+        v2_route("")
+        active, FAKE["active"] = FAKE["active"], []
+        for name in ("kiwi-a", "kiwi-b"):
+            sh("ip", "link", "del", name)
+        FAKE["calls"].clear()
+        ks.sync()
+        st = ks.status
+        check("at home, both VPN connections down: protected by the node", st["state"] == "trusted-node"
+              and st["exit_iface"] == "lan0" and st["network_exit"] == "home gateway"
+              and st["detail"] == "protected by home gateway", str(st))
+        check("...and the kill switch does not bring them up again", not nm("up") and not nm("modify"))
+        for a in ("10.99.0.5", "10.98.0.5", "203.0.113.9"):
+            peer.run("ip", "addr", "add", f"{a}/32", "dev", "peer0")
+        peer.run("ip", "addr", "add", "10.9.0.77/24", "dev", "peer0")
+        v4 = socket.AF_INET
+        got = probe(peer, [("internet", v4, "203.0.113.9"), ("site-a", v4, "10.99.0.5"),
+                           ("site-b", v4, "10.98.0.5"), ("lan", v4, "10.9.0.77")], port=5999)
+        check("...the Internet, both masters' networks and the LAN all go out over the LAN",
+              got == {"internet", "site-a", "site-b", "lan"}, str(got))
+        check("...every name to the network's resolver, through the node",
+              resolvectl("dns", "lan0", "10.99.0.1") and resolvectl("domain", "lan0", "~.", "~home")
+              and st["dns_path"] == "network", str(FAKE["calls"]))
+
+        # leaving: the card is in another activation, no VPN connection is up yet
+        FAKE["show"][("GENERAL.CON-PATH", "lan0")] = \
+            "GENERAL.CON-PATH:/org/freedesktop/NetworkManager/ActiveConnection/8"
+        ks.sync()
+        got = probe(peer, [("internet", v4, "203.0.113.9"), ("site-a", v4, "10.99.0.5"),
+                           ("site-b", v4, "10.98.0.5"), ("lan", v4, "10.9.0.77"), ("dns", v4, "10.99.0.1")], port=5999)
+        check("leaving, the VPN not up yet: nothing gets out", ks.status["state"] == "blocking" and not got,
+              f"{got} {ks.status}")
+        got = probe(peer, [("ep", v4, "10.9.0.2")], port=51820)
+        check("...but the masters' servers can be reached, so the VPN can come up", got == {"ep"}, str(got))
+        FAKE["active"] = active
+        for name, addr in (("kiwi-a", "10.99.0.7/16"), ("kiwi-b", "10.98.0.7/16")):
+            sh("ip", "link", "add", name, "type", "wireguard")
+            sh("ip", "addr", "add", addr, "dev", name)
+            sh("ip", "link", "set", name, "up")
+        v2_route("kiwi-a")
+        ks.sync()
+        got = probe(peer, [("internet", v4, "203.0.113.9"), ("lan", v4, "10.9.0.77")], port=5999)
+        check("the VPN is up: protected through it, and nothing beside it",
+              ks.status["state"] == "protected" and ks.status["exit_iface"] == "kiwi-a" and not got, f"{got} {ks.status}")
+    finally:
+        peer.close()
+
+
 def t_endpoints():
     sp = Net._split_hostport
     for tok, want in (("198.51.100.44:51820", ("198.51.100.44", "51820", "")),
@@ -4820,7 +4885,7 @@ def t_install():
 
 
 GROUPS = {"validate": t_validate, "limits": t_limits, "rulesets": t_rulesets, "failclosed": t_failclosed,
-          "inject": t_inject, "mgmt": t_mgmt, "endpoints": t_endpoints, "near": t_near, "net6": t_net6,
+          "inject": t_inject, "mgmt": t_mgmt, "endpoints": t_endpoints, "near": t_near, "nodeonly": t_nodeonly, "net6": t_net6,
           "arp": t_arp, "classify": t_classify, "nm": t_nm, "fwd": t_fwd, "churn": t_churn,
           "monitor": t_monitor, "dbus": t_dbus, "install": t_install, "hotspot": t_hotspot,
           "netfile": t_netfile, "netabsent": t_netabsent, "netfull": t_netfull,
