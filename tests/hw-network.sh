@@ -83,8 +83,8 @@ EOF
 }
 routed_into() { ip route get "$1" | grep -q " dev $2 "; }
 every_name_to() { resolvectl domain "$1" | grep -q '~\.'; }
-status_has() { "$CLI" status | grep -qx -- "$1"; }
-status_mentions() { "$CLI" status | grep -qF -- "$1"; }
+status_has() { { "$CLI" status || true; } | grep -qx -- "$1"; }
+status_mentions() { { "$CLI" status || true; } | grep -qF -- "$1"; }
 resolves() { timeout 15 resolvectl query --cache=no example.com >/dev/null 2>&1; }
 has_session() { wg show "$CONN" latest-handshakes 2>/dev/null | awk '$2 > 0 {f = 1} END {exit !f}'; }
 mesh_drops() { drops_of "mesh off the network"; }

@@ -17,7 +17,7 @@ password.
 It is part of the Kiwi desktop, and on a computer in a
 [Kiwi Network](https://kiwi-network.eu) it follows the network's policy.
 
-- Latest release: **v0.6.0**, in the [Kiwi catalog](https://github.com/derlocke-ng/kiwi-catalog)
+- Latest release: **v0.7.0**, in the [Kiwi catalog](https://github.com/derlocke-ng/kiwi-catalog)
 - Tested on real hardware on Bluefin 44; other systems are not tested yet
 - License: GPL-3.0-or-later
 

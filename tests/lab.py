@@ -1965,9 +1965,9 @@ def t_netbad():
     net_file(version=3)
     ks.load_policy()
     ks.follow_policy()
-    check("a bad file with nothing good before it: as without a network, and says why",
+    check("a bad file with nothing good before it: closed, and says why (see t_refused)",
           ks.policy is None and "version" in ks.status["network_error"]
-          and not cfg["armed"] and "kiwi_ks" not in tables())
+          and not cfg["armed"] and "policy drop" in chain("output"))
 
 
 def t_netlocked():
@@ -4444,6 +4444,483 @@ def t_autoown():
         mobile.close()
 
 
+def t_pcathome():
+    """A PC of a Kiwi network at home: the site's node is the other end of its
+    VPN, over the LAN (kiwi-server's docs/design/pc-at-home.md). No LAN is
+    trusted for it. Real WireGuard on both sides."""
+    def keys():
+        k = subprocess.run(["wg", "genkey"], capture_output=True, text=True, check=True).stdout.strip()
+        return k, subprocess.run(["wg", "pubkey"], input=k, capture_output=True, text=True,
+                                 check=True).stdout.strip()
+
+    def keyfile(k):
+        f = os.path.join(SCR, f"home{len(files)}.key")
+        with open(f, "w", opener=lambda n, fl: os.open(n, fl, 0o600)) as fh:
+            fh.write(k)
+        files.append(f)
+
+    def ping(addr, n=3):
+        return subprocess.run(["ping", "-n", "-q", "-c", str(n), "-i", "0.3", "-W", "1", addr],
+                              capture_output=True).returncode == 0
+
+    def ranges(**who):
+        """What the agent does: move the ranges between the peers."""
+        for pub, ips in who.items():
+            sh("wg", "set", "kiwi-a", "peer", {"master": ka_pub, "node": kn_pub}[pub], "allowed-ips", ips)
+
+    def file(**kw):
+        net_file(d=dict(POLICY2, **dict({"gateways": [], "locked": True, "modes": ["full"], "nodes": nodes}, **kw)))
+        ks.load_policy()
+        ks.follow_policy()
+        ks.sync()
+        return ks.status
+
+    def activation(n):
+        FAKE["show"][("GENERAL.CON-PATH", "lan0")] = \
+            f"GENERAL.CON-PATH:/org/freedesktop/NetworkManager/ActiveConnection/{n}"
+
+    P, v4 = ksd.NetworkPolicy, socket.AF_INET
+    K1, K2 = "A" * 43 + "=", "B" * 43 + "="
+    good = {"nodes": [{"name": "m1", "key": K1, "endpoint": "10.9.0.3:51821"},
+                      {"name": "m2", "key": K2, "endpoint": "[fd00:9::3]:51821"}],
+            "lan_allow": [{"name": "Printer", "address": "192.168.7.50"},
+                          {"name": "NAS", "address": "192.168.8.0/24", "anywhere": True}]}
+    pol = P.from_dict(dict(POLICY2, **good))
+    check("the file's nodes and allowed devices: read, and kept in the last good copy",
+          [n["name"] for n in pol.nodes] == ["m1", "m2"] and [(a["address"], a["anywhere"]) for a in pol.lan_allow]
+          == [("192.168.7.50/32", False), ("192.168.8.0/24", True)]
+          and P.from_dict(pol.to_dict()).to_dict() == pol.to_dict())
+    old = P.from_dict(POLICY2)
+    check("...a file without them is as before", old.nodes is None and old.lan_allow is None
+          and not {"nodes", "lan_allow"} & set(old.to_dict()))
+    n1, a1 = good["nodes"][0], good["lan_allow"][0]
+    for what, bad in (
+            ("a public address", {"nodes": [dict(n1, endpoint="203.0.113.5:51821")]}),
+            ("an address without a port", {"nodes": [dict(n1, endpoint="10.9.0.3")]}),
+            ("a name for an address", {"nodes": [dict(n1, endpoint="node.home:51821")]}),
+            ("a port that is none", {"nodes": [dict(n1, endpoint="10.9.0.3:0")]}),
+            ("a key that is none", {"nodes": [dict(n1, key="x")]}),
+            ("a key with a rule in it", {"nodes": [dict(n1, key="A" * 40 + '"; ')]}),
+            ("a key twice", {"nodes": [n1, dict(n1, name="m3")]}),
+            ("no list of nodes", {"nodes": {}}),
+            ("a public printer", {"lan_allow": [dict(a1, address="203.0.113.5")]}),
+            ("the whole Internet", {"lan_allow": [dict(a1, address="0.0.0.0/0")]}),
+            ("a part of the network itself", {"lan_allow": [dict(a1, address="10.99.3.0/24")]}),
+            ("a range around the network", {"lan_allow": [dict(a1, address="10.0.0.0/8")]}),
+            ("anywhere that is not true or false", {"lan_allow": [dict(a1, anywhere="yes")]}),
+            ("257 nodes", {"nodes": [dict(n1, key=f"{i:043d}=") for i in range(257)]})):
+        why = raised(P.from_dict, dict(POLICY2, **bad))
+        check(f"refused: {what}", why.startswith(tuple(bad)), why)
+
+    peer, files = Peer(), []
+    REAL.add("wg")
+    try:
+        lan(peer)
+        v2_world()
+        (pc, pc_pub), (ka, ka_pub), (kn, kn_pub) = keys(), keys(), keys()
+        for k in (pc, ka, kn):
+            keyfile(k)
+        nodes = [{"name": "m1", "key": kn_pub, "endpoint": "10.9.0.3:51821"}]
+        for a in ("10.9.0.3/24", "10.9.0.77/24"):
+            peer.run("ip", "addr", "add", a, "dev", "peer0")
+        for name, f, port, addr in (("node", files[2], "51821", "10.99.0.5/32"),
+                                    ("hub", files[1], "51820", "10.99.0.1/32")):
+            peer.run("ip", "link", "add", name, "type", "wireguard")
+            peer.run("wg", "set", name, "private-key", f, "listen-port", port,
+                     "peer", pc_pub, "allowed-ips", "10.99.0.7/32")
+            peer.run("ip", "addr", "add", addr, "dev", name)
+            peer.run("ip", "link", "set", name, "up")
+        peer.run("ip", "route", "add", "10.99.0.7/32", "dev", "node")
+        sh("wg", "set", "kiwi-a", "private-key", files[0], "listen-port", "51900", "fwmark", "0xcc4d",
+           "peer", ka_pub, "endpoint", "10.9.0.2:51820", "allowed-ips", "0.0.0.0/0")
+        saved = f"{ka_pub} allowed-ips=0.0.0.0/0 endpoint=10.9.0.2:51820"
+        FAKE["show"][("wireguard.peers", "kiwi-a")] = f"wireguard.peers:{saved}"
+        FAKE["show"][("wireguard.peers,wireguard.fwmark", "kiwi-a")] = \
+            f"wireguard.peers:{saved}\nwireguard.fwmark:0xcc4d"
+        FAKE["show"][("wireguard.peers,wireguard.fwmark", "kiwi-b")] = \
+            f"wireguard.peers:{'C' * 43}= allowed-ips=0.0.0.0/0 endpoint=10.9.0.2:51821\nwireguard.fwmark:52302"
+        # (as NetworkManager does it: what carries the mark goes past the tunnel)
+        sh("ip", "route", "add", "default", "dev", "kiwi-a", "table", "52301")
+        sh("ip", "rule", "add", "not", "fwmark", "0xcc4d", "table", "52301", "priority", "31665")
+        sh("ip", "rule", "add", "table", "main", "suppress_prefixlength", "0", "priority", "31664")
+        activation(1)
+        FAKE["nm_invocation"] = NM_RUN
+        cfg, ks = fresh()
+        st = file()
+        out = chain("output")
+        check("away, on a LAN nobody checked: out through the master's connection", st["state"] == "protected"
+              and st["exit_iface"] == "kiwi-a" and st["network_exit"] == "a" and "at home" not in st["detail"], str(st))
+        ways = [ln.strip() for ln in out.splitlines() if "wireguard to a node" in ln]
+        check("...WireGuard may go to the nodes, by the mark of each master's connection",
+              ways == [f'meta mark {m} ip daddr 10.9.0.3 udp dport 51821 accept comment "wireguard to a node"'
+                       for m in ("0x0000cc4d", "0x0000cc4e")] and st["network_nodes"] == "allowed", f"{ways} {out}")
+        got = probe(peer, [("node", v4, "10.9.0.3")], port=51999) | \
+            probe(peer, [("printer", v4, "10.9.0.77")], port=9100)
+        check("...nothing else gets to that LAN", got == set(), str(got))
+        sk = socket.socket(v4, socket.SOCK_DGRAM)
+        why = 0
+        try:
+            sk.sendto(b"x", ("10.9.0.3", 51821))
+        except OSError as e:
+            why = e.errno
+        sk.close()
+        check("...no other program gets to the node's own address and port", why == errno.EPERM, str(why))
+
+        # home: the agent tries the node, then moves the ranges to it
+        sh("wg", "set", "kiwi-a", "peer", kn_pub, "endpoint", "10.9.0.3:51821", "persistent-keepalive", "1",
+           "allowed-ips", "")
+        for _ in range(20):
+            if Net.wg_handshake("kiwi-a", kn_pub):
+                break
+            time.sleep(0.25)
+        check("the node's handshake gets out and back on a LAN nobody checked",
+              Net.wg_handshake("kiwi-a", kn_pub) > 0, sh("wg", "show", "kiwi-a"))
+        ranges(master="", node="0.0.0.0/0")
+        svc = ksd.Service.__new__(ksd.Service)
+        svc.cfg, svc.ks, svc.conn = cfg, ks, None
+        check("the ranges are the node's now: noticed on the next tick", svc._tunnel_changed())
+        ks.sync()
+        st = ks.status
+        check("at home: protected, the status names the node", st["state"] == "protected"
+              and st["network_exit"] == "m1" and st["detail"] == "protected via kiwi-a, at home through m1", str(st))
+        check("...and an unchanged world re-syncs nothing", not svc._tunnel_changed())
+        check("...its session is the one that counts", json.loads(st["network_master_states"])[0]["state"] == "session")
+        check("...the Internet and the network go through the node, encrypted", ping("10.99.0.5") and ping("203.0.113.9"),
+              sh("wg", "show", "kiwi-a") + sh("ip", "rule"))
+        check("...the master's server stays allowed though the master carries nothing",
+              "ip daddr 10.9.0.2 udp dport 51820 accept" in chain("output"), chain("output"))
+        got = probe(peer, [("printer", v4, "10.9.0.77"), ("router", v4, "10.9.0.2")], port=9100)
+        check("...other devices on the LAN are closed, at home too", got == set(), str(got))
+        sh("wg", "set", "kiwi-a", "peer", ka_pub, "remove")
+        ks.sync()
+        check("...the master's server also when the agent took the peer out",
+              "ip daddr 10.9.0.2 udp dport 51820 accept" in chain("output"), chain("output"))
+        sh("wg", "set", "kiwi-a", "peer", ka_pub, "endpoint", "10.9.0.2:51820", "allowed-ips", "")
+
+        # devices the network allows
+        allow = [{"name": "Printer", "address": "10.9.0.77"}, {"name": "NAS", "address": "10.9.0.78", "anywhere": True}]
+        peer.run("ip", "addr", "add", "10.9.0.78/24", "dev", "peer0")
+        both = [("printer", v4, "10.9.0.77"), ("nas", v4, "10.9.0.78"), ("router", v4, "10.9.0.2")]
+        file(lan_allow=allow)
+        got = probe(peer, both, port=9100)
+        check("an allowed printer is open at home, and one that is allowed anywhere; nothing else",
+              got == {"printer", "nas"}, f"{got} {ks._v2_home} {cfg['runtime']['lan_since']}")
+        # the PC is carried to another LAN with the same addresses; the agent has not noticed yet
+        activation(2)
+        for a in ("10.9.0.1/24",):
+            sh("ip", "addr", "del", a, "dev", "lan0")
+            time.sleep(1.1)
+            sh("ip", "addr", "add", a, "dev", "lan0")
+        sh("ip", "route", "replace", "default", "via", "10.9.0.2", "dev", "lan0")
+        sh("wg", "set", "kiwi-a", "peer", kn_pub, "persistent-keepalive", "0")
+        ks.sync()
+        got = probe(peer, both, port=9100)
+        check("on another LAN with the same addresses the printer is closed at once, whatever the agent still thinks",
+              got == {"nas"} and ks._v2_home == ("m1", False), f"{got} {ks._v2_home} {cfg['runtime']['lan_since']}")
+        peer.run("ip", "link", "set", "node", "down")
+        peer.run("ip", "link", "set", "node", "up")
+        sh("wg", "set", "kiwi-a", "peer", kn_pub, "remove")
+        sh("wg", "set", "kiwi-a", "peer", kn_pub, "endpoint", "10.9.0.3:51821", "allowed-ips", "0.0.0.0/0",
+           "persistent-keepalive", "1")
+        for _ in range(20):
+            if Net.wg_handshake("kiwi-a", kn_pub):
+                break
+            time.sleep(0.25)
+        check("...the node answers there: noticed, and open again", svc._tunnel_changed())
+        ks.sync()
+        check("...", probe(peer, both, port=9100) == {"printer", "nas"}, str(ks._v2_home))
+        ks2 = ksd.KillSwitch(ksd.Config(), None)
+        ks2.load_policy()
+        ks2._v2_tun = "kiwi-a"
+        check("...a restart of the daemon is no journey", ks2.node_now() == ("m1", True), str(ks2.node_now()))
+        check("...the person's own LAN settings stay refused on a managed computer",
+              "set by your network" in raised(svc._dispatch, "SetPending", ksd.GLib.Variant("(ss)", ("allow_lan", "1"))))
+
+        # leaving: the masters again
+        ranges(node="", master="0.0.0.0/0")
+        ks.sync()
+        check("away again: the status names the master, the printer is closed", ks.status["network_exit"] == "a"
+              and "at home" not in ks.status["detail"] and probe(peer, both, port=9100) == {"nas"}, str(ks.status))
+
+        cfg["hardening"] = "paranoid"
+        ks.sync()
+        rs = sh("nft", "list", "table", "netdev", ksd.NETDEV_TABLE)
+        check("Paranoid: the same way out at the card", "meta mark 0x0000cc4d ip daddr 10.9.0.3 udp dport 51821 accept" in rs, rs)
+        cfg["hardening"] = "strict"
+
+        FAKE["show"][("wireguard.peers,wireguard.fwmark", "kiwi-a")] = f"wireguard.peers:{saved}\nwireguard.fwmark:0x0"
+        ks.sync()
+        out = chain("output")
+        check("a connection without a mark: no way to the nodes, and the status says why",
+              "0x0000cc4d" not in out and "0x0000cc4e" in out
+              and ks.status["network_nodes"] == "kiwi-a has no WireGuard mark: no way to the nodes", ks.status["network_nodes"])
+        FAKE["show"][("wireguard.peers,wireguard.fwmark", "kiwi-a")] = f"wireguard.peers:{saved}\nwireguard.fwmark:0xcc4d"
+
+        # split tunnel: the network through WireGuard, the Internet the LAN's
+        # way, and every name still to the network's resolvers
+        FAKE["show"][("ipv4.dns-search,ipv6.dns-search,IP4.DOMAIN,IP6.DOMAIN", "kiwi-a")] = "ipv4.dns-search:~home,~internal"
+        sh("ip", "rule", "del", "table", "52301")
+        ranges(master="", node="10.99.0.0/16")
+        FAKE["calls"].clear()
+        st = file(modes=["network"], default="network")
+        check("split tunnel at home: the network through the node, said so", st["state"] == "dns-only"
+              and "at home through m1" in st["detail"] and ping("10.99.0.5"), str(st))
+        check("...every name to the network's resolvers, inside WireGuard", st["dns_path"] == "network"
+              and resolvectl("domain", "kiwi-a", "~.", "~home", "~internal") and resolvectl("default-route", "lan0", "no"),
+              str(FAKE["calls"]))
+        got = probe(peer, [("dns", v4, "10.9.0.2"), ("dns-out", v4, "203.0.113.9")], port=53) | \
+            probe(peer, [("internet", v4, "203.0.113.9"), ("lan", v4, "10.9.0.77")], port=5997)
+        check("...the Internet and the LAN are open, no lookup goes to either", got == {"internet", "lan"}, str(got))
+    finally:
+        REAL.discard("wg")
+        for f in files:
+            os.unlink(f)
+        peer.close()
+
+
+def t_refused():
+    """The network's file is refused and there never was a good one: a new
+    computer. Closed but for WireGuard, unless the file says off."""
+    v4 = socket.AF_INET
+    good = dict(POLICY2, gateways=[], locked=True, modes=["full"], default="full")
+    P = ksd.NetworkPolicy
+    none = {k: v for k, v in POLICY2.items() if k != "gateways"}
+    check("a version 2 file without gateways: as with an empty list", P.from_dict(none).gateways == []
+          and P.from_dict(none).to_dict() == P.from_dict(dict(none, gateways=[])).to_dict())
+    check("...a version 1 file still has to have them", "missing gateways" in
+          raised(P.from_dict, {k: v for k, v in POLICY.items() if k != "gateways"}))
+    peer, keys = Peer(), []
+    REAL.add("wg")
+    bad = {"full": dict(good, masters="x"), "network": dict(good, default="network", modes=["network"], masters="x")}
+    try:
+        lan(peer)
+        v2_world()
+        FAKE["all"].append("plain:wireguard")
+        for n in ("pc", "hub"):
+            k = subprocess.run(["wg", "genkey"], capture_output=True, text=True, check=True).stdout.strip()
+            f = os.path.join(SCR, f"ref-{n}.key")
+            with open(f, "w", opener=lambda x, fl: os.open(x, fl, 0o600)) as fh:
+                fh.write(k)
+            keys.append((f, subprocess.run(["wg", "pubkey"], input=k, capture_output=True, text=True).stdout.strip()))
+        (pc, pc_pub), (hub, hub_pub) = keys
+        peer.run("ip", "link", "add", "hub", "type", "wireguard")
+        peer.run("wg", "set", "hub", "private-key", hub, "listen-port", "51820", "peer", pc_pub, "allowed-ips", "10.99.0.7/32")
+        for c in (("addr", "add", "10.99.0.1/32", "dev", "hub"), ("link", "set", "hub", "up"),
+                  ("route", "add", "10.99.0.7/32", "dev", "hub"), ("addr", "add", "10.9.0.77/24", "dev", "peer0")):
+            peer.run("ip", *c)
+        sh("wg", "set", "kiwi-a", "private-key", pc, "fwmark", "0xcc4d", "peer", hub_pub,
+           "endpoint", "10.9.0.2:51820", "allowed-ips", "0.0.0.0/0")
+        for c, mark in (("kiwi-a", "0xcc4d"), ("kiwi-b", "0xcc4e"), ("plain", "0x0")):
+            FAKE["show"][("wireguard.peers,wireguard.fwmark", c)] = f"wireguard.peers:\nwireguard.fwmark:{mark}"
+        sh("ip", "route", "add", "default", "dev", "kiwi-a", "table", "52301")
+        sh("ip", "rule", "add", "not", "fwmark", "0xcc4d", "table", "52301", "priority", "31665")
+        sh("ip", "rule", "add", "table", "main", "suppress_prefixlength", "0", "priority", "31664")
+
+        def tunnel(up):
+            sh("ip", "link", "set", "kiwi-a", "up" if up else "down")
+            if up:
+                sh("ip", "route", "replace", "default", "dev", "kiwi-a", "table", "52301")
+
+        def fresh_with(d=None, raw=None):
+            ksd.nft_drop_tables()       # another computer's life
+            cfg, ks = fresh()
+            net_file(d=d, raw=raw)
+            return cfg, ks
+
+        def look(ks):
+            ks.load_policy()
+            ks.follow_policy()
+            return ks.status
+
+        def out():
+            """What another program gets out to the LAN and the Internet, IPv4, IPv6 and lookups."""
+            lan_ = [("lan", v4, "10.9.0.77"), ("internet", v4, "203.0.113.9"), ("six", socket.AF_INET6, "fd00:9::2")]
+            return probe(peer, lan_, secs=2.2, port=5996) | probe(peer, [("dns", v4, "10.9.0.2")], secs=2.2, port=53)
+
+        def ping(addr):
+            return subprocess.run(["ping", "-n", "-q", "-c", "4", "-i", "0.4", "-W", "1", addr], capture_output=True).returncode == 0
+
+        cases = [(f"a refused file that says {m}", d, None) for m, d in bad.items()] + [
+            ("a file that is no JSON", None, b"{ torn"), ("an empty file", None, b""), ("JSON that is no object", None, b"[1]"),
+            ("a file that does not say its mode", {"version": 2}, None), ("a version of tomorrow", dict(good, version=3), None)]
+        for i, (what, d, raw) in enumerate(cases):
+            tunnel(False)
+            cfg, ks = fresh_with(d, raw)
+            st = look(ks)
+            check(f"{what}, none before: closed", st["armed"] is True and st["state"] == "blocking" and st["enforcing"] is True
+                  and st["network_refused"] == "closed" and st["network_error"] and cfg["armed"] is False, str(st))
+            if i > 2:
+                continue
+            got = out()
+            check("...nothing gets out: LAN, Internet, IPv6, lookups", got == set(), str(got))
+            tunnel(True)
+            ks.sync()
+            check("...the VPN comes up in this state, and carries", ping("10.99.0.1") and ping("203.0.113.9"),
+                  chain("output") + sh("wg", "show", "kiwi-a"))
+            st = ks.status
+            check("...said: protected through it, and why it is so", st["state"] == "protected" and st["exit_iface"] == "kiwi-a"
+                  and "only WireGuard gets out" in st["detail"] and "refused" in st["detail"], str(st))
+            got = out()
+            sh("wg", "set", "kiwi-a", "peer", hub_pub, "allowed-ips", "10.99.0.0/16")
+            check("...nothing beside it", got == {"internet"} and out() == set(), str(got))      # (that one inside it)
+            sh("wg", "set", "kiwi-a", "peer", hub_pub, "allowed-ips", "0.0.0.0/0")
+        rules = chain("output")
+        check("...by the marks NetworkManager's connections have, no address, and none for one without a mark",
+              rules.count("meta mark") == 2 and "0x0000cc4d meta l4proto udp accept" in rules and "0x0000cc4e" in rules
+              and "daddr 10.9.0.2" not in rules, rules)
+
+        # its good file arrives through the VPN
+        svc = ksd.Service.__new__(ksd.Service)
+        svc.cfg, svc.ks, svc.conn, svc._fp, svc._last_sync = cfg, ks, None, "", time.monotonic()
+        FAKE["show"][("wireguard.peers", "kiwi-a")] = f"wireguard.peers:{hub_pub} allowed-ips=0.0.0.0/0 endpoint=10.9.0.2:51820"
+        tunnel(True)
+        cfg, ks = fresh_with(bad["full"])
+        svc.cfg, svc.ks = cfg, ks
+        look(ks)
+        nft_was = sh("nft", "list", "tables")
+        net_file(d=good)
+        svc._check_policy()
+        st = ks.status
+        check("a good file: taken without a restart, protected through its master", st["network"] == "home2" and cfg["armed"] is True
+              and st["state"] == "protected" and st["network_refused"] == "" and st["network_error"] == "" and ks.held is None
+              and "kiwi_ks" in nft_was, str(st))
+        net_file(raw=b"{ torn")
+        svc._check_policy()
+        st = ks.status
+        check("...refused after that: the last good one stays, and it is said that it is closed", st["network"] == "home2"
+              and st["state"] == "protected" and st["network_refused"] == "closed" and ks.held is None, str(st))
+        net_file(d=dict(good, default="network", modes=["network"]))
+        svc._check_policy()
+        net_file(raw=b"{ torn")
+        svc._check_policy()
+        check("...the last good one in network mode: the Internet is open, said so", ks.status["network_mode"] == "network"
+              and ks.status["network_refused"] == "open", str(ks.status))
+
+        # off
+        tunnel(False)
+        cfg, ks = fresh_with(dict(good, default="off", modes=["off"], masters="x"))
+        st = look(ks)
+        check("a refused file that says off: off, and said that it is open", st["armed"] is False and st["state"] == "off"
+              and st["network_refused"] == "open" and "kiwi_ks" not in tables() and out() >= {"lan", "internet", "dns"}, str(st))
+        check("...the boot unit leaves it so", ksd.restore_only() == 0 and "kiwi_ks" not in tables())
+
+        # a file that cannot be read
+        ksd.nft_drop_tables()
+        cfg, ks = fresh()
+        real_file = os.path.join(SCR, "elsewhere.json")
+        with open(real_file, "w") as fh:
+            json.dump(good, fh)
+        os.symlink(real_file, ksd.NETWORK_JSON)
+        st = look(ks)
+        check("a link in place of the file: closed", st["network_refused"] == "closed" and st["armed"] is True
+              and out() == set(), str(st))
+        os.unlink(ksd.NETWORK_JSON)
+        st = look(ks)
+        check("the file is gone: as a computer without a network, off", st["armed"] is False and st["network_refused"] == ""
+              and "kiwi_ks" not in tables(), str(st))
+
+        # at boot, and what the daemon notices
+        cfg, ks = fresh_with(bad["network"])
+        check("the block at boot counts for it too", ksd.restore_only() == 0 and "kiwi_ks" in tables()
+              and "policy drop" in chain("output") and out() == set())
+        look(ks)
+        svc.cfg, svc.ks = cfg, ks
+        ksd.nft_drop_tables()
+        check("its rules deleted: loaded again", ks.reassert() and out() == set())
+        ksd.nft_drop_tables()
+        svc._reconcile()
+        check("...by the regular check as well", "kiwi_ks" in tables() and svc._fp != "")
+        svc._reconcile()
+        n = len([c for c in FAKE["calls"] if c[0] == "nmcli"])
+        svc._reconcile()
+        check("...an unchanged world re-syncs nothing", len([c for c in FAKE["calls"] if c[0] == "nmcli"]) == n)
+
+        # who may turn it off
+        V = ksd.GLib.Variant
+        for method, arg in (("Disarm", None), ("Arm", V("(s)", ("own-wg",)))):
+            check(f"a file that says locked, or does not say: {method} is refused, with the way out", "refused" in
+                  raised(svc._dispatch, method, arg) and "panic" in raised(svc._dispatch, method, arg) and ks.held and out() == set())
+        ksd.panic()
+        cfg = ksd.Config()
+        check("root's panic opens it, and it stays open: daemon and boot", "kiwi_ks" not in tables()
+              and not ksd.blocks_at_start(cfg) and ksd.restore_only() == 0 and "kiwi_ks" not in tables())
+        ks = ksd.KillSwitch(cfg, None)
+        ks._notify = lambda: None
+        st = look(ks)
+        check("...the daemon after it: off, said that it is open", st["armed"] is False and st["network_refused"] == "open"
+              and ks.held is None and ksd.Config()["network_aside"] != "", str(st))
+        net_file(raw=b"{ torn otherwise")
+        st = look(ks)
+        check("...until the network sends another file, refused or not: closed again", st["network_refused"] == "closed", str(st))
+        os.unlink(ksd.NETWORK_JSON)
+        os.symlink(real_file, ksd.NETWORK_JSON)
+        look(ks)
+        ksd.panic()
+        check("...panic with a file that cannot be read", not ksd.blocks_at_start(ksd.Config()) and "kiwi_ks" not in tables())
+        os.unlink(ksd.NETWORK_JSON)
+
+        cfg, ks = fresh_with(dict(bad["full"], locked=False))
+        look(ks)
+        svc.cfg, svc.ks = cfg, ks
+        svc._dispatch("Disarm", None)
+        ks2 = ksd.KillSwitch(ksd.Config(), None)
+        ks2._notify = lambda: None
+        check("a person's own computer (locked false): they may turn it off, also over a restart", "kiwi_ks" not in tables()
+              and ks.status["armed"] is False and look(ks2)["armed"] is False and not ksd.blocks_at_start(ksd.Config()),
+              f"{ks.status} {ks2.status}")
+
+        # beside an own VPN that is protected
+        FAKE["show"][("wireguard.peers", "own-wg")] = "wireguard.peers:K= allowed-ips=0.0.0.0/0 endpoint=198.51.100.7:51820"
+        cfg, ks = fresh_with(bad["full"])
+        cfg["vpn"], cfg["armed"] = "own-wg", True
+        st = look(ks)
+        check("their own VPN is protected already: its rules stay", "198.51.100.7" in chain("output") and st["vpn"] == "own-wg"
+              and st["network_refused"] == "closed", str(st))
+        cfg, ks = fresh_with(bad["full"])
+        cfg["armed"] = True
+        look(ks)
+        check("armed with no VPN chosen (a network that let go): not locked out, WireGuard gets out",
+              "meta mark 0x0000cc4d" in chain("output"), chain("output"))
+    finally:
+        REAL.discard("wg")
+        for f, _pub in keys:
+            os.unlink(f)
+        peer.close()
+
+    # the command, against the real service
+    ksd.nft_drop_tables()
+    fresh()
+    net_file(raw=b"{ torn")
+    child = subprocess.Popen([sys.executable, "-B", __file__, "_serve", "fast"], env=dict(os.environ, LAB_VPNS="kiwi-a:wireguard"))
+
+    def cli(*args):
+        r = subprocess.run(["bash", os.path.join(HERE, "..", "bin", "kiwi-killswitch"), *args], capture_output=True, text=True,
+                           env=dict(os.environ, KIWI_KILLSWITCH_BUS="--session"))
+        return r.returncode, r.stdout.strip() + r.stderr.strip()
+    try:
+        for _ in range(50):
+            rc, text = cli("status")
+            if rc != 1:
+                break
+            time.sleep(0.2)
+        check("status: exit code 3 while the file is refused, and network_refused says closed", rc == 3
+              and "\nnetwork_refused = closed" in text and "\nnetwork_error = it is not valid JSON" in text, f"{rc} {text}")
+        rc, text = cli("disarm")
+        check("...disarm is refused, exit code 1", rc == 1 and "only WireGuard gets out" in text, f"{rc} {text}")
+        net_file(d=dict(good, default="off", modes=["off"]))
+        for _ in range(40):
+            rc, text = cli("status")
+            if rc != 3:
+                break
+            time.sleep(0.25)
+        check("...a good file: exit code 0, nothing refused", rc == 0 and "network_error = \n" in text + "\n"
+              and "network_refused = \n" in text + "\n", f"{rc} {text}")
+    finally:
+        child.kill()
+        child.wait()
+        net_gone()
+
+
 def t_endpoints():
     sp = Net._split_hostport
     for tok, want in (("198.51.100.44:51820", ("198.51.100.44", "51820", "")),
@@ -5091,7 +5568,7 @@ def t_install():
 
 
 GROUPS = {"validate": t_validate, "limits": t_limits, "rulesets": t_rulesets, "failclosed": t_failclosed,
-          "inject": t_inject, "mgmt": t_mgmt, "endpoints": t_endpoints, "near": t_near, "nodeonly": t_nodeonly, "autoown": t_autoown, "net6": t_net6,
+          "inject": t_inject, "mgmt": t_mgmt, "endpoints": t_endpoints, "near": t_near, "pcathome": t_pcathome, "refused": t_refused, "nodeonly": t_nodeonly, "autoown": t_autoown, "net6": t_net6,
           "arp": t_arp, "classify": t_classify, "nm": t_nm, "fwd": t_fwd, "churn": t_churn,
           "monitor": t_monitor, "dbus": t_dbus, "install": t_install, "hotspot": t_hotspot,
           "netfile": t_netfile, "netabsent": t_netabsent, "netfull": t_netfull,

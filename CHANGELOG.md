@@ -3,6 +3,30 @@
 Releases of kiwi-killswitch. The newest is on top; its heading is the
 version in kiwi.manifest.
 
+## 0.7.0 — 2026-12-24
+
+For computers in a Kiwi network. The first two need a later release of
+kiwi-server.
+
+- **At home, the VPN ends at your own node.** The VPN connection stays up all
+  the time; on a LAN with one of the network's machines, that machine is its
+  other end instead of the server on the Internet. The kill switch needs no
+  trusted LAN for it: it lets only WireGuard's own packets out to the network's
+  machines, and no other program gets there. See
+  [At home through a node](docs/network-masters.md#at-home-through-a-node).
+- **Other devices on the LAN are closed in full tunnel, at home too**, unless
+  you allow them, or on a managed computer the network does (`lan_allow`). A
+  device the network allows is open only at home, not at the same address on
+  another LAN.
+- **A new computer whose first network file cannot be used is closed.** The
+  kill switch used to behave as if there were no file, so everything was open.
+  Now only WireGuard gets out until a good file is here, which arrives through
+  the VPN. A file that says `off` still leaves it off. See
+  [A file that cannot be used](docs/network.md#a-file-that-cannot-be-used).
+- `kiwi-killswitch status` ends with exit code 3 while the network's file is
+  refused, and `network_refused` says whether the computer is closed or open.
+- A version 2 file no longer needs `gateways`.
+
 ## 0.6.0 — 2026-12-24
 
 - **Auto-connect.** When you turn it on, the kill switch turns your VPN off

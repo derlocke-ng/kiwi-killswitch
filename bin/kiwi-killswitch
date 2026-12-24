@@ -99,10 +99,12 @@ status() {
     st="$(grep -vx 'unsaved = ' <<<"$st" || true)"
     if grep -qx 'network = ' <<<"$st"; then
         grep -vE '^network(_[a-z_]+)? = ' <<<"$st" || true
-        grep -E '^network_error = .+' <<<"$st" || true
+        grep -E '^network_(error|refused) = .+' <<<"$st" || true
     else
         printf '%s\n' "$st"
     fi
+    # the daemon answers, but it could not use the network's file
+    ! grep -qE '^network_error = .+' <<<"$st" || exit 3
 }
 
 # "Only its networks" for one of your own connections (default: the one you protect)

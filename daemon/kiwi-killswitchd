@@ -30,6 +30,7 @@ import errno
 import hashlib
 import http.client
 import ipaddress
+import itertools
 import json
 import os
 import re
@@ -77,7 +78,7 @@ PRIO = -10
 
 # In GetStatus, for programs that depend on what this version can do. The same
 # as in kiwi.manifest; tests/lab.py compares them.
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 
 DEBOUNCE_MS = 1200        # collapse event bursts
 DEBOUNCE_MAX_MS = 5000    # ...but never sit on a pending event longer than this
@@ -134,7 +135,8 @@ DEFAULTS = {
     # "Default Route: no" and DNS broken system-wide.
     "runtime": {"dns_links": [], "dns_served": [], "mgmt_routes": [], "network_conn": {},
                 # the connection Auto-connect turned off, until it is on again
-                "auto_down": ""},
+                "auto_down": "",
+                "lan_since": []},       # see KillSwitch._lan_since
 }
 
 # Everything the user can change. One flat namespace on purpose: the thing being
@@ -170,8 +172,9 @@ NET_FIELDS = ("version", "network", "vpn", "modes", "default", "locked",
 # Version 2: several masters, each with its own connection, ranges, resolvers
 # and domains, up at once. The agent that writes the file owns those
 # connections; the kill switch only reads them (docs/network.md, "Version 2").
-NET2_FIELDS = ("version", "network", "modes", "default", "locked", "gateways", "masters")
-NET2_OPTIONAL = ("prefer", "verified", "choice", "auto_connect")
+NET2_FIELDS = ("version", "network", "modes", "default", "locked", "masters")
+NET2_OPTIONAL = ("gateways", "prefer", "verified", "choice", "auto_connect", "nodes", "lan_allow")
+_WG_KEY_RE = re.compile(r"^[A-Za-z0-9+/]{43}=$")
 # NetworkManager's active connection on a device: a new one on every activation
 # — but numbered from 1 again whenever NetworkManager starts, so it is only
 # unique together with systemd's ID for NetworkManager's run (_INVOCATION_RE)
@@ -653,11 +656,17 @@ class NetworkPolicy:
 
     MAX_GATEWAYS, MAX_MACS, MAX_MESH, MAX_LIST, MAX_DNS = 256, 16, 64, 32, 8
     MAX_MASTERS, MAX_CHECKS = 8, 4
+    MAX_NODES, MAX_ALLOW = 256, 64
     # version 2, on a locked computer: the person may pick among `modes`
     choice = None
     # version 2: whether Auto-connect is on when the person picked nothing;
     # None when the network's agent does not offer it
     auto_connect = None
+    # version 2: the network's machines that may be the other end of a master's
+    # connection on their own LAN [{name, key, endpoint}]; devices this
+    # computer may reach beside the VPN [{name, address, anywhere}]
+    nodes = None
+    lan_allow = None
 
     def __init__(self, **fields):
         self.__dict__.update(fields)
@@ -717,7 +726,7 @@ class NetworkPolicy:
     @classmethod
     def _gateways(cls, d, checks=False):
         gateways = []
-        for g in cls._list(d, "gateways", cls.MAX_GATEWAYS):
+        for g in cls._list(dict({"gateways": []}, **d), "gateways", cls.MAX_GATEWAYS):
             if not isinstance(g, dict):
                 raise ValueError(f"gateways: {_show(g)} is not an object")
             gname, ip, macs = g.get("name"), g.get("ip"), g.get("macs")
@@ -762,6 +771,53 @@ class NetworkPolicy:
             ip = str(ipaddress.ip_address(host))
             out.append(f"[{ip}]:{int(port)}" if is_ipv6(ip) else f"{ip}:{int(port)}")
         return list(dict.fromkeys(out))
+
+    @classmethod
+    def _nodes(cls, d):
+        """The machines whose WireGuard handshake the agent may try. Private
+        addresses only: on the Internet a master is the other end."""
+        out = []
+        for n in cls._list(d, "nodes", cls.MAX_NODES):
+            if not isinstance(n, dict):
+                raise ValueError(f"nodes: {_show(n)} is not an object")
+            name, key, ep = cls._name(n.get("name"), "nodes"), n.get("key"), n.get("endpoint")
+            if not isinstance(key, str) or not _WG_KEY_RE.match(key):
+                raise ValueError(f"nodes: {name}: {_show(key)} is not a WireGuard public key")
+            host, _, port = ep.rpartition(":") if isinstance(ep, str) else ("", "", "")
+            if host.startswith("[") and host.endswith("]"):
+                host = host[1:-1]
+            if not is_literal_ip(host) or not valid_port(port):
+                raise ValueError(f"nodes: {name}: endpoint {_show(ep)} is not address:port")
+            ip = str(ipaddress.ip_address(host))
+            if not is_private_net(ip):
+                raise ValueError(f"nodes: {name}: {ip} is not a private address")
+            out.append({"name": name, "key": key,
+                        "endpoint": f"[{ip}]:{int(port)}" if is_ipv6(ip) else f"{ip}:{int(port)}"})
+        if len({n["key"] for n in out}) != len(out):
+            raise ValueError("nodes: a key is listed twice")
+        return out
+
+    @classmethod
+    def _allow(cls, d, nets):
+        """Devices beside the VPN, a printer for example. Never a part of the
+        network itself: its addresses would be open past the VPN."""
+        out = []
+        for a in cls._list(d, "lan_allow", cls.MAX_ALLOW):
+            if not isinstance(a, dict):
+                raise ValueError(f"lan_allow: {_show(a)} is not an object")
+            name, addr = cls._name(a.get("name"), "lan_allow"), a.get("address")
+            n = norm_subnet(addr) if isinstance(addr, str) else ""
+            if not n or not is_private_net(n):
+                raise ValueError(f"lan_allow: {name}: {_show(addr)} is not a private address "
+                                 "or network")
+            net = ipaddress.ip_network(n)
+            if any(net.version == m.version and net.overlaps(m) for m in nets):
+                raise ValueError(f"lan_allow: {name}: {n} is in the network's own ranges")
+            if type(a.get("anywhere", False)) is not bool:
+                raise ValueError(f"lan_allow: {name}: anywhere: true or false, not "
+                                 f"{_show(a['anywhere'])}")
+            out.append({"name": name, "address": n, "anywhere": a.get("anywhere", False)})
+        return out
 
     @staticmethod
     def _dns(items, key):
@@ -881,6 +937,9 @@ class NetworkPolicy:
         doms = [x for m in masters for x in m["domains"]]
         if len(set(doms)) != len(doms):
             raise ValueError("masters: a domain belongs to two masters")
+        nodes = cls._nodes(d) if d.get("nodes") is not None else None
+        allow = (cls._allow(d, [n for _m, n in nets])
+                 if d.get("lan_allow") is not None else None)
         prefer = d.get("prefer", masters[0]["name"])
         if not isinstance(prefer, str) or prefer not in [m["name"] for m in masters]:
             raise ValueError(f"prefer: {_show(prefer)} is not one of the masters")
@@ -917,7 +976,7 @@ class NetworkPolicy:
         pm = next(m for m in masters if m["name"] == prefer)
         return cls(version=2, network=name, modes=modes, default=default, locked=locked,
                    gateways=gateways, masters=masters, prefer=prefer, verified=verified,
-                   choice=choice, auto_connect=auto,
+                   choice=choice, auto_connect=auto, nodes=nodes, lan_allow=allow,
                    # what a version 1 file says in one place, for the status and
                    # for every reader of the policy as a whole; KillSwitch._v2_view
                    # narrows vpn, dns and domains to the master in use
@@ -987,9 +1046,8 @@ def read_network(cfg):
 
     A refused file is answered with the LAST GOOD policy (kept in the config),
     never with "no policy": a network that locked this computer to `full` must
-    not be undone by a torn or hostile write. With nothing good to fall back on
-    the kill switch carries on as if there were no file, which is what it did
-    before the file existed. A missing file is the network letting go."""
+    not be undone by a torn or hostile write. With nothing good to fall back
+    on, see held_by_network. A missing file is the network letting go."""
     try:
         raw = read_network_file()
     except FileNotFoundError:
@@ -1008,6 +1066,35 @@ def read_network(cfg):
     except Exception:  # noqa: BLE001 — a hand-edited copy is checked like the file
         pol = None
     return pol, err, (str(last.get("sha256", "")) if pol else "")
+
+
+def held_by_network(cfg):
+    """A refused network file with no good one before it, a new computer for
+    example: {"sum", "locked"} when it is kept closed for that, else None.
+
+    It was open then, for as long as nobody looked. Only a file that says
+    `off` leaves it so. Everything else, a file that cannot be read at all
+    included, asks for protection or may do so. Nothing else of such a file
+    counts: no address, no name (Firewall.held). The network's agent fetches a
+    good one through the VPN, which keeps working. `sum` is what `--panic`
+    sets aside, `locked` whether turning it off is refused."""
+    try:
+        raw = read_network_file()
+    except FileNotFoundError:
+        return None
+    except Exception:  # noqa: BLE001 — any reading problem
+        raw = None
+    said = {}
+    if raw is not None:
+        try:
+            said = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            pass
+    said = said if isinstance(said, dict) else {}
+    digest = hashlib.sha256(raw).hexdigest() if raw is not None else "unreadable"
+    if said.get("default") == "off" or cfg["network_aside"] == digest:
+        return None
+    return {"sum": digest, "locked": said.get("locked") is not False}
 
 
 def network_mode_of(pol, chosen, aside, digest):
@@ -1461,6 +1548,16 @@ class Net:
         return out
 
     @staticmethod
+    def wireguards():
+        """The names of all WireGuard connections NetworkManager has."""
+        out = []
+        for line in run(["nmcli", "-t", "-f", "NAME,TYPE", "connection", "show"]).stdout.splitlines():
+            p = Net._terse(line, 2)
+            if p and p[1] == "wireguard":
+                out.append(p[0])
+        return out
+
+    @staticmethod
     def _own_tunnels(conns):
         """The names NetworkManager gives to a plugin VPN's own tunnel DEVICE.
 
@@ -1749,18 +1846,68 @@ class Net:
                        and any(n.version == w.version and n.subnet_of(w) for w in wide)
                        for n in ns)}
 
+    profiles = {}           # KillSwitch.apply empties it before each look
+
     @staticmethod
-    def _wg_endpoints(iface, network=False):
+    def wg_profile(conn):
+        """(the peers' public keys, the mark of its packets) as the saved
+        connection has them, so also while it is down. A Kiwi network's agent
+        moves the ranges between the peers and adds peers of its own while the
+        connection is up; the ones in the profile are its masters."""
+        if conn in Net.profiles:            # asked in this apply already
+            return Net.profiles[conn]
+        keys, mark = set(), 0
+        for ln in run(["nmcli", "-t", "-f", "wireguard.peers,wireguard.fwmark", "connection",
+                       "show", conn]).stdout.splitlines():
+            field, _, val = ln.partition(":")
+            if field == "wireguard.peers":
+                keys = {t for t in re.split(r"[\s,]+", val) if _WG_KEY_RE.match(t)}
+            elif field == "wireguard.fwmark":
+                try:
+                    mark = int(val.strip(), 0)
+                except ValueError:
+                    mark = 0
+        Net.profiles[conn] = keys, mark if 0 < mark < 2 ** 32 else 0
+        return Net.profiles[conn]
+
+    @staticmethod
+    def wg_carrier(iface):
+        """The peer (public key) that has the widest range now: what goes into
+        this tunnel goes to it. "" when no peer has more than single addresses."""
+        best, key = None, ""
+        for ln in run(["wg", "show", iface, "allowed-ips"]).stdout.splitlines():
+            k, _, val = ln.partition("\t")
+            nets = [ipaddress.ip_network(n) for n in map(norm_subnet, val.split()) if n]
+            size = max((n.num_addresses for n in nets if n.version == 4), default=0)
+            size = max(size, max((n.num_addresses for n in nets if n.version == 6), default=0))
+            if size > 1 and (best is None or size > best):
+                best, key = size, k
+        return key
+
+    @staticmethod
+    def wg_handshake(iface, key):
+        """When this peer last completed a handshake (seconds, 0 for never)."""
+        for ln in run(["wg", "show", iface, "latest-handshakes"]).stdout.splitlines():
+            f = ln.split()
+            if len(f) == 2 and f[0] == key and f[1].isascii() and f[1].isdigit():
+                return int(f[1])
+        return 0
+
+    @staticmethod
+    def _wg_endpoints(iface, network=False, masters=()):
         """The servers of a WireGuard tunnel that is up. `network`: a Kiwi
-        network's connection, whose masters are its servers. Its nodes on this
-        LAN are not: they are reached because the LAN is trusted, and a rule
-        of their own would outlive that trust. In a person's own connection
-        every peer is one they put there, and its handshake has to get out."""
+        network's connection, whose masters are its servers: the peers its
+        profile has (`masters`), whatever ranges they carry at the moment. Its
+        nodes on this LAN are not: a rule for their address would let any
+        program send there, on any LAN. In a person's own connection every
+        peer is one they put there, and its handshake has to get out."""
         eps = []
         lines = run(["wg", "show", iface, "endpoints"]).stdout.splitlines()
-        skip = Net._wg_shortcuts(iface) if network and len(lines) > 1 else ()
+        skip = (Net._wg_shortcuts(iface) if network and not masters and len(lines) > 1 else ())
         for ln in lines:
             f = ln.split()
+            if masters and f and f[0] not in masters:
+                continue
             if len(f) > 1 and f[1] != "(none)" and f[0] not in skip:
                 host, port, _ = Net._split_hostport(f[1])
                 eps.append((host, "udp", port))
@@ -1827,17 +1974,21 @@ class Net:
         """(iface, [(host, proto, port)]) for a VPN connection or raw iface.
         `network`: it is a Kiwi network's (see _wg_endpoints)."""
         iface, eps = "", []
+        masters = Net.wg_profile(spec)[0] if network else ()
         if run(["wg", "show", spec]).returncode == 0:          # native wg iface
             iface = spec
-            eps = Net._wg_endpoints(spec, network)
+            eps = Net._wg_endpoints(spec, network, masters)
         elif Net.conn_active(spec):
             iface = Net.ip_iface(spec)
             if iface and Net.iface_up(iface) and run(["wg", "show", iface]).returncode == 0:
-                eps = Net._wg_endpoints(iface, network)
+                eps = Net._wg_endpoints(iface, network, masters)
         elif spec and Net.iface_up(spec):
             iface = spec
-        if not eps:
-            eps = Net.static_endpoints(spec)
+        if not eps or masters:
+            # (a network's masters also as its profile has them: an agent that
+            # took one out for a while must not lose the way back to it)
+            saved = Net.static_endpoints(spec)
+            eps = eps + ([e for e in saved if is_literal_ip(e[0])] if eps else saved)
 
         if iface and not Net.iface_up(iface):
             iface = ""
@@ -2116,6 +2267,43 @@ class Net:
         out = run(["systemctl", "show", "-p", "InvocationID", "--value",
                    "NetworkManager.service"]).stdout.strip()
         return out if _INVOCATION_RE.match(out) else ""
+
+    @staticmethod
+    def address_since(dev):
+        """When this card got the newest of its IPv4 addresses (seconds since
+        the epoch), or None. The kernel's own time of it: NetworkManager gives
+        a card its address anew with every activation, and we notice later.
+        `ip` does not print it, so the kernel is asked directly."""
+        try:
+            index = socket.if_nametoindex(dev)
+            with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 0) as s:
+                s.settimeout(2)
+                # RTM_GETADDR, REQUEST | DUMP, IPv4
+                s.send(struct.pack("=IHHII", 24, 22, 0x301, 1, 0)
+                       + struct.pack("=BBBBi", socket.AF_INET, 0, 0, 0, 0))
+                newest = None
+                while True:
+                    data = s.recv(65536)
+                    while len(data) >= 16:
+                        size, kind = struct.unpack_from("=IH", data)
+                        if kind != 20 or size < 24:         # the end, or an error
+                            if newest is None:
+                                return None
+                            # hundredths of a second on the clock that stops
+                            # while the computer sleeps: never too early
+                            return time.time() - max(
+                                0.0, time.clock_gettime(time.CLOCK_MONOTONIC) - newest / 100)
+                        if struct.unpack_from("=i", data, 20)[0] == index:
+                            at = 24
+                            while at + 4 <= size:
+                                alen, atype = struct.unpack_from("=HH", data, at)
+                                if atype == 6 and alen >= 20:       # IFA_CACHEINFO
+                                    made = struct.unpack_from("=I", data, at + 12)[0]
+                                    newest = made if newest is None else max(newest, made)
+                                at += max(4, (alen + 3) & ~3)
+                        data = data[(size + 3) & ~3:]
+        except (OSError, struct.error):
+            return None
 
     @staticmethod
     def has_link(dev):
@@ -2408,6 +2596,13 @@ class Eval:
         # The VPN's own networks: what the LAN says it is never opens these
         self.vpn_nets = []
         self.check_holes = []
+        # A version 2 network's nodes: WireGuard's own packets may go to them,
+        # known by the mark of a master's connection [(mark, [(ip, port)])];
+        # the one that is the other end of the exit now; and what of the LAN
+        # the network lets this computer reach
+        self.node_ways = []
+        self.via_node = ""
+        self.lan_allow = []
 
 
 class Situation:
@@ -2769,6 +2964,24 @@ class Firewall:
         return out
 
     @staticmethod
+    def _node_rules(ev):
+        """WireGuard's own packets to the network's nodes, wherever this
+        computer is: whether a LAN is the network's is found out by the
+        handshake, which only the node's key can answer. By the mark of the
+        connection, which the kernel puts on them and only root can put on
+        anything else, so no other program gets to that address and port."""
+        out = []
+        for mark, eps in ev.node_ways:
+            for (six, port), ips in itertools.groupby(
+                    sorted(eps, key=lambda e: (is_ipv6(e[0]), int(e[1]), e[0])),
+                    key=lambda e: (is_ipv6(e[0]), e[1])):
+                ips = [ip for ip, _p in ips]
+                addrs = "{ %s }" % ", ".join(ips) if len(ips) > 1 else ips[0]
+                out.append(f'    meta mark {mark:#x} {"ip6" if six else "ip"} daddr {addrs} '
+                           f'udp dport {port} accept comment "wireguard to a node"')
+        return out
+
+    @staticmethod
     def _check_rules(ev, way):
         """A version 2 network's agent checking that this LAN is its own,
         before it is trusted: root only, out of the card where the gateway
@@ -2927,6 +3140,7 @@ class Firewall:
         # the selected VPN's server, over whatever uplink exists — the handshake
         # has to work before the tunnel it is building exists
         o += self._endpoint_rules(ev.endpoints, "vpn endpoint")
+        o += self._node_rules(ev)
         o += self._check_rules(ev, "out")
         if ev.hostnames and not exits:
             # The DoH hole exists for one caller (this daemon, root) at one
@@ -3081,6 +3295,7 @@ class Firewall:
                   '    udp sport 68 udp dport 67 accept comment "dhcp4"',
                   '    udp sport 546 udp dport 547 accept comment "dhcp6"']
             o += self._endpoint_rules(ev.endpoints, "encapsulated vpn")
+            o += self._node_rules(ev)
             for dev, addr, port in dict.fromkeys(ev.check_holes):
                 # the inet layer holds it to root; down here there is no owner
                 if (nic == dev or nic in Net.physical_under(dev)) and is_literal_ip(addr) \
@@ -3266,6 +3481,21 @@ class Firewall:
               f"    type filter hook forward priority {PRIO}; policy drop;",
               '    counter comment "ks-drop-fwd"', "  }", "}"]
         return self._wrap(o, [])
+
+    def held(self, marks, tunnels, p):
+        """A computer that a refused network file keeps closed
+        (held_by_network): the hard block, and WireGuard. Its own packets by
+        the marks of the connections NetworkManager has, which only root can
+        put on anything, and what goes into those tunnels. No address is
+        needed for that, so none has to be believed."""
+        tuns = [t for t in dict.fromkeys(tunnels) if valid_iface(t)]
+        text = self.hard_block(p)
+        more = [f'    meta mark {m:#x} meta l4proto udp accept comment "wireguard"'
+                for m in dict.fromkeys(marks) if m]
+        if tuns:
+            more += [f'    oifname {self._set(tuns)} accept comment "exit"']
+        at = '    ct state established,related oifname "lo" accept'
+        return text.replace(at, "\n".join([at] + more), 1)
 
     def lockdown(self):
         """The last resort: loopback and DHCP, built from no input at all.
@@ -3884,9 +4114,20 @@ class KillSwitch:
         self.policy_error = ""
         self.policy_digest = ""
         self._policy_sig = ()       # never equal to a real signature: first load reads
+        self.held = None            # held_by_network's answer, while a refused file holds
         self.conn = NetConn(cfg, on_retry=self.sync)
         self.auto = AutoConn(cfg, on_retry=self.sync)
         self.status.update(self._net_fields())
+
+    def on(self):
+        """Is anything to be enforced: what the person or the network armed,
+        or a refused network file?"""
+        return bool(self.cfg["armed"] or self.held)
+
+    def _holds(self):
+        """...the latter, with rules of its own. Not beside an own VPN that is
+        protected: those rules are closed as well, and it would be cut."""
+        return bool(self.held and not (self.cfg["armed"] and self.cfg["vpn"]))
 
     # ---- a Kiwi network's policy ----
     def network_mode(self):
@@ -3903,10 +4144,11 @@ class KillSwitch:
              "network_default": "", "network_locked": False, "network_choice": False,
              "network_aside": False,
              "network_auto_connect": "", "network_auto_default": "",
-             "network_error": self.policy_error, "network_gateways": "",
+             "network_error": self.policy_error, "network_refused": self._refused(),
+             "network_gateways": "",
              "network_dns": "", "network_mesh": "", "network_domains": "",
              "network_version": 0, "network_masters": "", "network_exit": "",
-             "network_master_states": "", "network_gateway": ""}
+             "network_master_states": "", "network_gateway": "", "network_nodes": ""}
         if pol is not None:
             f.update(network=pol.network, network_mode=self.network_mode(),
                      network_vpn=pol.vpn,
@@ -3927,7 +4169,10 @@ class KillSwitch:
                          # up (not WireGuard), session or "no session"}], as JSON
                          network_master_states=getattr(self, "_v2_states", ""),
                          # "trusted", or why no gateway is trusted now
-                         network_gateway=getattr(self, "_v2_gateway", ""))
+                         network_gateway=getattr(self, "_v2_gateway", ""),
+                         # "allowed" when WireGuard's packets may go to the
+                         # file's nodes, or why not
+                         network_nodes=getattr(self, "_v2_nodes", ""))
                 if self._auto_offered():
                     # for the network's agent, which does it: the person's
                     # pick ("" while there is none), and what counts without
@@ -3944,6 +4189,19 @@ class KillSwitch:
                  # route); "" otherwise
                  split_route=getattr(self, "_split_route", ""))
         return f
+
+    def _refused(self):
+        """While the network's file is refused: "closed" when nothing gets out
+        beside the VPN (or a trusted gateway), else "open". "" otherwise."""
+        if not self.policy_error:
+            return ""
+        mode = self.network_mode() if self.policy is not None else "own"
+        if mode == "own":
+            closed = self._holds() or (self.cfg["armed"] and self.cfg["mode"] == "full"
+                                       and not self._split_entry())
+        else:
+            closed = mode == "full"
+        return "closed" if closed else "open"
 
     # ---- "Only its networks" for the person's own connections ----
     def _split_entry(self):
@@ -3987,9 +4245,10 @@ class KillSwitch:
         if sig == self._policy_sig:
             return False
         self._policy_sig = sig
-        before = (self.policy_digest, self.policy_error, self.policy is None)
+        before = (self.policy_digest, self.policy_error, self.policy is None, self.held)
         pol, err, digest = read_network(self.cfg)
         self.policy, self.policy_error, self.policy_digest = pol, err, digest
+        self.held = held_by_network(self.cfg) if pol is None and err else None
         cfg = self.cfg
         if sig is None:
             # the pick goes too: a network this computer joins later starts
@@ -4013,14 +4272,16 @@ class KillSwitch:
         if err and err != before[1]:
             log(f"network: network.json refused — {err}; "
                 + ("keeping the last good settings" if pol is not None else
-                   "there are no earlier ones to keep, so the kill switch carries "
-                   "on as if there were no file"))
-        if cfg["network_aside"] and cfg["network_aside"] != digest:
+                   "there are no earlier ones to keep, "
+                   + ("so only WireGuard gets out until a good one is here" if self.held
+                      else "and it does not ask for protection, or was set aside")))
+        if (cfg["network_aside"] and cfg["network_aside"] != digest
+                and not (pol is None and err and not self.held)):
             cfg["network_aside"] = ""
             cfg.save()
             log("network: new settings from the network — they apply again")
         self.status.update(self._net_fields())
-        return (self.policy_digest, self.policy_error, self.policy is None) != before
+        return (self.policy_digest, self.policy_error, self.policy is None, self.held) != before
 
     def follow_policy(self):
         """Bring the armed state, the rules and the network's connection in
@@ -4032,10 +4293,12 @@ class KillSwitch:
             # or not exactly as they were left — fail-closed, not fail-open.
             # Disarmed, the status still has to say so at once: it named the
             # network's connection until now (seen on the test box).
-            if self.cfg["armed"]:
+            if self.on():
                 with self._lock:
                     self.apply()
             else:
+                if self._loaded:
+                    self._disarm_now()      # a refused file held it until now
                 self._status_disarmed()
             self.status.update(self._net_fields())
             self._notify()
@@ -4491,7 +4754,7 @@ class KillSwitch:
         the ruleset (`systemctl restart nftables` does) left this computer
         open until the next regular check, up to 15 s. True if it was."""
         text = self._loaded
-        if not self.cfg["armed"] or nft_present(
+        if not self.on() or nft_present(
                 netdev=bool(text) and f"table netdev {NETDEV_TABLE} {{" in text):
             return False
         log("our ruleset was deleted — loading it again")
@@ -4588,7 +4851,12 @@ class KillSwitch:
         self.watch_exit = ("", False, "")
         self._direct_exit = False
         self._v2_active = self._v2_exit = self._v2_states = self._v2_gateway = ""
-        self._v2_tuns = []
+        self._v2_nodes = ""
+        self._v2_tuns, self._v2_tun, self._v2_home = [], "", ("", False)
+        Net.profiles = {}
+        if self._holds():
+            self._apply_held()
+            return
         try:
             mode = self.network_mode()
             # `own` is the kill switch as without a network: the person's own
@@ -4635,6 +4903,46 @@ class KillSwitch:
                 Net.nudge(tun, resolver)
         self._uplink_opened(self._direct_exit
                             or self.status.get("state") in ("trusted-node", "dns-only"))
+
+    def _apply_held(self):
+        """See held_by_network and Firewall.held."""
+        Net.gate_dev, Net.gate_ip, Net.gate_macs = "", "", []
+        marks, tunnels = [], []
+        try:
+            active = {name: dev for name, kind, dev in Net.active_conns() if kind == "wireguard"}
+            for name in Net.wireguards():
+                mark = Net.wg_profile(name)[1]
+                if mark:
+                    marks.append(mark)
+                    dev = active.get(name, "")
+                    if dev and Net.is_tunnel(dev) and Net.iface_up(dev):
+                        tunnels.append(dev)
+        except Exception as e:  # noqa: BLE001 — closed without WireGuard, then
+            log(f"looking for WireGuard connections failed — {type(e).__name__}: {e}")
+        p = locked_settings(self.cfg.settings())
+        ok = self._load(self.fw.held(marks, tunnels, p))
+        if not ok:
+            log("ruleset rejected — falling back to a hard block")
+            tunnels = []
+            self._load_fallback(p)
+        enforcing = nft_present()
+        self._aux("dns", self.dns.clear)
+        self._aux("mgmt", self._del_mgmt_routes)
+        self._cancel_watchdog()
+        live = Net.route_dev()
+        through = live if ok and live in tunnels else ""
+        why = f"the network's file was refused ({self.policy_error}), and there was no good one yet"
+        self.status.update(
+            armed=True, enforcing=enforcing, mode="full", vpn="", node="", conflicts="",
+            state="unprotected" if not enforcing else "protected" if through else "blocking",
+            exit_iface=through, dns_path="tunnel" if through else "blocked",
+            hardening=self.cfg["hardening"],
+            detail=("NOT PROTECTED — firewall failed, check the journal" if not enforcing else
+                    f"only WireGuard gets out: {why}"))
+        self.status.update(self._net_fields())
+        self._log_change(f"applied, network file refused: marks={len(set(marks))} "
+                         f"via={','.join(tunnels) or 'none'} enforcing={enforcing}")
+        self._uplink_opened(False)
 
     def _uplink_opened(self, open_now):
         """Ask NetworkManager to test the Internet again when a network card is
@@ -4796,6 +5104,73 @@ class KillSwitch:
         if ev.complete:
             self._v2_exit = (by_if.get(ev.exit_iface, "") if ev.exit_is_tunnel
                              else (ev.gw_node or {}).get("name", ""))
+        self._v2_tun = ev.exit_iface if ev.complete and ev.exit_is_tunnel else ev.vpn_iface
+        self._v2_home = self.node_now()
+        if self.policy.nodes:
+            node, fresh = self._v2_home
+            if node:
+                ev.via_node = node
+                if ev.complete and ev.exit_is_tunnel:
+                    self._v2_exit = node
+            eps = []
+            for n in self.policy.nodes:
+                host, port, _ = Net._split_hostport(n["endpoint"])
+                eps.append((host, port))
+            marks = {m["vpn"]: Net.wg_profile(m["vpn"])[1] for m in self.policy.masters}
+            ev.node_ways = [(mark, eps) for mark in dict.fromkeys(marks.values()) if mark]
+            bare = [c for c, mark in marks.items() if not mark]
+            self._v2_nodes = (f"{', '.join(bare)} has no WireGuard mark: no way to the nodes"
+                              if bare else "allowed")
+            if bare:
+                log_once("mark:" + " ".join(bare), f"network: {self._v2_nodes}")
+        else:
+            fresh = False
+        ev.lan_allow = [a["address"] for a in self.policy.lan_allow or []
+                        if a["anywhere"] or fresh]
+
+    def node_now(self):
+        """(name of the network's node that is the other end of the tunnel in
+        use, whether that is proven for the LAN we are on now).
+
+        The node's key on the peer with the range is the agent's word. The
+        proof is a handshake, and only one made since this computer last came
+        to a LAN: on leaving, the agent needs some seconds to notice, and the
+        session of before says nothing about the LAN we are on then."""
+        pol, tun = self.policy, getattr(self, "_v2_tun", "")
+        if pol is None or not getattr(pol, "nodes", None) or not tun:
+            return "", False
+        key = Net.wg_carrier(tun)
+        node = next((n for n in pol.nodes if n["key"] == key), None)
+        if node is None or not any(not a["anywhere"] for a in pol.lan_allow or []):
+            return (node or {}).get("name", ""), False
+        dev = Net.route_dev(Net._split_hostport(node["endpoint"])[0])
+        if not Net.is_uplink(dev):
+            return node["name"], False
+        at, now = Net.wg_handshake(tun, key), time.time()
+        # (`wg` says whole seconds)
+        return node["name"], int(self._lan_since(dev)) <= at and now - at <= WG_REJECT_SEC
+
+    def _lan_since(self, dev):
+        """When this computer came to the LAN on this card: when the card got
+        its address in NetworkManager's activation of now. A cable moved
+        within seconds leaves both as they are, but the card lost its link:
+        then from when we saw that. Kept on the disk, so a restart of the
+        daemon is no journey."""
+        here = [Net.nm_invocation(), dev, Net.active_path(dev)]
+        losses, now = Net.link_losses(dev), time.time()
+        was = self.cfg["runtime"]["lan_since"]
+        if not (isinstance(was, list) and len(was) == 3
+                and isinstance(was[2], (int, float)) and was[2] <= now):
+            was = [None, None, now]
+        if was[0] != here:
+            since = Net.address_since(dev)
+            was = [here, losses, min(now, since) if since else now]
+        elif was[1] != losses:
+            was = [here, losses, now]
+        if was != self.cfg["runtime"]["lan_since"]:
+            self.cfg["runtime"]["lan_since"] = was
+            self.cfg.save()
+        return was[2]
 
     def _apply_split(self, p, ev, entry):
         """The person's own VPN with "Only its networks": not a kill switch —
@@ -4957,6 +5332,8 @@ class KillSwitch:
                       "internet open" if ev.dns_link else
                       f"waiting for {pol.vpn} — {pol.network} unreachable, lookups "
                       "blocked, internet open")
+            if ev.via_node:
+                detail += f" — at home through {ev.via_node}"
             if ev.dns_link and ev.dns_detour:
                 detail += self._silent_note(pol, ev)
             detail += self._shared_note(pol.mesh)
@@ -4971,6 +5348,9 @@ class KillSwitch:
                          f"dns={ev.dns_path} enforcing={enforcing}")
 
     def _apply_full(self, p, ev, pol=None):
+        if ev.lan_allow:
+            # what the network lets this computer reach beside the VPN
+            p = dict(p, bypass_subnets=" ".join([str(p["bypass_subnets"])] + ev.lan_allow).strip())
         doh = self.resolver.doh_ips()
         gate = self.fw._gate(ev)
         ok = self._load(self.fw.full(ev, p, doh), gate[0] if gate else "")
@@ -5050,6 +5430,8 @@ class KillSwitch:
         else:
             state = "protected"
             detail = f"protected via {ev.exit_iface}"
+            if ev.via_node:
+                detail += f", at home through {ev.via_node}"
             if ev.exit_silent:
                 who = (pol.vpn if pol is not None else p["vpn"]) or ev.exit_iface
                 detail += (f" — but {who} has no WireGuard session (its server is not "
@@ -5109,6 +5491,18 @@ class KillSwitch:
             log(line)
 
     # ---- public ops ----
+    def let_go(self, method):
+        """On or off while a refused file holds this computer. A file that
+        says `locked`, or does not say, leaves that to the network (and to
+        root's --panic); else it is the person's."""
+        if self.held["locked"]:
+            raise ValueError("the network's file was refused, and it may manage this computer: "
+                             "only WireGuard gets out until a good one is here (root: "
+                             "kiwi-killswitch panic)")
+        if method == "Disarm":
+            self.cfg["network_aside"] = self.held["sum"]
+            self.held = None
+
     def arm(self, vpn=None):
         if vpn:
             # picking a connection from the Quick Settings menu both selects
@@ -5162,7 +5556,7 @@ class KillSwitch:
     def sync(self):
         """Re-evaluate. Tells the front-ends only if the answer changed — they
         each re-read everything on a signal, and most syncs change nothing."""
-        if self.cfg["armed"]:
+        if self.on():
             before = dict(self.status)
             with self._lock:
                 self.apply()
@@ -5170,7 +5564,7 @@ class KillSwitch:
                 self._notify()
 
     def restore(self):
-        if self.cfg["armed"]:
+        if self.on():
             with self._lock:
                 self.apply()
             log("restored armed state at startup")
@@ -5388,7 +5782,7 @@ class Service:
             if self.cfg["armed"] != want:
                 self.cfg["armed"] = want
                 self.cfg.save()
-        if not self.cfg["armed"]:
+        if not self.ks.on():
             self.ks.cleanup_orphans()
         if self.ks.policy is not None:
             self.ks.follow_policy()
@@ -5440,8 +5834,7 @@ class Service:
     def _on_event(self):
         self._fp = Net.fingerprint()          # we are acting on this state now
         self._last_sync = time.monotonic()
-        if self.cfg["armed"]:
-            self.ks.sync()
+        self.ks.sync()
 
     def _reconcile(self):
         """Belt and braces: re-assert a vanished ruleset, and catch network
@@ -5457,7 +5850,7 @@ class Service:
         try:
             # armed or not: a network can arm this computer, or lock it
             self._check_policy()
-            if not self.cfg["armed"]:
+            if not self.ks.on():
                 self._fp = ""             # no baseline while disarmed
                 return True
             # INVARIANT 7. The table can vanish under us at any moment — a stray
@@ -5511,6 +5904,9 @@ class Service:
             if now:
                 Net.nudge(tun, resolver)
         # a version 2 network's masters, for the status the network's agent reads
+        if self.ks.node_now() != getattr(self.ks, "_v2_home", ("", False)):
+            log("reconcile: the other end of the tunnel changed — re-syncing")
+            return True
         was = getattr(self.ks, "_v2_states", "")
         if was and self.ks.v2_states() != was:
             log("reconcile: a master's WireGuard session changed — re-syncing")
@@ -5572,6 +5968,8 @@ class Service:
 
     def _dispatch(self, method, params):
         cfg = self.cfg
+        if self.ks.held and method in ("Arm", "Disarm"):
+            self.ks.let_go(method)
         if method == "Arm":
             vpn = clean_setting("vpn", params.unpack()[0])
             if self.ks.policy is not None:
@@ -5709,9 +6107,10 @@ def blocks_at_start(cfg):
     A network's file may have changed while nothing was running. Either side
     asking for protection is enough; neither can lift it. Raises when the
     policy cannot be read: what that means is the caller's decision."""
-    pol, _err, digest = read_network(cfg)
+    pol, err, digest = read_network(cfg)
     return bool(cfg["armed"]) or network_mode_of(
-        pol, cfg["network_mode"], cfg["network_aside"], digest) not in ("", "off")
+        pol, cfg["network_mode"], cfg["network_aside"], digest) not in ("", "off") or bool(
+        pol is None and err and held_by_network(cfg))
 
 
 def restore_only():
@@ -5739,8 +6138,9 @@ def restore_only():
     fw = Firewall(cfg)
     p = cfg.settings()
     try:
-        pol, _err, digest = read_network(cfg)
-        if pol is not None and pol.locked and cfg["network_aside"] != digest:
+        pol, err, digest = read_network(cfg)
+        if (pol is not None and pol.locked and cfg["network_aside"] != digest) \
+                or (pol is None and err and not cfg["armed"]):
             p = locked_settings(p)
     except Exception as e:  # noqa: BLE001
         log(f"boot: network policy unreadable ({e}) — keeping no management networks open")
@@ -5791,10 +6191,13 @@ def panic():
     except Exception as e:  # noqa: BLE001 — never let cleanup stop the teardown
         log(f"panic: cleanup error (continuing): {e}")
     try:
-        pol, _err, digest = read_network(cfg)
+        pol, err, digest = read_network(cfg)
         if pol is not None and digest:
             cfg["network_aside"] = digest
             log(f"PANIC: {pol.network}'s settings are set aside until it sends new ones")
+        elif pol is None and err:
+            cfg["network_aside"] = (held_by_network(cfg) or {}).get("sum", cfg["network_aside"])
+            log("PANIC: the network's refused file is set aside until it sends another one")
     except Exception as e:  # noqa: BLE001
         log(f"panic: network policy unreadable (continuing): {e}")
     cfg["armed"] = False

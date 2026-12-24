@@ -55,8 +55,10 @@ computer, a file that cannot be used, and a file that goes away
 | `masters` | 1 to 8 masters. Each has a `name`, its connection `vpn` (WireGuard), its VPN ranges `mesh` (at least one), its resolvers `dns`, which must lie in its own ranges, and its DNS `domains`. No two masters may share a name, a connection, a range or a domain. |
 | `choice` | Optional; only with `locked` set to `true`. `true` lets the person switch between `full` and `network`; `modes` may then not contain `off` ([Leaving the choice to the person](network.md#leaving-the-choice-to-the-person)). |
 | `auto_connect` | Optional. `true` or `false`: whether Auto-connect is on when the person picked nothing ([Auto-connect](#auto-connect)). Write it only if the agent follows the person's pick. Versions before 0.6.0 ignore it. |
+| `nodes` | Optional. The network's machines that may be the other end of a master's connection on their own LAN: up to 256, each with its `name`, its WireGuard public `key` and its `endpoint` (`address:port`, a private address) ([At home through a node](#at-home-through-a-node)). Versions before 0.7.0 ignore it. |
+| `lan_allow` | Optional. Devices the computer may reach beside the VPN in `full`, such as a printer: up to 64, each with a `name` and its `address` (a private address or network, not one of the network's own). An entry counts only at home, that is while one of the `nodes` is the other end of the VPN; with `"anywhere": true` it counts everywhere. Versions before 0.7.0 ignore it. |
 | `prefer` | The master whose resolvers get every name while no master is the default route: on a gateway's LAN, and in `network` mode. Optional; the first master when it is left out. |
-| `gateways` | As in version 1, plus an optional `check`: up to 4 `address:port` (TCP) where the agent checks that this LAN is the network's own. |
+| `gateways` | Optional; without it as with an empty list (versions before 0.7.0 need it). As in version 1, plus an optional `check`: up to 4 `address:port` (TCP) where the agent checks that this LAN is the network's own. |
 | `verified` | Optional. The agent's record that it checked a gateway: the gateway's `name`, the network card (`device`), that card's NetworkManager activation (`nmcli -g GENERAL.CON-PATH device show <device>`) and NetworkManager's current run (`nm_invocation`: `systemctl show -p InvocationID --value NetworkManager.service`). All four are required. A fifth, `link_losses`, is optional: how often that card had lost its link when the check began ([Recognising home](#recognising-home)). |
 
 A master's server addresses are read from its connection, as in version 1.
@@ -65,6 +67,35 @@ A file can hold up to 8 masters with 64 ranges, 8 resolvers and 32 domains
 each, and 256 gateways with 16 MAC addresses and 4 `check` addresses each. It
 can be up to 256 KiB. A file over one of these limits is refused as a whole.
 Versions before 0.4.5 accept 32 gateways, 32 ranges and 64 KiB.
+
+### At home through a node
+
+The VPN connection stays up all the time, and its address stays the same. On a
+LAN with one of the network's machines, the agent makes that machine the other
+end of the connection: it adds it as a WireGuard peer and moves the VPN's
+range, and with everything through the VPN also the Internet, from the
+master's peer to it. On leaving, it moves them back.
+
+No LAN has to be trusted for this, so such a file lists no `gateways`. In
+`full` the kill switch lets exactly this out:
+
+- **WireGuard's own packets to the `nodes`**, on any LAN, because the agent
+  finds out by the handshake whether it is at home: only the node's key can
+  answer it. The kill switch knows these packets by the mark of the master's
+  connection (`wireguard.fwmark`), which the kernel puts on them. Only root can
+  put it on anything else, so no other program gets to a node's address and
+  port.
+- **The masters' servers**, known by the keys in the saved connection. They
+  stay allowed while their peers carry nothing, or the way back would be shut.
+
+Everything else on the LAN is closed, at home too, except what `lan_allow` or
+the person's own settings open. An entry of `lan_allow` counts from the node's
+first handshake on that LAN. When the computer leaves, the entry is closed at
+once, also while the agent still takes the node for the other end: on another
+LAN the same address is another device.
+
+The status names the node in `network_exit`, and in its text ("at home through
+…"). `network_nodes` says `allowed`, or which connection has no mark.
 
 ### Other peers in a master's connection
 
@@ -81,11 +112,14 @@ it. The kill switch does not take such a peer for the master:
 - Its handshakes do not count for the master's session. The status says when
   the master does not answer, also while such a machine does.
 
+This is for a file without `nodes`. With them, WireGuard may go to each node
+as described above.
+
 ## Which master carries traffic
 
 The master whose connection the kernel's default route uses. The status
-names it: `network_exit` is the master's name (or a gateway's name on its
-LAN), and `network_vpn` is its connection. `network_masters` lists all of
+names it: `network_exit` is the master's name (or on a LAN of the network the
+name of its node or gateway), and `network_vpn` is its connection. `network_masters` lists all of
 them. For the agent there are two more fields:
 
 - `network_master_states`: JSON, one entry per master with its `name`,
@@ -193,6 +227,8 @@ computer leaves the network. A change sends the D-Bus signal `Changed`.
 
 - Make one WireGuard connection per master, each with its own listen port or
   none: two connections with the same port cannot be up at once.
+- With `nodes` in the file, give every master's connection a mark
+  (`wireguard.fwmark`), in every mode. Without one, no node is reached.
 - Give the masters' peers persistent keepalive, so that the status can say
   when the master in use has no WireGuard session.
 - Write the file whole, by renaming a new file over it, owned by root, mode

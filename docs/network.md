@@ -250,8 +250,28 @@ than 256 KiB, is a symbolic link, or can be written by a user other than root.
 When a file is refused, the last good policy stays in force: the kill switch
 never opens up because of a bad file. The reason is in the journal
 (`journalctl -u kiwi-killswitchd`), in `network_error` in
-`kiwi-killswitch status`, and in a banner in the app. If there never was a good
-file, the kill switch behaves as if there were no file.
+`kiwi-killswitch status`, and in a banner in the app.
+
+If there never was a good file, on a new computer for example, the kill switch
+closes the computer, from the start of the boot on. Only this gets out:
+
+- WireGuard's own packets, known by the mark (`wireguard.fwmark`) of the
+  WireGuard connections NetworkManager has, and everything that goes into those
+  connections. So the VPN comes up, and the network can send a good file
+  through it. It is used at once, without a restart.
+- DHCP, and what IPv6 needs to find its neighbours and routers.
+
+No address in the refused file is used for this. The file's `default` decides
+only one thing: when it can be read and says `off`, the kill switch stays off.
+On a computer whose file says `"locked": false`, you can turn the kill switch
+off as usual. Otherwise only root can, with `kiwi-killswitch panic`, until the
+network sends another file. If you already protect a connection of your own,
+its rules stay in force instead.
+
+`kiwi-killswitch status` ends with exit code 3 while the network's file is
+refused. `network_refused` says what that means at the moment: `closed` when
+nothing gets out beside the VPN or a trusted gateway, `open` when it does
+because the mode is `off` or `network`. Without a refused file it is empty.
 
 ## When the file goes away
 

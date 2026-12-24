@@ -180,7 +180,8 @@ sys_install() {
     # moments, and only the second one means the daemon is usable.
     local ready=0
     for _ in $(seq 40); do
-        if "$CLI" status >/dev/null 2>&1; then ready=1; break; fi
+        # (3: it answers, and refuses the network's file)
+        if "$CLI" status >/dev/null 2>&1 || [[ $? == 3 ]]; then ready=1; break; fi
         sleep 0.25
     done
     if (( ! ready )); then
