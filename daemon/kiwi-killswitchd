@@ -121,6 +121,7 @@ DEFAULTS = {
     "split": {},
     # --- a Kiwi network (only used while NETWORK_JSON exists) ---
     "network_mode": "",             # the person's pick among the file's modes; "" = its default
+    "network_auto": "",             # the person's pick for Auto-connect: on, off; "" = the network's
     "network": {},                  # the last good policy: {policy, sha256}
     "network_aside": "",            # sha256 of a policy `--panic` set aside
     # What we have changed on the running system and still owe a cleanup for.
@@ -167,7 +168,7 @@ NET_FIELDS = ("version", "network", "vpn", "modes", "default", "locked",
 # and domains, up at once. The agent that writes the file owns those
 # connections; the kill switch only reads them (docs/network.md, "Version 2").
 NET2_FIELDS = ("version", "network", "modes", "default", "locked", "gateways", "masters")
-NET2_OPTIONAL = ("prefer", "verified", "choice")
+NET2_OPTIONAL = ("prefer", "verified", "choice", "auto_connect")
 # NetworkManager's active connection on a device: a new one on every activation
 # — but numbered from 1 again whenever NetworkManager starts, so it is only
 # unique together with systemd's ID for NetworkManager's run (_INVOCATION_RE)
@@ -192,7 +193,7 @@ LOCK_DECIDES = ("bypass_subnets", "allow_lan", "developer_mode",
 EVERYONE_READS = ("version", "armed", "enforcing", "state", "detail", "mode", "vpn", "exit_iface",
                   "dns_path", "hardening", "conflicts", "network", "network_mode", "network_modes",
                   "network_default", "network_vpn", "network_locked", "network_choice",
-                  "network_aside")
+                  "network_aside", "network_auto_connect", "network_auto_default")
 # Seconds between two switches by ChooseMode. Every switch reloads the rules
 # on the main loop, and any program on the computer can ask for one.
 CHOOSE_SEC = 2
@@ -259,6 +260,8 @@ INTROSPECTION = f"""
     <method name="ListSplit"><arg type="aa{{ss}}" name="split" direction="out"/></method>
     <method name="GetNetworkStatus"><arg type="a{{sv}}" name="status" direction="out"/></method>
     <method name="ChooseMode"><arg type="s" name="mode" direction="in"/></method>
+    <method name="SetAutoConnect"><arg type="b" name="on" direction="in"/></method>
+    <method name="ChooseAutoConnect"><arg type="b" name="on" direction="in"/></method>
     <signal name="Changed"/>
   </interface>
 </node>
@@ -649,6 +652,9 @@ class NetworkPolicy:
     MAX_MASTERS, MAX_CHECKS = 8, 4
     # version 2, on a locked computer: the person may pick among `modes`
     choice = None
+    # version 2: whether Auto-connect is on when the person picked nothing;
+    # None when the network's agent does not offer it
+    auto_connect = None
 
     def __init__(self, **fields):
         self.__dict__.update(fields)
@@ -831,6 +837,9 @@ class NetworkPolicy:
             raise ValueError("choice: only a locked computer's file may say it")
         if choice and "off" in modes:
             raise ValueError("choice: only between full and network, so off may not be in modes")
+        auto = d.get("auto_connect")
+        if auto is not None and type(auto) is not bool:
+            raise ValueError(f"auto_connect: true or false, not {_show(auto)}")
         gateways = cls._gateways(d, checks=True)
         if len({g["name"] for g in gateways}) != len(gateways):
             raise ValueError("gateways: a name is listed twice")
@@ -905,7 +914,7 @@ class NetworkPolicy:
         pm = next(m for m in masters if m["name"] == prefer)
         return cls(version=2, network=name, modes=modes, default=default, locked=locked,
                    gateways=gateways, masters=masters, prefer=prefer, verified=verified,
-                   choice=choice,
+                   choice=choice, auto_connect=auto,
                    # what a version 1 file says in one place, for the status and
                    # for every reader of the policy as a whole; KillSwitch._v2_view
                    # narrows vpn, dns and domains to the master in use
@@ -1254,9 +1263,11 @@ class Config:
                 self.data[k] = {}
         self.data["split"] = {str(n): e for n, e in self.data["split"].items()
                               if isinstance(e, dict)}
-        for k in ("network_mode", "network_aside"):
+        for k in ("network_mode", "network_auto", "network_aside"):
             if not isinstance(self.data.get(k), str):
                 self.data[k] = ""
+        if self.data["network_auto"] not in ("", "on", "off"):
+            self.data["network_auto"] = ""
         rt = self.data.get("runtime")
         if not isinstance(rt, dict):
             rt = self.data["runtime"] = {}
@@ -3753,6 +3764,7 @@ class KillSwitch:
         f = {"network": "", "network_mode": "", "network_modes": "", "network_vpn": "",
              "network_default": "", "network_locked": False, "network_choice": False,
              "network_aside": False,
+             "network_auto_connect": "", "network_auto_default": "",
              "network_error": self.policy_error, "network_gateways": "",
              "network_dns": "", "network_mesh": "", "network_domains": "",
              "network_version": 0, "network_masters": "", "network_exit": "",
@@ -3778,6 +3790,11 @@ class KillSwitch:
                          network_master_states=getattr(self, "_v2_states", ""),
                          # "trusted", or why no gateway is trusted now
                          network_gateway=getattr(self, "_v2_gateway", ""))
+                if self._auto_offered():
+                    # for the network's agent, which does it: the person's
+                    # pick ("" while there is none), and what counts without
+                    f.update(network_auto_connect=self.cfg["network_auto"],
+                             network_auto_default="on" if pol.auto_connect else "off")
         # "Only its networks" for the person's own connection: whether it is
         # set for it, and what is routed and asked through it right now
         entry = self.cfg["split"].get(str(self.cfg["vpn"]), {})
@@ -3838,8 +3855,9 @@ class KillSwitch:
         if sig is None:
             # the pick goes too: a network this computer joins later starts
             # at its own default, not at a mode picked for one that let go
-            if cfg["network"] or cfg["network_aside"] or cfg["network_mode"]:
+            if cfg["network"] or cfg["network_aside"] or cfg["network_mode"] or cfg["network_auto"]:
                 cfg["network"], cfg["network_aside"], cfg["network_mode"] = {}, "", ""
+                cfg["network_auto"] = ""
                 cfg.save()
                 log("network: network.json is gone — this computer is no longer "
                     "on a Kiwi network; its own settings apply again")
@@ -3936,6 +3954,48 @@ class KillSwitch:
         self.cfg.save()
         self.follow_policy()
 
+    def _auto_offered(self):
+        """Whether the person may pick Auto-connect: the network's file names
+        it (its agent does it, so an agent that cannot does not), and this
+        computer is theirs, or the network leaves them the tunnel."""
+        pol = self.policy
+        return bool(pol is not None and pol.version == 2 and pol.auto_connect is not None
+                    and (pol.choice or not pol.locked))
+
+    def set_auto_connect(self, on, anyone=False):
+        """Auto-connect: on a checked LAN the network's gateway carries the
+        Internet, everywhere else the VPN does. The network's agent moves the
+        connections; we keep the person's pick and say it in the status. No
+        rule changes here: what may leave is the same with it on and off.
+        `anyone`: asked by somebody without admin rights (ChooseAutoConnect)."""
+        pol = self.policy
+        if anyone and (pol is None or not pol.locked):
+            raise ValueError("only administrators can change the kill switch on this computer")
+        if pol is None:
+            raise ValueError("this computer is not on a Kiwi network")
+        if not self._auto_offered():
+            raise ValueError(f"Auto-connect is set by your network {pol.network}" if pol.locked
+                             else f"{pol.network} does not offer Auto-connect on this computer")
+        if anyone and self.aside():
+            raise ValueError("an administrator has turned the kill switch off on this computer")
+        pick = "on" if on else "off"
+        if pick == self.cfg["network_auto"]:
+            return
+        if anyone:
+            self._not_too_fast()
+        with self.cfg.change("Auto-connect"):
+            self.cfg["network_auto"] = pick
+            self.cfg.save()
+        log(f"network: Auto-connect {pick}, picked on this computer")
+        self.status.update(self._net_fields())
+        self._notify()
+
+    def _not_too_fast(self):
+        now = time.monotonic()
+        if now - self._chosen_at < CHOOSE_SEC:
+            raise ValueError("it was switched a moment ago, try again")
+        self._chosen_at = now
+
     def choose_mode(self, mode):
         """The same pick, by anyone on the computer (ChooseMode): only what the
         network's file leaves to the person, never what an admin decided."""
@@ -3949,10 +4009,7 @@ class KillSwitch:
             raise ValueError(why)
         if mode == self.network_mode():
             return
-        now = time.monotonic()
-        if now - self._chosen_at < CHOOSE_SEC:
-            raise ValueError("it was switched a moment ago, try again")
-        self._chosen_at = now
+        self._not_too_fast()
         log(f"network: {mode} chosen on this computer")
         self.request_mode(mode)
 
@@ -5401,6 +5458,9 @@ class Service:
             return None
         if method == "ChooseMode":
             self.ks.choose_mode(str(params.unpack()[0]).strip())
+            return None
+        if method in ("SetAutoConnect", "ChooseAutoConnect"):
+            self.ks.set_auto_connect(bool(params.unpack()[0]), method == "ChooseAutoConnect")
             return None
         if method == "GetNetworkStatus":
             pol = self.ks.policy

@@ -2211,6 +2211,95 @@ def t_netchoice():
               and "only administrators" in raised(svc._dispatch, "GetNetworkStatus", None))
 
 
+def t_netauto():
+    """Auto-connect: the network's agent does it, the kill switch keeps the
+    person's pick and says it in the status (docs/network-masters.md)."""
+    net_world()
+    v2_world()
+    P, V = ksd.NetworkPolicy, ksd.GLib.Variant
+    check("auto_connect: read, true and false, and kept in the copy of the last good file", all(
+          P.from_dict(P.from_dict(dict(POLICY2, auto_connect=x)).to_dict()).auto_connect is x for x in (True, False))
+          and P.from_dict(POLICY2).auto_connect is None and "auto_connect" not in P.from_dict(POLICY2).to_dict())
+    for x in ("yes", 1, 0, "true", [], {}):
+        check(f"auto_connect: {x!r} refuses the file",
+              raised(P.from_dict, dict(POLICY2, auto_connect=x)).startswith("auto_connect: true or false"))
+
+    def field(k="network_auto_connect"):
+        return ks.status[k], svc._as_variant(svc._status()).unpack()[0][k]
+
+    def says(pick, default):
+        return field() == (pick, pick) and field("network_auto_default") == (default, default)
+
+    def pick(on, who="Set"):
+        ks._chosen_at = -ksd.CHOOSE_SEC
+        return raised(svc._dispatch, f"{who}AutoConnect", V("(b)", (on,)))
+
+    def send(d):
+        net_file(d=d)
+        ks.load_policy()
+        ks.follow_policy()
+
+    cfg, ks = on_network(d=POLICY2)
+    svc = ksd.Service.__new__(ksd.Service)
+    svc.cfg, svc.ks, svc.conn = cfg, ks, None
+    check("a file without it (an agent that does not follow a pick): not offered, not taken",
+          says("", "") and "does not offer" in pick(False) and cfg["network_auto"] == "", pick(False))
+
+    theirs = dict(POLICY2, auto_connect=True)
+    send(theirs)
+    check("a person's own computer: offered, what the network set, no pick yet", says("", "on"), str(field()))
+    rules, told, n = chain("output"), ks.notified, len(FAKE["calls"])
+    check("off: kept, and said for the agent", not pick(False) and says("off", "on")
+          and ksd.Config()["network_auto"] == "off", str(field()))
+    check("...with a signal, so that the agent looks at once", ks.notified == told + 1)
+    check("...no rule, resolver or connection is touched", chain("output") == rules
+          and not [c for c in FAKE["calls"][n:] if c[0] in ("nmcli", "resolvectl") and
+                   ("modify" in c or "up" in c or "down" in c or "dns" in c or "domain" in c)], str(FAKE["calls"][n:]))
+    check("...the same pick again is nothing new", not pick(False) and ks.notified == told + 1)
+    check("...someone without admin rights may not, on a computer that is not managed",
+          "only administrators" in pick(True, "Choose") and says("off", "on"))
+    send(dict(theirs, auto_connect=False, prefer="b"))
+    check("the network's own setting changes: the pick stands", says("off", "off") and not pick(True) and says("on", "off"))
+    pick(False)
+    ks2 = ksd.KillSwitch(ksd.Config(), None)
+    ks2.load_policy()
+    check("...also after a restart", ks2.status["network_auto_connect"] == "off", str(ks2.status))
+
+    managed = dict(POLICY2, auto_connect=True, locked=True, modes=["full"])
+    send(managed)
+    check("a managed computer: the network decides. No pick is said, whatever was picked before",
+          says("", ""), f"{field()} {field('network_auto_default')}")
+    check("...and none is taken, from an admin either", all(
+          "set by your network home2" in pick(x, who) for x in (True, False) for who in ("Set", "Choose"))
+          and cfg["network_auto"] == "off", pick(True))
+    leaves = dict(managed, choice=True, modes=["full", "network"])
+    send(leaves)
+    check("...where the network leaves the tunnel to its person: offered, and the pick is back", says("off", "on"))
+    now = svc._dispatch("GetNetworkStatus", None).unpack()[0]
+    check("...anyone on it may read it", now["network_auto_connect"] == "off" and now["network_auto_default"] == "on", str(now))
+    check("...and pick", not pick(True, "Choose") and says("on", "on"))
+    check("...not again within two seconds", "a moment ago" in raised(
+          svc._dispatch, "ChooseAutoConnect", V("(b)", (False,))) and says("on", "on"))
+    cfg["network_aside"] = ks.policy_digest
+    check("...nor after an administrator's panic", "turned the kill switch off" in pick(False, "Choose"))
+    cfg["network_aside"] = ""
+
+    real = cfg.save
+    cfg.save = lambda: setattr(cfg, "last_save", False) or setattr(cfg, "unsaved", "settings could not be saved (disk full)")
+    check("a pick that cannot be saved is refused and undone", "nothing was changed" in pick(False)
+          and cfg["network_auto"] == "on" and says("on", "on"), str(cfg["network_auto"]))
+    cfg.save, cfg.unsaved = real, ""
+    net_gone()
+    ks.load_policy()
+    check("the network goes: the pick goes with it", cfg["network_auto"] == "" and says("", "")
+          and "not on a Kiwi network" in pick(True))
+    with open(ksd.CONFIG_JSON) as fh:
+        d = json.load(fh)
+    with open(ksd.CONFIG_JSON, "w") as fh:
+        json.dump(dict(d, network_auto="maybe"), fh)
+    check("a hand-edited value that is neither on nor off counts as no pick", ksd.Config()["network_auto"] == "")
+
+
 def t_rights():
     """The shipped bus policy on a real bus, seen by a person who is neither
     root nor in the admin group: what gets through, and what the command, the
@@ -2223,8 +2312,9 @@ def t_rights():
         shipped = fh.read()
     root = ET.fromstring(shipped)
     everyone = [r for p in root.iter("policy") if p.get("context") == "default" for r in p]
-    check("the policy lets everyone make two calls, by name, and nothing else",
-          sorted(r.get("send_member") or "ANY" for r in everyone) == ["ChooseMode", "GetNetworkStatus"]
+    check("the policy lets everyone make three calls, by name, and nothing else",
+          sorted(r.get("send_member") or "ANY" for r in everyone)
+          == ["ChooseAutoConnect", "ChooseMode", "GetNetworkStatus"]
           and all(r.tag == "allow" and r.get("send_interface") == ksd.BUS_NAME
                   and r.get("send_type") == "method_call" for r in everyone),
           str([r.attrib for r in everyone]))
@@ -2281,11 +2371,11 @@ def t_rights():
         out = until(lambda o: "'network': <'home2'>" in o)
         check("a person without admin rights reads the network's status", "'network_choice': <true>" in out, out)
         methods = {m.name: m for m in ksd.Gio.DBusNodeInfo.new_for_xml(ksd.INTROSPECTION).interfaces[0].methods}
-        sample = {"s": "''", "a{ss}": "{'name': 'x', 'vpn': 'x'}"}
+        sample = {"b": "true", "s": "''", "a{ss}": "{'name': 'x', 'vpn': 'x'}"}
         through = [n for n, m in methods.items()
                    if "AccessDenied" not in call(n, *[sample[a.signature] for a in m.in_args])]
-        check(f"...of all {len(methods)} methods only those two get through",
-              sorted(through) == ["ChooseMode", "GetNetworkStatus"], str(through))
+        check(f"...of all {len(methods)} methods only those three get through",
+              sorted(through) == ["ChooseAutoConnect", "ChooseMode", "GetNetworkStatus"], str(through))
         rc, out, err = cli("status")
         check("CLI status works, with less in it", rc == 0 and "network_mode = full" in out
               and "network_dns" not in out and "network_gateways" not in out, out + err)
@@ -4736,7 +4826,7 @@ GROUPS = {"validate": t_validate, "limits": t_limits, "rulesets": t_rulesets, "f
           "netfile": t_netfile, "netabsent": t_netabsent, "netfull": t_netfull,
           "nexthop": t_nexthop, "gatecut": t_gatecut, "wayin": t_wayin, "lanrange": t_lanrange, "netgateway": t_netgateway, "netv2": t_netv2, "netv2dns": t_netv2dns,
           "netnetwork": t_netnetwork, "netoff": t_netoff, "netbad": t_netbad, "netlocked": t_netlocked,
-          "netchoice": t_netchoice, "rights": t_rights, "forall": t_forall,
+          "netchoice": t_netchoice, "netauto": t_netauto, "rights": t_rights, "forall": t_forall,
           "netown": t_netown, "netsettings": t_netsettings, "ownsplit": t_ownsplit,
           "netfallback": t_netfallback, "netdbus": t_netdbus, "ext": t_ext}
 

@@ -178,13 +178,15 @@ not through a pkexec rule or sudoers. The group is `wheel`, or `sudo` on
 Debian and Ubuntu, filled in when you install. The daemon offers a fixed set
 of checked methods, never "run this as root". Do not loosen the policy.
 
-Everyone else can call exactly two methods. `GetNetworkStatus` tells whether
+Everyone else can call exactly three methods. `GetNetworkStatus` tells whether
 and how the computer is protected, without the network's gateways, resolvers
 and address ranges. `ChooseMode` switches between a Kiwi network's modes `full`
-and `network`. The daemon answers both only on a computer that its network
-locks, and `ChooseMode` only when the network's file leaves the choice to the
-person ([Without admin rights](network.md#without-admin-rights)). Neither can
-turn the kill switch off or change a setting. Where the choice is allowed, any
+and `network`, and `ChooseAutoConnect` turns
+[Auto-connect](network.md#auto-connect) on and off. The daemon answers them
+only on a computer that its network locks, and the last two only when the
+network's file leaves the choice to the person
+([Without admin rights](network.md#without-admin-rights)). None can turn the
+kill switch off or change a setting. Where the choice is allowed, any
 program on that computer can make it too: leave `choice` out when everything
 must go through the network.
 

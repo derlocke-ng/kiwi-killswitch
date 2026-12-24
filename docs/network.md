@@ -113,6 +113,21 @@ kiwi-killswitch mode off        # off
 kiwi-killswitch status          # everything, the network's policy included
 ```
 
+### Auto-connect
+
+When the network offers it, the menu in Quick Settings has a second switch,
+"Auto-connect". With it on, everything goes through the network's local
+gateway where there is one, and you reach the LAN there. Everywhere else
+everything goes through the VPN. The change happens by itself when you come
+or leave. With it off, everything goes through the VPN on that LAN too.
+
+The network's agent moves the connections. The kill switch keeps your choice,
+and it lets traffic out on a LAN only when it trusts the gateway there. On a
+computer that the network locks, the switch is there only if the network
+[leaves the choice to you](#leaving-the-choice-to-the-person).
+
+### Your own settings
+
 Your own settings (`vpn`, `mode`, `trusted_node`, `auto_node`, `dns_mode`,
 `dns_custom`, `dns_dot`, `dns_search` and the rest) are changed with
 `kiwi-killswitch set` and `apply`, or in the app, as always. They are used in

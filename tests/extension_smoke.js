@@ -113,12 +113,42 @@ async function limited() {
         toggle.checked && Stubs.notifications.some(n => n.includes('Only an administrator')),
         JSON.stringify(Stubs.notifications));
 
+    // Auto-connect: only where the network's file names it
+    const auto = () => items().find(i => i.label === 'Auto-connect');
+    check('no Auto-connect while the network does not offer it', !auto());
+    rewritePolicy(p => {
+        p.auto_connect = true;
+    });
+    await until(() => auto());
+    check('the network offers it: a second switch, on as the network set it',
+        auto()?.state === true && auto().sensitive && labels() === JSON.stringify(['home2 (Kiwi network)',
+            'Only the network', 'Auto-connect', 'The rest is set by your network']), labels());
+    check('...with a line that says what it does',
+        Stubs.markups.at(-1)?.startsWith('Auto-connect\n') && Stubs.markups.at(-1).includes('else VPN'),
+        JSON.stringify(Stubs.markups));
+    await sleep(2100);
+    auto().toggle();
+    await until(() => idle() && auto()?.state === false);
+    await sleep(600);
+    check('...off, by a person without admin rights: it stays off, nothing else changes',
+        auto()?.state === false && only().state === false && toggle.checked
+        && !Stubs.notifications.some(n => n.includes('AccessDenied') || n.includes('only administrators')),
+        JSON.stringify(Stubs.notifications));
+    rewritePolicy(p => {
+        p.default = 'network';
+    });
+    await sleep(1500);
+    check('...also when the network sends another file', auto()?.state === false, labels());
+    rewritePolicy(p => {
+        p.default = 'full';
+    });
+
     rewritePolicy(p => {
         p.choice = false;
     });
     await until(() => only() && !only().sensitive);
     check('the network takes the choice back: shown, fixed, set by your network',
-        !only().sensitive && labels().includes('"Set by your network"'), labels());
+        !only().sensitive && labels().includes('"Set by your network"') && !auto(), labels());
 
     GLib.unlink(policyPath);
     await until(() => toggle.subtitle === 'For administrators only');
