@@ -4255,8 +4255,10 @@ def t_autoown():
         sh("ip", "link", "add", "own-wg", "type", "wireguard")
         sh("ip", "addr", "add", "10.77.0.2/24", "dev", "own-wg")
         sh("ip", "link", "set", "own-wg", "up")
-        for half in ("0.0.0.0/1", "128.0.0.0/1"):
-            sh("ip", "route", "add", half, "dev", "own-wg")
+        # (narrower than what another network can hand out below: NetworkManager
+        # puts a full tunnel's routes before everything else too)
+        for quarter in ("0.0.0.0/2", "64.0.0.0/2", "128.0.0.0/2", "192.0.0.0/2"):
+            sh("ip", "route", "add", quarter, "dev", "own-wg")
         for gw, dev in (("10.9.0.2", "lan0"), ("10.8.7.2", "lan1")):
             sh("ip", "route", "add", "198.51.100.7/32", "via", gw, "dev", dev)
         FAKE["active"] = ["own-wg:wireguard:own-wg"]
@@ -4333,6 +4335,17 @@ def t_autoown():
         check("...not even what the kernel would send there", probe(mobile, [("internet", v4, inet)], secs=2.2, port=5998) == set())
         sh("ip", "route", "del", "203.0.113.9/32")
 
+        # the second network hands out the Internet in two halves
+        for half in ("0.0.0.0/1", "128.0.0.0/1"):
+            sh("ip", "route", "add", half, "via", "10.8.7.2", "dev", "lan1")
+        check("another network pulls the Internet to itself, beside the node: closed, said why, no VPN on and off",
+              look() == [] and look() == [] and ks.status["state"] == "blocking"
+              and "through another uplink" in ks.status["detail"], str(ks.status))
+        check("...and nothing goes there", out((mobile, "10.8.7.2")) == set())
+        for half in ("0.0.0.0/1", "128.0.0.0/1"):
+            sh("ip", "route", "del", half, "via", "10.8.7.2", "dev", "lan1")
+        check("...that network is gone: the node again", look() == [] and ks.status["state"] == "trusted-node")
+
         # the other card becomes the one in use, still in reach of home
         card("lan1", 2, 100)
         check("another card becomes the one in use: the VPN comes on, though home is in reach", look() == ["up"])
@@ -4350,7 +4363,16 @@ def t_autoown():
         off_()
         check("...protected by the node", look() == [] and ks.status["state"] == "trusted-node")
 
-        # leaving: Wi-Fi gone, 5G is all there is
+        # leaving: Wi-Fi gone, 5G is all there is. NetworkManager still has
+        # the dead card's route in the first seconds
+        home.run("ip", "link", "set", "peer0", "down")
+        time.sleep(0.3)
+        sh("ip", "route", "replace", "default", "via", "10.9.0.2", "dev", "lan0", "metric", "600")
+        check("the Wi-Fi has no link any more, its route is still there: the VPN comes on at once",
+              not Net.has_link("lan0") and Net.has_link("lan1") and look() == ["up"], sh("ip", "route"))
+        ks.auto._asked = (None, 0, 0.0)
+        home.run("ip", "link", "set", "peer0", "up")
+        time.sleep(0.3)
         card("lan0", 1, None)
         check("the Wi-Fi is gone, 5G is left: the VPN comes on at once", look() == ["up"])
         got = out((mobile, "10.8.7.2"))
@@ -4373,7 +4395,7 @@ def t_autoown():
         look()
         on_()
         check("home, and NetworkManager starts the VPN by itself a moment later: off", look() == ["down"])
-        ks.auto._home_at -= 61
+        ks.auto._home_at -= ks.auto.SETTLE_SEC + 1
         check("...somebody brings it up by hand later: theirs, left alone", look() == [] and ks.status["state"] == "protected",
               str(FAKE["calls"]))
         card("lan0", 5, 600)

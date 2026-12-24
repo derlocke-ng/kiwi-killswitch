@@ -77,7 +77,7 @@ PRIO = -10
 
 # In GetStatus, for programs that depend on what this version can do. The same
 # as in kiwi.manifest; tests/lab.py compares them.
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 
 DEBOUNCE_MS = 1200        # collapse event bursts
 DEBOUNCE_MAX_MS = 5000    # ...but never sit on a pending event longer than this
@@ -2118,6 +2118,12 @@ class Net:
         return out if _INVOCATION_RE.match(out) else ""
 
     @staticmethod
+    def has_link(dev):
+        """Is something at the other end? NetworkManager keeps a card's routes
+        for some seconds after its cable or its Wi-Fi is gone."""
+        return Net._sys(dev, "carrier").strip() == "1"
+
+    @staticmethod
     def active_path(dev):
         """NetworkManager's active connection on a device: a D-Bus path that is
         new on every activation (a replug, a resume, other Wi-Fi). "" for none."""
@@ -3722,7 +3728,7 @@ class AutoConn:
     request every few seconds."""
 
     UP_AFTER = (0, 15, 30, 60, 120, 300)    # seconds since the request before
-    SETTLE_SEC = 60         # NetworkManager's own autoconnect may come later than we do
+    SETTLE_SEC = 20         # NetworkManager's own autoconnect may come later than we do
     MISSED_SEC = 3          # a node that does not answer once is asked again first
 
     def __init__(self, cfg, on_retry=None):
@@ -3775,14 +3781,19 @@ class AutoConn:
         name = str(p["vpn"])
         # the cards that lead somewhere, the kernel's choice first: a node on
         # a card that is not the one in use (5G beside its Wi-Fi) carries nothing
-        ups = [dev for gw, dev, _m in Net.default_routes() if gw and Net.is_uplink(dev)]
+        ups = [dev for gw, dev, _m in Net.default_routes()
+               if gw and Net.is_uplink(dev) and Net.has_link(dev)]
         if not name or not ups:
             return
         active = Net.conn_active(name)
         if ev.gw_node and ev.gw_dev == ups[0]:
+            # (Also when a second network hands out routes that beat the
+            # node's, such as the Internet in two halves: they beat a VPN's
+            # policy rule too. Nothing gets out then, and the status says so.)
             self._at_home(name, str(ev.gw_node.get("name", "")), ups[0], active)
             return
-        if self._home and not self._missed and not active and self._home[1] == ups[0] \
+        if self._home and not self._missed and not active \
+                and self._home[1] == ups[0] \
                 and Net.active_path(ups[0]) == self._home[2]:
             # the same card on the same LAN: one lost answer is not a journey
             self._missed = True
@@ -3793,6 +3804,7 @@ class AutoConn:
             self._asked = (None, 0, 0.0)
             self._record("")
             return
+        # here: no node, no VPN. Bring it up
         where = tuple((d, Net.active_path(d)) for d in ups)
         was, tries, at = self._asked
         if was != where:
