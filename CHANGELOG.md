@@ -17,9 +17,6 @@ On a computer in a Kiwi network, with a later release of kiwi-server:
   you allow them, or on a managed computer the network does (`lan_allow`). A
   device the network allows is open only at home, not at the same address on
   another LAN.
-- **Split tunnel can leave other names to the LAN**, so that only the network's
-  own names go to its DNS servers. See
-  [Names in split tunnel](docs/network-masters.md#names-in-split-tunnel).
 
 ## 0.6.0 — 2026-12-24
 

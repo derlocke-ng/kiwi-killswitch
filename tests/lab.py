@@ -4484,17 +4484,15 @@ def t_pcathome():
     good = {"nodes": [{"name": "m1", "key": K1, "endpoint": "10.9.0.3:51821"},
                       {"name": "m2", "key": K2, "endpoint": "[fd00:9::3]:51821"}],
             "lan_allow": [{"name": "Printer", "address": "192.168.7.50"},
-                          {"name": "NAS", "address": "192.168.8.0/24", "anywhere": True}],
-            "other_names": "lan"}
+                          {"name": "NAS", "address": "192.168.8.0/24", "anywhere": True}]}
     pol = P.from_dict(dict(POLICY2, **good))
-    check("the file's nodes, allowed devices and other names: read, and kept in the last good copy",
-          [n["name"] for n in pol.nodes] == ["m1", "m2"] and pol.other_names == "lan"
-          and [(a["address"], a["anywhere"]) for a in pol.lan_allow]
+    check("the file's nodes and allowed devices: read, and kept in the last good copy",
+          [n["name"] for n in pol.nodes] == ["m1", "m2"] and [(a["address"], a["anywhere"]) for a in pol.lan_allow]
           == [("192.168.7.50/32", False), ("192.168.8.0/24", True)]
           and P.from_dict(pol.to_dict()).to_dict() == pol.to_dict())
     old = P.from_dict(POLICY2)
     check("...a file without them is as before", old.nodes is None and old.lan_allow is None
-          and not {"nodes", "lan_allow", "other_names"} & set(old.to_dict()))
+          and not {"nodes", "lan_allow"} & set(old.to_dict()))
     n1, a1 = good["nodes"][0], good["lan_allow"][0]
     for what, bad in (
             ("a public address", {"nodes": [dict(n1, endpoint="203.0.113.5:51821")]}),
@@ -4510,7 +4508,6 @@ def t_pcathome():
             ("a part of the network itself", {"lan_allow": [dict(a1, address="10.99.3.0/24")]}),
             ("a range around the network", {"lan_allow": [dict(a1, address="10.0.0.0/8")]}),
             ("anywhere that is not true or false", {"lan_allow": [dict(a1, anywhere="yes")]}),
-            ("other names somewhere else", {"other_names": "9.9.9.9"}),
             ("257 nodes", {"nodes": [dict(n1, key=f"{i:043d}=") for i in range(257)]})):
         why = raised(P.from_dict, dict(POLICY2, **bad))
         check(f"refused: {what}", why.startswith(tuple(bad)), why)
@@ -4659,51 +4656,21 @@ def t_pcathome():
               and ks.status["network_nodes"] == "kiwi-a has no WireGuard mark: no way to the nodes", ks.status["network_nodes"])
         FAKE["show"][("wireguard.peers,wireguard.fwmark", "kiwi-a")] = f"wireguard.peers:{saved}\nwireguard.fwmark:0xcc4d"
 
-        # split tunnel: the network through WireGuard, everything else the LAN's way
+        # split tunnel: the network through WireGuard, the Internet the LAN's
+        # way, and every name still to the network's resolvers
         FAKE["show"][("ipv4.dns-search,ipv6.dns-search,IP4.DOMAIN,IP6.DOMAIN", "kiwi-a")] = "ipv4.dns-search:~home,~internal"
         sh("ip", "rule", "del", "table", "52301")
-        split = {"modes": ["network"], "default": "network"}
+        ranges(master="", node="10.99.0.0/16")
         FAKE["calls"].clear()
-        file(**split)
-        check("split tunnel as before: every name to the network's resolvers", ks.status["dns_path"] == "network"
-              and "resolvers only" in chain("output") and resolvectl("domain", "kiwi-a", "~.", "~home", "~internal"),
+        st = file(modes=["network"], default="network")
+        check("split tunnel at home: the network through the node, said so", st["state"] == "dns-only"
+              and "at home through m1" in st["detail"] and ping("10.99.0.5"), str(st))
+        check("...every name to the network's resolvers, inside WireGuard", st["dns_path"] == "network"
+              and resolvectl("domain", "kiwi-a", "~.", "~home", "~internal") and resolvectl("default-route", "lan0", "no"),
               str(FAKE["calls"]))
-        FAKE["calls"].clear()
-        st = file(other_names="lan", **split)
-        out = chain("output")
-        check("other names the LAN's way: only the network's own names go to its resolvers", st["dns_path"] == "split"
-              and "resolvers only" not in out and resolvectl("domain", "kiwi-a", "~home", "~internal")
-              and resolvectl("default-route", "kiwi-a", "no")
-              and not resolvectl("default-route", "lan0", "no"), f"{st} {FAKE['calls']}")
-        check("...b's own names to b's resolver, as in full", resolvectl("dns", "kiwi-b", "10.98.0.1")
-              and resolvectl("domain", "kiwi-b", "~b.home") and resolvectl("default-route", "kiwi-b", "no"))
-        check("...said so", "its DNS for its own names, everything else direct" in st["detail"], st["detail"])
-        got = probe(peer, [("dns", v4, "10.9.0.2"), ("internet", v4, "203.0.113.9"), ("mesh", v4, "10.98.0.9")], port=53)
-        check("...the LAN's DNS and the Internet are open, the network's ranges are not", got == {"dns", "internet"}, str(got))
-        # b is away: its names are the network's still
-        active, FAKE["active"] = FAKE["active"], FAKE["active"][:1]
-        sh("ip", "link", "set", "kiwi-b", "down")
-        FAKE["show"][("ipv4.dns-search,ipv6.dns-search,IP4.DOMAIN,IP6.DOMAIN", "kiwi-b")] = "ipv4.dns-search:~only-b"
-        FAKE["calls"].clear()
-        ks.sync()
-        check("...b is away: its names are asked at a, never at the LAN's DNS",
-              resolvectl("domain", "kiwi-a", "~home", "~internal", "~b.home", "~only-b"), str(FAKE["calls"]))
-        FAKE["active"] = active
-        sh("ip", "link", "set", "kiwi-b", "up")
-        FAKE["show"].pop(("ipv4.dns-search,ipv6.dns-search,IP4.DOMAIN,IP6.DOMAIN", "kiwi-b"))
-        FAKE["show"][("ipv4.dns-search,ipv6.dns-search,IP4.DOMAIN,IP6.DOMAIN", "kiwi-a")] = "ipv4.dns-search:"
-        nameless = [dict(m, domains=[]) for m in POLICY2["masters"]]
-        st = file(other_names="lan", masters=nameless, **split)
-        check("...no names known as the network's: all of them go to the network, as before", st["dns_path"] == "network"
-              and "resolvers only" in chain("output"), str(st))
-        FAKE["show"][("ipv4.dns-search,ipv6.dns-search,IP4.DOMAIN,IP6.DOMAIN", "kiwi-a")] = "ipv4.dns-search:~home,~internal"
-        for name in ("kiwi-a", "kiwi-b"):
-            sh("ip", "link", "del", name)
-        FAKE["active"] = []
-        st = file(other_names="lan", **split)
-        got = probe(peer, [("dns", v4, "10.9.0.2"), ("internet", v4, "203.0.113.9")], port=53)
-        check("...the VPN's interface is gone: no lookup at all, or the LAN would be asked for the network's names",
-              got == set() and st["dns_path"] == "blocked", f"{got} {st}")
+        got = probe(peer, [("dns", v4, "10.9.0.2"), ("dns-out", v4, "203.0.113.9")], port=53) | \
+            probe(peer, [("internet", v4, "203.0.113.9"), ("lan", v4, "10.9.0.77")], port=5997)
+        check("...the Internet and the LAN are open, no lookup goes to either", got == {"internet", "lan"}, str(got))
     finally:
         REAL.discard("wg")
         for f in files:

@@ -57,7 +57,6 @@ computer, a file that cannot be used, and a file that goes away
 | `auto_connect` | Optional. `true` or `false`: whether Auto-connect is on when the person picked nothing ([Auto-connect](#auto-connect)). Write it only if the agent follows the person's pick. Versions before 0.6.0 ignore it. |
 | `nodes` | Optional. The network's machines that may be the other end of a master's connection on their own LAN: up to 256, each with its `name`, its WireGuard public `key` and its `endpoint` (`address:port`, a private address) ([At home through a node](#at-home-through-a-node)). Versions before 0.7.0 ignore it. |
 | `lan_allow` | Optional. Devices the computer may reach beside the VPN in `full`, such as a printer: up to 64, each with a `name` and its `address` (a private address or network, not one of the network's own). An entry counts only at home, that is while one of the `nodes` is the other end of the VPN; with `"anywhere": true` it counts everywhere. Versions before 0.7.0 ignore it. |
-| `other_names` | Optional. Where names go in `network` mode that are not the network's: `network` (the default) or `lan` ([Names in split tunnel](#names-in-split-tunnel)). Versions before 0.7.0 ignore it. |
 | `prefer` | The master whose resolvers get every name while no master is the default route: on a gateway's LAN, and in `network` mode. Optional; the first master when it is left out. |
 | `gateways` | As in version 1, plus an optional `check`: up to 4 `address:port` (TCP) where the agent checks that this LAN is the network's own. |
 | `verified` | Optional. The agent's record that it checked a gateway: the gateway's `name`, the network card (`device`), that card's NetworkManager activation (`nmcli -g GENERAL.CON-PATH device show <device>`) and NetworkManager's current run (`nm_invocation`: `systemctl show -p InvocationID --value NetworkManager.service`). All four are required. A fifth, `link_losses`, is optional: how often that card had lost its link when the check began ([Recognising home](#recognising-home)). |
@@ -191,18 +190,6 @@ TCP, for processes running as root, out of that card only. Nothing else on
 the LAN is opened for it. A `check` address may be the gateway itself or
 another machine reached over that LAN, for example the network's control
 node.
-
-## Names in split tunnel
-
-In `network` mode every name goes to the network's resolvers, unless the file
-says `"other_names": "lan"`. Then only the network's own names go there, and
-every other name goes to the DNS server the LAN gave, like the Internet. The
-network's own names are the masters' `domains` and the domains of all the
-masters' connections (`ipv4.dns-search`), also of a master that is away.
-
-If no such domain is known, all names go to the network. While no master's
-connection is up, lookups are blocked: otherwise the LAN would be asked for the
-network's names. So keep the connection up in this mode.
 
 ## Auto-connect
 

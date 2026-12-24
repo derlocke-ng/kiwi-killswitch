@@ -173,8 +173,7 @@ NET_FIELDS = ("version", "network", "vpn", "modes", "default", "locked",
 # and domains, up at once. The agent that writes the file owns those
 # connections; the kill switch only reads them (docs/network.md, "Version 2").
 NET2_FIELDS = ("version", "network", "modes", "default", "locked", "gateways", "masters")
-NET2_OPTIONAL = ("prefer", "verified", "choice", "auto_connect", "nodes", "lan_allow",
-                 "other_names")
+NET2_OPTIONAL = ("prefer", "verified", "choice", "auto_connect", "nodes", "lan_allow")
 _WG_KEY_RE = re.compile(r"^[A-Za-z0-9+/]{43}=$")
 # NetworkManager's active connection on a device: a new one on every activation
 # — but numbered from 1 again whenever NetworkManager starts, so it is only
@@ -665,11 +664,9 @@ class NetworkPolicy:
     auto_connect = None
     # version 2: the network's machines that may be the other end of a master's
     # connection on their own LAN [{name, key, endpoint}]; devices this
-    # computer may reach beside the VPN [{name, address, anywhere}]; where
-    # names go in `network` mode that are not the network's
+    # computer may reach beside the VPN [{name, address, anywhere}]
     nodes = None
     lan_allow = None
-    other_names = None
 
     def __init__(self, **fields):
         self.__dict__.update(fields)
@@ -943,9 +940,6 @@ class NetworkPolicy:
         nodes = cls._nodes(d) if d.get("nodes") is not None else None
         allow = (cls._allow(d, [n for _m, n in nets])
                  if d.get("lan_allow") is not None else None)
-        names = d.get("other_names")
-        if names is not None and names not in ("lan", "network"):
-            raise ValueError(f"other_names: lan or network, not {_show(names)}")
         prefer = d.get("prefer", masters[0]["name"])
         if not isinstance(prefer, str) or prefer not in [m["name"] for m in masters]:
             raise ValueError(f"prefer: {_show(prefer)} is not one of the masters")
@@ -983,7 +977,6 @@ class NetworkPolicy:
         return cls(version=2, network=name, modes=modes, default=default, locked=locked,
                    gateways=gateways, masters=masters, prefer=prefer, verified=verified,
                    choice=choice, auto_connect=auto, nodes=nodes, lan_allow=allow,
-                   other_names=names,
                    # what a version 1 file says in one place, for the status and
                    # for every reader of the policy as a whole; KillSwitch._v2_view
                    # narrows vpn, dns and domains to the master in use
@@ -2562,7 +2555,6 @@ class Eval:
         self.dns_extra = []
         self.dns_masters = []
         self.dns_own = []
-        self.dns_names = []     # every name of the network: the file's and all its connections'
         # The VPN's own networks: what the LAN says it is never opens these
         self.vpn_nets = []
         self.check_holes = []
@@ -3636,21 +3628,13 @@ class Dns:
             run(["resolvectl", "flush-caches"])
             log(f"dns: {ev.dns_path} via {' '.join(servers)} on {link}")
 
-    def apply_split(self, link, servers, domains, quiet=(), extra=()):
+    def apply_split(self, link, servers, domains):
         """A split VPN ("Only its networks"): only its own domains go to its
         resolvers, on its tunnel's link; every other name is looked up as
         before. Every other link is NetworkManager's again — including any
-        that an earlier full mode told to stay out of DNS. For a network with
-        several masters: `extra` [(link, servers, domains)], another master's
-        own names, and `quiet`, the others' links, which get none (see apply)."""
-        extra = [(lk, [r for r in dict.fromkeys(rs) if is_literal_ip(r)],
-                  ["~" + d for d in ds if _HOST_RE.match(d)])
-                 for lk, rs, ds in extra if lk != link and valid_iface(lk)]
-        others = {lk: ds for lk, rs, ds in extra if rs and ds}
-        quiet = [lk for lk in dict.fromkeys(quiet)
-                 if lk != link and lk not in others and valid_iface(lk)]
+        that an earlier full mode told to stay out of DNS."""
         for other in sorted(self.touched):
-            if other != link and other not in quiet and other not in others:
+            if other != link:
                 self._restore(other)
                 self.touched.remove(other)
                 if other in self.served:
@@ -3664,18 +3648,7 @@ class Dns:
         run(["resolvectl", "default-route", link, "no"])
         run(["resolvectl", "dnsovertls", link, "no"])
         self._serve(link)
-        for lk, rs, ds in extra:
-            if lk in others:
-                run(["resolvectl", "dns", lk] + rs)
-                run(["resolvectl", "domain", lk] + ds)
-                run(["resolvectl", "default-route", lk, "no"])
-                run(["resolvectl", "dnsovertls", lk, "no"])
-                self._serve(lk)
-        for lk in quiet:
-            run(["resolvectl", "domain", lk, ""])
-            run(["resolvectl", "default-route", lk, "no"])
-            self._serve(lk)
-        self._others = {**others, **{lk: [] for lk in quiet}}
+        self._others = {}
         want = (link, tuple(servers), tuple(doms), False)
         if want != self._applied:
             self._applied = want
@@ -4980,13 +4953,6 @@ class KillSwitch:
         ev.dns_masters = [f[1] for f in [act] + v2["others"] if f[1]]
         given = {d for f in v2["others"] for d in f[0]["domains"]}
         ev.dns_own = [d for d in Net.split_domains(act[0]["vpn"]) if d not in given]
-        if self.policy.other_names == "lan":
-            # also those of a master that is away: its names are the network's
-            # still, and the LAN is not to be asked for them
-            ev.dns_names = [d for d in dict.fromkeys(
-                ev.dns_own + list(self.policy.domains)
-                + [d for f in v2["others"] for d in Net.split_domains(f[0]["vpn"])])
-                if _HOST_RE.match(d)]
         for m, iface, raw in v2["others"]:
             for host, proto, port in raw:
                 if not is_literal_ip(host):
@@ -5197,20 +5163,8 @@ class KillSwitch:
         gate = ((ev.gw_dev, [str(ev.gw_node["ip"])] + ev.gw_six)
                 if ev.gw_node and valid_iface(ev.gw_dev)
                 and is_literal_ip(str(ev.gw_node.get("ip", ""))) else None)
-        # Every other name the LAN's way, when the network says so. Only while
-        # its tunnel is there to take its own names, and only when it is known
-        # which those are: otherwise the LAN would be asked for them.
-        own_names = ev.dns_names if ev.vpn_iface and resolvers else []
-        if own_names:
-            lan_dns = [(dev, r) for _gw, dev, _m in Net.default_routes()
-                       if Net.is_uplink(dev) and valid_iface(dev)
-                       for r in Net.device_dns(dev)] if Net.lan_overlap(pol.mesh) else []
-            ok = self._load(self.fw.network_open(exits, pol.mesh, [], p, force_dns=False, gate=gate,
-                                                 lan_dns=list(dict.fromkeys(lan_dns))),
-                            gate[0] if gate else "")
-        else:
-            ok = self._load(self.fw.network_open(exits, pol.mesh, allowed, p, gate=gate),
-                            gate[0] if gate else "")
+        ok = self._load(self.fw.network_open(exits, pol.mesh, allowed, p, gate=gate),
+                        gate[0] if gate else "")
         if not ok:
             # the same answer as node mode: a ruleset that will not load ends
             # in a block, even for a mode that is meant to be open
@@ -5224,13 +5178,7 @@ class KillSwitch:
             dev = ev.gw_dev if (ev.tun_silent and ev.gw_dev in exits) else exits[0]
             ev.dns_detour = dev != exits[0]
             ev.resolver, ev.resolvers, ev.dns_link = resolvers[0], resolvers, dev
-        if own_names and ok:
-            ev.dns_path = "split"
-            elsewhere = {d for _lk, _rs, ds in ev.dns_extra for d in ds}
-            self._aux("dns", self.dns.apply_split, ev.vpn_iface, resolvers,
-                      [d for d in own_names if d not in elsewhere],
-                      [x for x in ev.dns_masters if x != ev.vpn_iface], ev.dns_extra)
-        elif ev.dns_link:
+        if ev.dns_link:
             ev.dns_path = "network"
             self._aux("dns", self.dns.apply, ev, p)
         else:
@@ -5254,15 +5202,13 @@ class KillSwitch:
             # included, shows as "not protected" — a toggle from before
             # network modes must not draw this as a closed padlock
             state = "dns-only"
-            detail = (f"only {pol.network} through {via_name}, its DNS for its own names, "
-                      "everything else direct" if own_names else
-                      f"only {pol.network} through {via_name}, its DNS for every name, "
+            detail = (f"only {pol.network} through {via_name}, its DNS for every name, "
                       "internet open" if ev.dns_link else
                       f"waiting for {pol.vpn} — {pol.network} unreachable, lookups "
                       "blocked, internet open")
             if ev.via_node:
                 detail += f" — at home through {ev.via_node}"
-            if ev.dns_link and ev.dns_detour and not own_names:
+            if ev.dns_link and ev.dns_detour:
                 detail += self._silent_note(pol, ev)
             detail += self._shared_note(pol.mesh)
         # no "conflicts" here: the front-ends read that as "cannot reach its
