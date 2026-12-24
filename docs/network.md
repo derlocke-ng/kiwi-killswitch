@@ -113,8 +113,23 @@ kiwi-killswitch mode off        # off
 kiwi-killswitch status          # everything, the network's policy included
 ```
 
-Your own settings (`vpn`, `mode`, `trusted_node`, `auto_node`, `dns_mode`,
-`dns_custom`, `dns_dot`, `dns_search` and the rest) are changed with
+### Auto-connect
+
+When the network offers it, the menu in Quick Settings has a second switch,
+"Auto-connect". With it on, everything goes through the network's local
+gateway where there is one, and you reach the LAN there. Everywhere else
+everything goes through the VPN. The change happens by itself when you come
+or leave. With it off, everything goes through the VPN on that LAN too.
+
+The network's agent moves the connections. The kill switch keeps your choice,
+and it lets traffic out on a LAN only when it trusts the gateway there. On a
+computer that the network locks, the switch is there only if the network
+[leaves the choice to you](#leaving-the-choice-to-the-person).
+
+### Your own settings
+
+Your own settings (`vpn`, `mode`, `trusted_node`, `auto_node`, `auto_connect`,
+`dns_mode`, `dns_custom`, `dns_dot`, `dns_search` and the rest) are changed with
 `kiwi-killswitch set` and `apply`, or in the app, as always. They are used in
 `own`; the network's modes use the network's connection, gateways and
 resolvers instead.
@@ -141,6 +156,7 @@ netsettings` checks every cell of this table.
 | `vpn` | the connection this kill switch protects | stored; the network's connection is protected | stored; the network's connection carries the network | refused |
 | `mode` | `full` (kill switch) or `node` (DNS only) | stored; the network's mode | stored; the network's mode | refused |
 | `trusted_node`, `auto_node` | your trusted nodes may stand in for your VPN | stored; the network's gateways stand in | stored; the network's gateways carry the network | refused |
+| `auto_connect` | your VPN is off behind your trusted node, on elsewhere | stored; the network's own [Auto-connect](#auto-connect) counts | stored; the network's own counts | refused |
 | `dns_mode`, `dns_custom`, `dns_dot`, `dns_search` | where your lookups go | stored; every name goes to the network's resolvers | stored; every name goes to the network's resolvers | refused |
 | `bypass_subnets`, `allow_lan` | reachable around the tunnel, outbound | applies | applies: reachable around the mesh block, never for DNS | refused; a value set before is kept, but not used |
 | `mgmt_subnets` | reachable both ways, kept off the tunnel | applies | applies: outbound around the mesh block, and the routing rule | applies, but only as a way in: private networks only, and this computer can answer them but not connect to them |
@@ -164,7 +180,8 @@ Settings and the app only the network's entry is shown, marked "Set by your
 network", and nothing can be changed. Picking another mode, `own` included,
 turning the switch off and arming another connection are refused with the
 reason, and so are the settings of `own`: `vpn`, `mode`, `trusted_node`,
-`auto_node`, `dns_mode`, `dns_custom`, `dns_dot` and `dns_search`.
+`auto_node`, `auto_connect`, `dns_mode`, `dns_custom`, `dns_dot` and
+`dns_search`.
 
 The settings that would let traffic leave outside the tunnel, or switch the
 protection off unattended, are refused as well: `bypass_subnets`,
@@ -192,7 +209,8 @@ They cannot turn the kill switch off or use their own VPN.
 
 The pick stays through restarts and new files, also when `default` changes.
 When the network takes the choice back, the computer uses `default` again at
-once. In `full` mode the network's gateways still stand in for the VPN on
+once. The pick is not forgotten: if the network allows the choice again later,
+the computer returns to it. In `full` mode the network's gateways still stand in for the VPN on
 their LAN. Leave `gateways` empty only if every computer must always leave
 through the master.
 

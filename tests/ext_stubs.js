@@ -56,6 +56,13 @@ export class PopupSeparatorMenuItem extends Item {
     }
 }
 
+// Labels are plain strings here. What a real one would do with markup shows in
+// a picture only; the smoke test looks at what was asked for.
+export const markups = [];
+Object.defineProperty(String.prototype, 'clutter_text', {
+    get: () => ({set_markup: m => markups.push(m)}),
+});
+
 export class PopupSwitchMenuItem extends Item {
     constructor(label, active) {
         super(label);

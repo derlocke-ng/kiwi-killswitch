@@ -115,13 +115,19 @@ class Pages:
             "on its own network, matched on IP and MAC together. This is opt-in: with no "
             "node picked and the switch below off, the VPN is always required.",
         )
-        self._note(n, ("trusted_node", "auto_node"))
+        self._note(n, ("trusted_node", "auto_node", "auto_connect"))
         self._combo(n, "trusted_node", "Satisfied by This Node", [("", "None", "")])
         self._switch(
             n,
             "auto_node",
             "Accept Any Trusted Node",
             "trust whichever configured node is the gateway; this overrides the pick above",
+        )
+        self._switch(
+            n,
+            "auto_connect",
+            "Auto-connect",
+            "the kill switch turns your VPN off at a trusted node, and on everywhere else",
         )
         return _page("mode", "Mode and Trusted Node", m, n)
 

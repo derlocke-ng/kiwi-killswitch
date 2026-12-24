@@ -2182,6 +2182,10 @@ def t_netchoice():
     ks.follow_policy()
     check("the network takes the choice back: its default at once, and no more picking", ks.network_mode() == "network"
           and "set by your network" in ask("full") and ks.status["network_choice"] is False, ask("full"))
+    net_file(d=dict(base, default="network"))
+    ks.load_policy()
+    ks.follow_policy()
+    check("the choice is allowed again: the person's last pick is back, not the default", ks.network_mode() == "full")
     net_file(d=dict(base, modes=["full"]))
     ks.load_policy()
     ks.follow_policy()
@@ -2207,6 +2211,95 @@ def t_netchoice():
               and "only administrators" in raised(svc._dispatch, "GetNetworkStatus", None))
 
 
+def t_netauto():
+    """Auto-connect: the network's agent does it, the kill switch keeps the
+    person's pick and says it in the status (docs/network-masters.md)."""
+    net_world()
+    v2_world()
+    P, V = ksd.NetworkPolicy, ksd.GLib.Variant
+    check("auto_connect: read, true and false, and kept in the copy of the last good file", all(
+          P.from_dict(P.from_dict(dict(POLICY2, auto_connect=x)).to_dict()).auto_connect is x for x in (True, False))
+          and P.from_dict(POLICY2).auto_connect is None and "auto_connect" not in P.from_dict(POLICY2).to_dict())
+    for x in ("yes", 1, 0, "true", [], {}):
+        check(f"auto_connect: {x!r} refuses the file",
+              raised(P.from_dict, dict(POLICY2, auto_connect=x)).startswith("auto_connect: true or false"))
+
+    def field(k="network_auto_connect"):
+        return ks.status[k], svc._as_variant(svc._status()).unpack()[0][k]
+
+    def says(pick, default):
+        return field() == (pick, pick) and field("network_auto_default") == (default, default)
+
+    def pick(on, who="Set"):
+        ks._chosen_at = -ksd.CHOOSE_SEC
+        return raised(svc._dispatch, f"{who}AutoConnect", V("(b)", (on,)))
+
+    def send(d):
+        net_file(d=d)
+        ks.load_policy()
+        ks.follow_policy()
+
+    cfg, ks = on_network(d=POLICY2)
+    svc = ksd.Service.__new__(ksd.Service)
+    svc.cfg, svc.ks, svc.conn = cfg, ks, None
+    check("a file without it (an agent that does not follow a pick): not offered, not taken",
+          says("", "") and "does not offer" in pick(False) and cfg["network_auto"] == "", pick(False))
+
+    theirs = dict(POLICY2, auto_connect=True)
+    send(theirs)
+    check("a person's own computer: offered, what the network set, no pick yet", says("", "on"), str(field()))
+    rules, told, n = chain("output"), ks.notified, len(FAKE["calls"])
+    check("off: kept, and said for the agent", not pick(False) and says("off", "on")
+          and ksd.Config()["network_auto"] == "off", str(field()))
+    check("...with a signal, so that the agent looks at once", ks.notified == told + 1)
+    check("...no rule, resolver or connection is touched", chain("output") == rules
+          and not [c for c in FAKE["calls"][n:] if c[0] in ("nmcli", "resolvectl") and
+                   ("modify" in c or "up" in c or "down" in c or "dns" in c or "domain" in c)], str(FAKE["calls"][n:]))
+    check("...the same pick again is nothing new", not pick(False) and ks.notified == told + 1)
+    check("...someone without admin rights may not, on a computer that is not managed",
+          "only administrators" in pick(True, "Choose") and says("off", "on"))
+    send(dict(theirs, auto_connect=False, prefer="b"))
+    check("the network's own setting changes: the pick stands", says("off", "off") and not pick(True) and says("on", "off"))
+    pick(False)
+    ks2 = ksd.KillSwitch(ksd.Config(), None)
+    ks2.load_policy()
+    check("...also after a restart", ks2.status["network_auto_connect"] == "off", str(ks2.status))
+
+    managed = dict(POLICY2, auto_connect=True, locked=True, modes=["full"])
+    send(managed)
+    check("a managed computer: the network decides. No pick is said, whatever was picked before",
+          says("", ""), f"{field()} {field('network_auto_default')}")
+    check("...and none is taken, from an admin either", all(
+          "set by your network home2" in pick(x, who) for x in (True, False) for who in ("Set", "Choose"))
+          and cfg["network_auto"] == "off", pick(True))
+    leaves = dict(managed, choice=True, modes=["full", "network"])
+    send(leaves)
+    check("...where the network leaves the tunnel to its person: offered, and the pick is back", says("off", "on"))
+    now = svc._dispatch("GetNetworkStatus", None).unpack()[0]
+    check("...anyone on it may read it", now["network_auto_connect"] == "off" and now["network_auto_default"] == "on", str(now))
+    check("...and pick", not pick(True, "Choose") and says("on", "on"))
+    check("...not again within two seconds", "a moment ago" in raised(
+          svc._dispatch, "ChooseAutoConnect", V("(b)", (False,))) and says("on", "on"))
+    cfg["network_aside"] = ks.policy_digest
+    check("...nor after an administrator's panic", "turned the kill switch off" in pick(False, "Choose"))
+    cfg["network_aside"] = ""
+
+    real = cfg.save
+    cfg.save = lambda: setattr(cfg, "last_save", False) or setattr(cfg, "unsaved", "settings could not be saved (disk full)")
+    check("a pick that cannot be saved is refused and undone", "nothing was changed" in pick(False)
+          and cfg["network_auto"] == "on" and says("on", "on"), str(cfg["network_auto"]))
+    cfg.save, cfg.unsaved = real, ""
+    net_gone()
+    ks.load_policy()
+    check("the network goes: the pick goes with it", cfg["network_auto"] == "" and says("", "")
+          and not pick(True) and cfg["auto_connect"] is True and cfg["network_auto"] == "")
+    with open(ksd.CONFIG_JSON) as fh:
+        d = json.load(fh)
+    with open(ksd.CONFIG_JSON, "w") as fh:
+        json.dump(dict(d, network_auto="maybe"), fh)
+    check("a hand-edited value that is neither on nor off counts as no pick", ksd.Config()["network_auto"] == "")
+
+
 def t_rights():
     """The shipped bus policy on a real bus, seen by a person who is neither
     root nor in the admin group: what gets through, and what the command, the
@@ -2219,8 +2312,9 @@ def t_rights():
         shipped = fh.read()
     root = ET.fromstring(shipped)
     everyone = [r for p in root.iter("policy") if p.get("context") == "default" for r in p]
-    check("the policy lets everyone make two calls, by name, and nothing else",
-          sorted(r.get("send_member") or "ANY" for r in everyone) == ["ChooseMode", "GetNetworkStatus"]
+    check("the policy lets everyone make three calls, by name, and nothing else",
+          sorted(r.get("send_member") or "ANY" for r in everyone)
+          == ["ChooseAutoConnect", "ChooseMode", "GetNetworkStatus"]
           and all(r.tag == "allow" and r.get("send_interface") == ksd.BUS_NAME
                   and r.get("send_type") == "method_call" for r in everyone),
           str([r.attrib for r in everyone]))
@@ -2277,11 +2371,11 @@ def t_rights():
         out = until(lambda o: "'network': <'home2'>" in o)
         check("a person without admin rights reads the network's status", "'network_choice': <true>" in out, out)
         methods = {m.name: m for m in ksd.Gio.DBusNodeInfo.new_for_xml(ksd.INTROSPECTION).interfaces[0].methods}
-        sample = {"s": "''", "a{ss}": "{'name': 'x', 'vpn': 'x'}"}
+        sample = {"b": "true", "s": "''", "a{ss}": "{'name': 'x', 'vpn': 'x'}"}
         through = [n for n, m in methods.items()
                    if "AccessDenied" not in call(n, *[sample[a.signature] for a in m.in_args])]
-        check(f"...of all {len(methods)} methods only those two get through",
-              sorted(through) == ["ChooseMode", "GetNetworkStatus"], str(through))
+        check(f"...of all {len(methods)} methods only those three get through",
+              sorted(through) == ["ChooseAutoConnect", "ChooseMode", "GetNetworkStatus"], str(through))
         rc, out, err = cli("status")
         check("CLI status works, with less in it", rc == 0 and "network_mode = full" in out
               and "network_dns" not in out and "network_gateways" not in out, out + err)
@@ -2645,6 +2739,10 @@ def t_netsettings():
              {"none": (A, node_is("m1")), "own": (A, node_is("m1")),
               "full": (I, node_is("home gateway")), "network": (I, node_is("home gateway")),
               "locked": R}),
+            ("auto_connect", "1", {"vpn": "own-wg"}, False,
+             dict({c: (A, called("nmcli", "-w", "0", "connection", "up", "id", "own-wg")) for c in ("none", "own")},
+                  **{c: (I, lambda c: not any("own-wg" in x and "up" in x for x in c["calls"]))
+                     for c in ("full", "network")}, locked=R)),
             ("dns_mode", "custom", {"dns_custom": "9.9.9.9"}, False,
              {"none": (A, has('9.9.9.9 udp dport 53 accept comment "resolver"')),
               "own": (A, has('9.9.9.9 udp dport 53 accept comment "resolver"')),
@@ -3920,6 +4018,432 @@ def t_classify():
         peer.close()
 
 
+def t_near():
+    """A Kiwi network's nodes on this LAN, as WireGuard peers of their own
+    beside the master (kiwi-server's one-address.md, "A PC at home"): the
+    agent adds them, NetworkManager's connection does not know them. Real
+    WireGuard on both sides, real handshakes."""
+    def keys():
+        k = subprocess.run(["wg", "genkey"], capture_output=True, text=True, check=True).stdout.strip()
+        return k, subprocess.run(["wg", "pubkey"], input=k, capture_output=True, text=True,
+                                 check=True).stdout.strip()
+
+    def keyfile(k):
+        f = os.path.join(SCR, f"wg{len(files)}.key")
+        with open(f, "w", opener=lambda n, fl: os.open(n, fl, 0o600)) as fh:
+            fh.write(k)
+        files.append(f)
+
+    def ends():
+        """The servers the rules let out to."""
+        return sorted(ln.strip() for ln in chain("output").splitlines() if "vpn endpoint" in ln)
+
+    def seen(pub):
+        out = sh("wg", "show", "kiwi-a", "latest-handshakes")
+        return int(dict(ln.split("\t") for ln in out.splitlines()).get(pub, "0"))
+
+    def master_a():
+        return {m["name"]: m["state"] for m in json.loads(ks.status["network_master_states"])}["a"]
+
+    def ping(addr, n=3):
+        return subprocess.run(["ping", "-n", "-q", "-c", str(n), "-i", "0.3", "-W", "1", addr],
+                              capture_output=True).returncode == 0
+
+    peer, files = Peer(), []
+    REAL.add("wg")
+    try:
+        real = lan(peer)
+        v2_world()
+        (pc, pc_pub), (ka, ka_pub), (kn, kn_pub), (_kt, kt_pub) = keys(), keys(), keys(), keys()
+        for k in (pc, ka, kn):
+            keyfile(k)
+        # a: the master (10.9.0.2, not there yet), a node at 10.9.0.3, and one
+        # the agent is still trying: no address of its own yet
+        r = sh("wg", "set", "kiwi-a", "private-key", files[0], "listen-port", "51900",
+               "peer", ka_pub, "endpoint", "10.9.0.2:51820", "persistent-keepalive", "25",
+               "allowed-ips", "0.0.0.0/0,::/0",
+               "peer", kn_pub, "endpoint", "10.9.0.3:51821", "persistent-keepalive", "1",
+               "allowed-ips", "10.99.0.5/32",
+               "peer", kt_pub, "endpoint", "10.9.0.4:51821", "allowed-ips", "")
+        check("real WireGuard is there for this group", r == "", r)
+        peer.run("ip", "addr", "add", "10.9.0.3/24", "dev", "peer0")
+        for name, f, port, addr in (("node", files[2], "51821", "10.99.0.5/32"),
+                                    ("hub", files[1], "51820", "10.99.0.1/32")):
+            peer.run("ip", "link", "add", name, "type", "wireguard")
+            peer.run("wg", "set", name, "private-key", f, "listen-port", port,
+                     "peer", pc_pub, "allowed-ips", "10.99.0.7/32")
+            peer.run("ip", "addr", "add", addr, "dev", name)
+        peer.run("ip", "link", "set", "node", "up")         # the master stays off
+        peer.run("ip", "route", "add", "10.99.0.7/32", "dev", "node")
+        v2_route("kiwi-a")
+        cfg, ks = fresh()
+        gws = [dict(POLICY2["gateways"][0], macs=[real])]
+        net_file(d=dict(POLICY2, gateways=gws))
+        ks.load_policy()
+        ks.follow_policy()
+        st = ks.status
+        check("on a LAN that is not checked: out through the master's connection, not its LAN",
+              st["state"] == "protected" and st["exit_iface"] == "kiwi-a", str(st))
+        check("...only the masters are servers: no rule for a node's LAN address",
+              ends() == ['ip daddr 10.9.0.2 udp dport 51820 accept comment "vpn endpoint"',
+                         'ip daddr 10.9.0.2 udp dport 51821 accept comment "vpn endpoint"'], str(ends()))
+        check("...so a node there gets no handshake", not ping("10.99.0.5") and seen(kn_pub) == 0)
+
+        # home: the agent checked this LAN, the gateway carries the Internet
+        v2_route("")
+        FAKE["show"][("GENERAL.CON-PATH", "lan0")] = f"GENERAL.CON-PATH:{ACTIVE7}"
+        FAKE["nm_invocation"] = NM_RUN
+        net_file(d=dict(POLICY2, gateways=gws, verified={
+            "gateway": "home gateway", "device": "lan0", "activation": ACTIVE7,
+            "nm_invocation": NM_RUN}))
+        ks.load_policy()
+        ks.sync()
+        st = ks.status
+        check("behind the checked gateway: it carries the Internet",
+              st["state"] == "trusted-node" and st["network_gateway"] == "trusted", str(st))
+        for _ in range(8):
+            if ping("10.99.0.5"):
+                break
+        check("...the node answers at its VPN address, directly over the LAN",
+              seen(kn_pub) > 0 and ping("10.99.0.5"), sh("wg", "show", "kiwi-a"))
+        check("...because the LAN is trusted: it still has no rule of its own",
+              "10.9.0.3" not in chain("output") + chain("via_gate"), chain("output"))
+        ks.sync()
+        check("the master does not answer: the status says so, though a node does",
+              master_a() == "no session" and ks.watch[1] is True, ks.status["network_master_states"])
+        check("...and names go through the gateway, not to the silent master",
+              "no WireGuard session on kiwi-a" in ks.status["detail"], ks.status["detail"])
+        svc = ksd.Service.__new__(ksd.Service)
+        svc.cfg, svc.ks, svc.conn = cfg, ks, None
+        peer.run("ip", "link", "set", "hub", "up")
+        for _ in range(12):
+            ping("10.99.0.1", 1)
+            if seen(ka_pub):
+                break
+            time.sleep(0.5)
+        check("the master is back: noticed on the next tick",
+              seen(ka_pub) > 0 and svc._tunnel_changed(), sh("wg", "show", "kiwi-a"))
+        ks.sync()
+        check("...and said", master_a() == "session" and ks.watch[1] is False,
+              ks.status["network_master_states"])
+
+        # the same card in another activation: a cable in another LAN, perhaps
+        FAKE["show"][("GENERAL.CON-PATH", "lan0")] = \
+            "GENERAL.CON-PATH:/org/freedesktop/NetworkManager/ActiveConnection/8"
+        v2_route("kiwi-a")
+        ks.sync()
+        got = probe(peer, [("node", socket.AF_INET, "10.9.0.3")], port=51999)
+        check("the LAN counts as checked no more: a node's LAN address is closed at once",
+              ks.status["state"] == "protected" and not got and "10.9.0.3" not in chain("output")
+              and len(ends()) == 2, f"{got} {ends()}")
+        was = seen(kn_pub)
+        time.sleep(2.5)                     # its keepalive, every second
+        check("...also for WireGuard's own packets to it", not ping("10.99.0.5", 1), str(was))
+
+        # a person's own VPN, with a hub and a server of its own beside it
+        both = [("10.9.0.2", "udp", "51820"), ("10.9.0.3", "udp", "51821"), ("10.9.0.4", "udp", "51821")]
+        check("a person's own connection: every peer they put there is a server",
+              sorted(Net.resolve_layer("kiwi-a")[1]) == both, str(Net.resolve_layer("kiwi-a")))
+        check("...the network's: its master alone",
+              Net.resolve_layer("kiwi-a", True)[1] == both[:1], str(Net.resolve_layer("kiwi-a", True)))
+
+        # which peers count, from what the real wg prints
+        sh("ip", "link", "add", "wgx", "type", "wireguard")
+        for peers, short, what in (
+                ([(ka_pub, "10.99.0.0/16"), (kn_pub, "10.99.0.5/32")], {kn_pub},
+                 "one address out of the master's range: a shortcut"),
+                ([(ka_pub, "10.99.0.0/16"), (kn_pub, "")], {kn_pub}, "no address yet: one that is tried"),
+                ([(ka_pub, "10.99.0.0/16"), (kn_pub, "10.98.0.5/32")], set(),
+                 "an address nobody else carries: a peer like any other"),
+                ([(ka_pub, "0.0.0.0/0"), (kn_pub, "10.98.0.0/16")], set(),
+                 "a range of its own: a peer like any other"),
+                ([(ka_pub, "10.99.0.1/32"), (kn_pub, "10.99.0.5/32")], set(),
+                 "single addresses only, no range: all of them count"),
+                ([(ka_pub, "10.99.0.0/16,fd00:99::/64"), (kn_pub, "10.99.0.5/32,fd00:99::5/128")],
+                 {kn_pub}, "with IPv6 beside IPv4: a shortcut"),
+                ([(ka_pub, "10.99.0.0/16"), (kn_pub, "10.99.0.5/32,fd00:99::5/128")], set(),
+                 "its IPv6 address is nobody else's: it counts"),
+                ([(kn_pub, "")], set(), "alone and without an address: it counts")):
+            for x in sh("wg", "show", "wgx", "peers").split():
+                sh("wg", "set", "wgx", "peer", x, "remove")
+            for k, ips in peers:
+                sh("wg", "set", "wgx", "peer", k, "allowed-ips", ips)
+            check(f"peers: {what}", Net._wg_shortcuts("wgx") == short, sh("wg", "show", "wgx", "allowed-ips"))
+        check("...and an interface that is not WireGuard has none", Net._wg_shortcuts("lan0") == set())
+    finally:
+        REAL.discard("wg")
+        for f in files:
+            os.unlink(f)
+        peer.close()
+
+
+def t_nodeonly():
+    """At home the network's agent takes the masters' connections down and the
+    node carries everything: the Internet, the LAN and the network's other
+    sites. On leaving, nothing gets out until a master's connection is up."""
+    peer = Peer()
+    try:
+        real = lan(peer)
+        v2_world()
+        v2_route("kiwi-a")
+        cfg, ks = fresh()
+        gws = [dict(POLICY2["gateways"][0], macs=[real])]
+        FAKE["show"][("GENERAL.CON-PATH", "lan0")] = f"GENERAL.CON-PATH:{ACTIVE7}"
+        FAKE["nm_invocation"] = NM_RUN
+        here = {"gateway": "home gateway", "device": "lan0", "activation": ACTIVE7, "nm_invocation": NM_RUN}
+        net_file(d=dict(POLICY2, gateways=gws, verified=here, locked=True, modes=["full"]))
+        ks.load_policy()
+        ks.follow_policy()
+        # home: the agent took both connections down
+        v2_route("")
+        active, FAKE["active"] = FAKE["active"], []
+        for name in ("kiwi-a", "kiwi-b"):
+            sh("ip", "link", "del", name)
+        FAKE["calls"].clear()
+        ks.sync()
+        st = ks.status
+        check("at home, both VPN connections down: protected by the node", st["state"] == "trusted-node"
+              and st["exit_iface"] == "lan0" and st["network_exit"] == "home gateway"
+              and st["detail"] == "protected by home gateway", str(st))
+        check("...and the kill switch does not bring them up again", not nm("up") and not nm("modify"))
+        for a in ("10.99.0.5", "10.98.0.5", "203.0.113.9"):
+            peer.run("ip", "addr", "add", f"{a}/32", "dev", "peer0")
+        peer.run("ip", "addr", "add", "10.9.0.77/24", "dev", "peer0")
+        v4 = socket.AF_INET
+        got = probe(peer, [("internet", v4, "203.0.113.9"), ("site-a", v4, "10.99.0.5"),
+                           ("site-b", v4, "10.98.0.5"), ("lan", v4, "10.9.0.77")], port=5999)
+        check("...the Internet, both masters' networks and the LAN all go out over the LAN",
+              got == {"internet", "site-a", "site-b", "lan"}, str(got))
+        check("...every name to the network's resolver, through the node",
+              resolvectl("dns", "lan0", "10.99.0.1") and resolvectl("domain", "lan0", "~.", "~home")
+              and st["dns_path"] == "network", str(FAKE["calls"]))
+
+        # leaving: the card is in another activation, no VPN connection is up yet
+        FAKE["show"][("GENERAL.CON-PATH", "lan0")] = \
+            "GENERAL.CON-PATH:/org/freedesktop/NetworkManager/ActiveConnection/8"
+        ks.sync()
+        got = probe(peer, [("internet", v4, "203.0.113.9"), ("site-a", v4, "10.99.0.5"),
+                           ("site-b", v4, "10.98.0.5"), ("lan", v4, "10.9.0.77"), ("dns", v4, "10.99.0.1")], port=5999)
+        check("leaving, the VPN not up yet: nothing gets out", ks.status["state"] == "blocking" and not got,
+              f"{got} {ks.status}")
+        got = probe(peer, [("ep", v4, "10.9.0.2")], port=51820)
+        check("...but the masters' servers can be reached, so the VPN can come up", got == {"ep"}, str(got))
+        FAKE["active"] = active
+        for name, addr in (("kiwi-a", "10.99.0.7/16"), ("kiwi-b", "10.98.0.7/16")):
+            sh("ip", "link", "add", name, "type", "wireguard")
+            sh("ip", "addr", "add", addr, "dev", name)
+            sh("ip", "link", "set", name, "up")
+        v2_route("kiwi-a")
+        ks.sync()
+        got = probe(peer, [("internet", v4, "203.0.113.9"), ("lan", v4, "10.9.0.77")], port=5999)
+        check("the VPN is up: protected through it, and nothing beside it",
+              ks.status["state"] == "protected" and ks.status["exit_iface"] == "kiwi-a" and not got, f"{got} {ks.status}")
+    finally:
+        peer.close()
+
+
+def t_autoown():
+    """Auto-connect for a person's own VPN, without a Kiwi network: off behind
+    a trusted node, on elsewhere. With one card and with two (5G or a USB
+    stick beside the Wi-Fi). What NetworkManager would do is done by hand."""
+    home, mobile = Peer(), Peer()
+    v4, inet = socket.AF_INET, "203.0.113.9"
+    PATH = "/org/freedesktop/NetworkManager/ActiveConnection/"
+    ep = [("ep", v4, "198.51.100.7")]
+
+    def on_():
+        sh("ip", "link", "add", "own-wg", "type", "wireguard")
+        sh("ip", "addr", "add", "10.77.0.2/24", "dev", "own-wg")
+        sh("ip", "link", "set", "own-wg", "up")
+        # (narrower than what another network can hand out below: NetworkManager
+        # puts a full tunnel's routes before everything else too)
+        for quarter in ("0.0.0.0/2", "64.0.0.0/2", "128.0.0.0/2", "192.0.0.0/2"):
+            sh("ip", "route", "add", quarter, "dev", "own-wg")
+        for gw, dev in (("10.9.0.2", "lan0"), ("10.8.7.2", "lan1")):
+            sh("ip", "route", "add", "198.51.100.7/32", "via", gw, "dev", dev)
+        FAKE["active"] = ["own-wg:wireguard:own-wg"]
+
+    def off_():
+        sh("ip", "link", "del", "own-wg")
+        for _ in range(2):          # its server is reached by the default route again
+            sh("ip", "route", "del", "198.51.100.7/32")
+        FAKE["active"] = []
+
+    def card(dev, path, metric=None):
+        """That card's default route (metric None: none) and activation."""
+        gw = {"lan0": "10.9.0.2", "lan1": "10.8.7.2"}[dev]
+        sh("ip", "route", "del", "default", "dev", dev)
+        if metric is not None:
+            sh("ip", "route", "add", "default", "via", gw, "dev", dev, "metric", str(metric))
+        FAKE["show"][("GENERAL.CON-PATH", dev)] = f"GENERAL.CON-PATH:{PATH}{path}"
+
+    def look():
+        """One look of the daemon: what it asked NetworkManager for."""
+        FAKE["calls"].clear()
+        ks.sync()
+        return ["up"] * len(nm("up")) + ["down"] * len(nm("down"))
+
+    def out(*peers, port=5998):
+        return set().union(*(probe(x, [("internet", v4, inet), ("lan", v4, a)], secs=2.2, port=port)
+                             for x, a in peers))
+
+    try:
+        real = lan(home)
+        sh("ip", "link", "add", "lan1", "type", "veth", "peer", "name", "peer1")
+        sh("ip", "link", "set", "peer1", "netns", mobile.pid)
+        sh("ip", "addr", "add", "10.8.7.1/24", "dev", "lan1")
+        sh("ip", "link", "set", "lan1", "up")
+        for c in (("link", "set", "lo", "up"), ("addr", "add", "10.8.7.2/24", "dev", "peer1"),
+                  ("addr", "add", f"{inet}/32", "dev", "peer1"), ("addr", "add", "198.51.100.7/32", "dev", "peer1"),
+                  ("link", "set", "peer1", "up"), ("route", "add", "default", "via", "10.8.7.1")):
+            mobile.run("ip", *c)
+        home.run("ip", "addr", "add", "198.51.100.7/32", "dev", "peer0")
+        fake_physical("lan0", "lan1")
+        FAKE["all"] = ["own-wg:wireguard"]
+        FAKE["show"].update({
+            ("wireguard.peers", "own-wg"): "wireguard.peers:KEY= allowed-ips=0.0.0.0/0 endpoint=198.51.100.7:51820",
+            ("IP4.ADDRESS,IP6.ADDRESS,IP4.GATEWAY", "own-wg"): "IP4.ADDRESS[1]:10.77.0.2/24"})
+        NM["own-wg"] = {}                               # NetworkManager knows it
+        cfg, ks = fresh(vpn="own-wg", auto_node=True, nodes=[
+            {"name": "m1", "ip": "10.9.0.2", "mac": real, "dns": "10.9.0.2"}])
+        card("lan0", 1, 600)
+
+        # switched off, as it always was: no connection is ever touched
+        on_()
+        ks.arm("own-wg")
+        check("off by default: the VPN stays as its owner left it, at home and away", look() == []
+              and ks.status["auto_connect"] is False and ks.status["state"] == "protected", str(ks.status))
+
+        ks.auto.on_retry = None                         # no timers in here: the test looks itself
+        FAKE["calls"].clear()
+        ks.set_auto_connect(True)
+        check("switched on at home, the VPN up: it goes off, once", len(nm("down")) == 1 and not nm("up")
+              and nm("down")[0][-3:] == ["down", "id", "own-wg"] and cfg["runtime"]["auto_down"] == "own-wg",
+              f"{nm('down')} {nm('up')} {cfg['runtime']}")
+        check("...said in the status, and kept", ks.status["auto_connect"] is True and ksd.Config()["auto_connect"] is True)
+        off_()
+        check("...and the node carries everything, the LAN too", look() == [] and ks.status["state"] == "trusted-node"
+              and out((home, "10.9.0.2")) == {"internet", "lan"}, str(ks.status))
+        check("...no setting of the connection was touched", not nm("modify"))
+
+        # 5G comes up beside the Wi-Fi at home
+        card("lan1", 2, 700)
+        check("5G comes up beside the home Wi-Fi: the node still carries it, the VPN stays off",
+              look() == [] and ks.status["state"] == "trusted-node" and ks.status["exit_iface"] == "lan0", str(ks.status))
+        check("...and nothing leaves through the 5G card", out((mobile, "10.8.7.2")) == set())
+        sh("ip", "route", "add", "203.0.113.9/32", "via", "10.8.7.2", "dev", "lan1")
+        check("...not even what the kernel would send there", probe(mobile, [("internet", v4, inet)], secs=2.2, port=5998) == set())
+        sh("ip", "route", "del", "203.0.113.9/32")
+
+        # the second network hands out the Internet in two halves
+        for half in ("0.0.0.0/1", "128.0.0.0/1"):
+            sh("ip", "route", "add", half, "via", "10.8.7.2", "dev", "lan1")
+        check("another network pulls the Internet to itself, beside the node: closed, said why, no VPN on and off",
+              look() == [] and look() == [] and ks.status["state"] == "blocking"
+              and "through another uplink" in ks.status["detail"], str(ks.status))
+        check("...and nothing goes there", out((mobile, "10.8.7.2")) == set())
+        for half in ("0.0.0.0/1", "128.0.0.0/1"):
+            sh("ip", "route", "del", half, "via", "10.8.7.2", "dev", "lan1")
+        check("...that network is gone: the node again", look() == [] and ks.status["state"] == "trusted-node")
+
+        # the other card becomes the one in use, still in reach of home
+        card("lan1", 2, 100)
+        check("another card becomes the one in use: the VPN comes on, though home is in reach", look() == ["up"])
+        got = out((mobile, "10.8.7.2"))
+        check("...and until it is up nothing leaves through that card", got == set(), f"{got} {ks.status}")
+        check("...but the VPN's server is reached there", probe(mobile, ep, secs=2.2) == {"ep"})
+        on_()
+        check("...up: protected, and nothing beside it on either card", look() == [] and ks.status["state"] == "protected"
+              and not out((mobile, "10.8.7.2"), (home, "10.9.0.2")), str(ks.status))
+        check("...the note that we turned it off is gone", cfg["runtime"]["auto_down"] == "")
+
+        # back to the home Wi-Fi
+        card("lan1", 2, 700)
+        check("the home Wi-Fi is in use again: the VPN goes off again", look() == ["down"])
+        off_()
+        check("...protected by the node", look() == [] and ks.status["state"] == "trusted-node")
+
+        # leaving: Wi-Fi gone, 5G is all there is. NetworkManager still has
+        # the dead card's route in the first seconds
+        home.run("ip", "link", "set", "peer0", "down")
+        time.sleep(0.3)
+        sh("ip", "route", "replace", "default", "via", "10.9.0.2", "dev", "lan0", "metric", "600")
+        check("the Wi-Fi has no link any more, its route is still there: the VPN comes on at once",
+              not Net.has_link("lan0") and Net.has_link("lan1") and look() == ["up"], sh("ip", "route"))
+        ks.auto._asked = (None, 0, 0.0)
+        home.run("ip", "link", "set", "peer0", "up")
+        time.sleep(0.3)
+        card("lan0", 1, None)
+        check("the Wi-Fi is gone, 5G is left: the VPN comes on at once", look() == ["up"])
+        got = out((mobile, "10.8.7.2"))
+        check("...nothing leaves until it is up", got == set() and ks.status["state"] == "blocking", f"{got} {ks.status}")
+        check("...the same moment again: not asked twice", look() == [])
+        ks.auto._asked = (ks.auto._asked[0], 1, time.monotonic() - 16)
+        check("...still not up after 15 s: asked again", look() == ["up"])
+        check("...then not before 30 s", look() == [] and ks.auto._asked[1] == 2)
+        card("lan1", 3, 700)
+        check("another network meanwhile: asked at once", look() == ["up"])
+        on_()
+        check("...up: protected", look() == [] and ks.status["state"] == "protected")
+        off_()
+        check("somebody takes it down out there: it comes on again", look() == ["up"])
+        card("lan1", 3, None)
+        check("no network at all: nothing to ask for", look() == [])
+
+        # home again: NetworkManager's own autoconnect, and a person's hand
+        card("lan0", 4, 600)
+        look()
+        on_()
+        check("home, and NetworkManager starts the VPN by itself a moment later: off", look() == ["down"])
+        ks.auto._home_at -= ks.auto.SETTLE_SEC + 1
+        check("...somebody brings it up by hand later: theirs, left alone", look() == [] and ks.status["state"] == "protected",
+              str(FAKE["calls"]))
+        card("lan0", 5, 600)
+        check("...until they come home the next time", look() == ["down"])
+        off_()
+        look()
+
+        # a node that misses one answer
+        real_mac, ksd.Net.gw_mac = ksd.Net.gw_mac, staticmethod(lambda *_a: None)
+        check("the node does not answer once: closed, but the VPN is not started for it", look() == []
+              and ks.status["state"] == "blocking", str(ks.status))
+        ksd.Net.gw_mac = staticmethod(real_mac)
+        check("...it answers again: as before", look() == [] and ks.status["state"] == "trusted-node")
+        ksd.Net.gw_mac = staticmethod(lambda *_a: "02:00:00:00:00:99")
+        look()
+        check("somebody else at the node's address: closed, and the VPN comes on", look() == ["up"]
+              and ks.status["state"] == "blocking", str(ks.status))
+        ksd.Net.gw_mac = staticmethod(real_mac)
+        look()
+
+        FAKE["calls"].clear()
+        cfg["runtime"]["auto_down"] = "own-wg"
+        ks.set_auto_connect(False)
+        check("switched off at home: the VPN we turned off comes back on", len(nm("up")) == 1 and not nm("down")
+              and cfg["runtime"]["auto_down"] == "" and look() == [], str(FAKE["calls"]))
+        ks.set_auto_connect(True)
+        ks.disarm()
+        on_()
+        check("the kill switch is off: no connection is touched", look() == [] and ks.status["auto_connect"] is True)
+        cfg["split"] = {"own-wg": {"split": True, "subnets": "", "domains": ""}}
+        ks.arm("own-wg")
+        check("only its networks: no node stands in for that, the VPN is left alone", look() == [], str(FAKE["calls"]))
+        cfg["split"] = {}
+        for bad in ({"vpn": ""}, {"mode": "node"}):
+            keep = {k: cfg[k] for k in bad}
+            for k, v in bad.items():
+                cfg[k] = v
+            check(f"{bad}: nothing to switch", look() == [])
+            for k, v in keep.items():
+                cfg[k] = v
+        check("without admin rights: not theirs to switch", "only administrators" in raised(ks.set_auto_connect, False, True))
+        check("auto_connect is a setting like the others", "auto_connect" in ksd.SETTABLE
+              and ksd.clean_setting("auto_connect", "yes") in (True, "1", 1))
+    finally:
+        home.close()
+        mobile.close()
+
+
 def t_endpoints():
     sp = Net._split_hostport
     for tok, want in (("198.51.100.44:51820", ("198.51.100.44", "51820", "")),
@@ -4567,13 +5091,13 @@ def t_install():
 
 
 GROUPS = {"validate": t_validate, "limits": t_limits, "rulesets": t_rulesets, "failclosed": t_failclosed,
-          "inject": t_inject, "mgmt": t_mgmt, "endpoints": t_endpoints, "net6": t_net6,
+          "inject": t_inject, "mgmt": t_mgmt, "endpoints": t_endpoints, "near": t_near, "nodeonly": t_nodeonly, "autoown": t_autoown, "net6": t_net6,
           "arp": t_arp, "classify": t_classify, "nm": t_nm, "fwd": t_fwd, "churn": t_churn,
           "monitor": t_monitor, "dbus": t_dbus, "install": t_install, "hotspot": t_hotspot,
           "netfile": t_netfile, "netabsent": t_netabsent, "netfull": t_netfull,
           "nexthop": t_nexthop, "gatecut": t_gatecut, "wayin": t_wayin, "lanrange": t_lanrange, "netgateway": t_netgateway, "netv2": t_netv2, "netv2dns": t_netv2dns,
           "netnetwork": t_netnetwork, "netoff": t_netoff, "netbad": t_netbad, "netlocked": t_netlocked,
-          "netchoice": t_netchoice, "rights": t_rights, "forall": t_forall,
+          "netchoice": t_netchoice, "netauto": t_netauto, "rights": t_rights, "forall": t_forall,
           "netown": t_netown, "netsettings": t_netsettings, "ownsplit": t_ownsplit,
           "netfallback": t_netfallback, "netdbus": t_netdbus, "ext": t_ext}
 

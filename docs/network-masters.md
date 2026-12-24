@@ -54,6 +54,7 @@ computer, a file that cannot be used, and a file that goes away
 | `network`, `modes`, `default`, `locked` | As in version 1. |
 | `masters` | 1 to 8 masters. Each has a `name`, its connection `vpn` (WireGuard), its VPN ranges `mesh` (at least one), its resolvers `dns`, which must lie in its own ranges, and its DNS `domains`. No two masters may share a name, a connection, a range or a domain. |
 | `choice` | Optional; only with `locked` set to `true`. `true` lets the person switch between `full` and `network`; `modes` may then not contain `off` ([Leaving the choice to the person](network.md#leaving-the-choice-to-the-person)). |
+| `auto_connect` | Optional. `true` or `false`: whether Auto-connect is on when the person picked nothing ([Auto-connect](#auto-connect)). Write it only if the agent follows the person's pick. Versions before 0.6.0 ignore it. |
 | `prefer` | The master whose resolvers get every name while no master is the default route: on a gateway's LAN, and in `network` mode. Optional; the first master when it is left out. |
 | `gateways` | As in version 1, plus an optional `check`: up to 4 `address:port` (TCP) where the agent checks that this LAN is the network's own. |
 | `verified` | Optional. The agent's record that it checked a gateway: the gateway's `name`, the network card (`device`), that card's NetworkManager activation (`nmcli -g GENERAL.CON-PATH device show <device>`) and NetworkManager's current run (`nm_invocation`: `systemctl show -p InvocationID --value NetworkManager.service`). All four are required. A fifth, `link_losses`, is optional: how often that card had lost its link when the check began ([Recognising home](#recognising-home)). |
@@ -64,6 +65,21 @@ A file can hold up to 8 masters with 64 ranges, 8 resolvers and 32 domains
 each, and 256 gateways with 16 MAC addresses and 4 `check` addresses each. It
 can be up to 256 KiB. A file over one of these limits is refused as a whole.
 Versions before 0.4.5 accept 32 gateways, 32 ranges and 64 KiB.
+
+### Other peers in a master's connection
+
+On a LAN it checked, the agent may add WireGuard peers to a master's
+connection that is up, one for each of the network's machines on that LAN.
+Such a peer carries a single address (`/32`, or `/128` for IPv6) out of the
+range the master's peer carries, or no address while the agent still tries
+it. The kill switch does not take such a peer for the master:
+
+- It gets no rule of its own. In `full` it can be reached only while a trusted
+  gateway carries the Internet, because the LAN's private range is open then.
+  Everywhere else its LAN address is blocked, unless one of your settings
+  allows that network.
+- Its handshakes do not count for the master's session. The status says when
+  the master does not answer, also while such a machine does.
 
 ## Which master carries traffic
 
@@ -141,6 +157,38 @@ the LAN is opened for it. A `check` address may be the gateway itself or
 another machine reached over that LAN, for example the network's control
 node.
 
+## Auto-connect
+
+With Auto-connect on, the computer's traffic goes through the network's
+gateway on a LAN the agent checked, and through the VPN everywhere else. With
+it off, everything goes through the VPN on that LAN too. The agent does this;
+the kill switch changes no connection for it, and its rules are the same with
+the switch on and off.
+
+Behind a trusted gateway the agent may take the masters' connections down. The
+kill switch does not bring them up again: the Internet, the LAN and the
+masters' ranges then go through the gateway, and every name is asked there.
+When the computer leaves that LAN, `full` blocks everything except the
+masters' servers until one of the connections is up and carries the traffic.
+So bring it up at once.
+
+The kill switch offers the switch in the Quick Settings menu and keeps the
+person's pick. It does so only when the file has `auto_connect`, and only
+where the tunnel is the person's to choose: on a computer that is not
+`locked`, or with `choice`. On any other locked computer the network decides,
+and no pick is shown or taken.
+
+Two fields of the status are for the agent, both empty while the switch is
+not offered:
+
+- `network_auto_connect`: the person's pick, `on` or `off`; empty while they
+  have not picked. Without a pick, the network's own setting counts.
+- `network_auto_default`: what the file says, `on` or `off`.
+
+The pick stays through restarts and new files. It is not used while the
+network does not leave it to the person, and it is forgotten when the
+computer leaves the network. A change sends the D-Bus signal `Changed`.
+
 ## What the agent has to do
 
 - Make one WireGuard connection per master, each with its own listen port or
@@ -167,7 +215,8 @@ node.
   while a gateway carries the Internet: when a LAN is swapped behind a switch,
   nothing on this computer changes.
 - Follow the mode: in `own` and `off` bring the masters' connections down,
-  and in `full` and `network` up. The kill switch does this for a version 1
+  and in `full` and `network` up, except behind a trusted gateway
+  ([Auto-connect](#auto-connect)). The kill switch does this for a version 1
   file's connection; with version 2 it changes none. The mode is in the
   kill switch's status (`network_mode`, over D-Bus or `kiwi-killswitch
   status`).

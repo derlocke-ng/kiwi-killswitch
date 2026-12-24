@@ -3,6 +3,35 @@
 Releases of kiwi-killswitch. The newest is on top; its heading is the
 version in kiwi.manifest.
 
+## 0.6.0 — 2026-12-24
+
+- **Auto-connect.** When you turn it on, the kill switch turns your VPN off
+  behind a trusted node, which tunnels for you already, and on everywhere else:
+  on other Wi-Fi, another cable, mobile data. It happens by itself, and nothing
+  leaves outside the node or the VPN while it changes. The switch is under your
+  connection in Quick Settings, and in the app under *Trusted Node*. It is off
+  by default, and without it the kill switch still never touches your
+  connections. See [Auto-connect](docs/usage.md#auto-connect).
+
+On a computer in a Kiwi network:
+
+- **Auto-connect there is the network's.** Its agent switches the connections;
+  the switch in Quick Settings appears once the network offers it, which needs
+  a later release of kiwi-server. On a managed computer the network decides,
+  unless it leaves the tunnel to the person. See
+  [Auto-connect](docs/network.md#auto-connect).
+- **The VPN may be off behind the network's gateway.** The gateway then carries
+  everything, and when the computer leaves, nothing gets out until the VPN is
+  up again. The kill switch does not bring it up there by itself.
+- **A machine on the LAN is not taken for the master.** An agent can add the
+  network's machines on the LAN to the VPN connection as WireGuard peers. The
+  kill switch would have let WireGuard out to their LAN addresses on every LAN,
+  also on one that nobody had checked, and such a machine hid that the master
+  was gone. See
+  [Other peers in a master's connection](docs/network-masters.md#other-peers-in-a-masters-connection).
+- The guide says that a person's choice of the tunnel comes back when the
+  network allows the choice again.
+
 ## 0.5.0 — 2026-12-22
 
 For computers that a Kiwi network manages.

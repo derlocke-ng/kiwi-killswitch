@@ -10,10 +10,14 @@ import {Extension, gettext as _} from 'resource:///org/gnome/shell/extensions/ex
 const DEST = 'eu.kiwinetwork.KillSwitch';
 const OBJ = '/eu/kiwinetwork/KillSwitch';
 
+// What a person without admin rights calls instead (see call).
+const FOR_EVERYONE = {SetMode: 'ChooseMode', SetAutoConnect: 'ChooseAutoConnect'};
+
 // Talk to kiwi-killswitchd over the system bus. Passwordless via its bus
 // policy, so there is no pkexec and no authentication dialog. The policy lets
-// administrators make every call. Everyone else may make two, which answer
-// only on a computer its network manages: GetNetworkStatus and ChooseMode.
+// administrators make every call. Everyone else may make three, which answer
+// only on a computer its network manages: GetNetworkStatus, ChooseMode and
+// ChooseAutoConnect.
 // This extension
 // is an unprivileged process and never touches the firewall itself — it only
 // asks the daemon, which is the whole reason for the split.
@@ -150,17 +154,21 @@ const KillSwitchToggle = GObject.registerClass({
     // connections protects it with your own settings (`own`), as before.
     // Locked: only the network's entry, its switch fixed as the file says —
     // or free, where the network leaves that to the person (network_choice).
+    // A second switch, where the network offers it and leaves it to the
+    // person: "Auto-connect", whether its gateway stands in for the VPN on its LAN.
     _buildModeList(st, vpns) {
         const modes = String(st.network_modes || '').split(' ').filter(m => m);
         const locked = Boolean(st.network_locked);
         const choice = !locked || Boolean(st.network_choice);
         const mode = String(st.network_mode || '');
+        const auto = choice ? String(st.network_auto_default || '') : '';
+        const autoOn = (st.network_auto_connect || auto) === 'on';
         const own = locked ? [] : vpns.filter(([name]) => name !== st.network_vpn);
         // network_default is in the key: from Off, picking the network means
         // its default, and a new default with nothing else changed left the
         // entry asking for the old one
         if (this._same(['net', st.network, modes, mode, locked, choice, own, st.vpn, st.split,
-            st.network_default]))
+            st.network_default, auto, autoOn, st.auto_connect]))
             return;
         this.menu.setHeader('network-vpn-symbolic', _('Kiwi Kill Switch'), '');
         this._vpns.removeAll();
@@ -192,8 +200,10 @@ const KillSwitchToggle = GObject.registerClass({
             only.setSensitive(choice);
             this._vpns.addMenuItem(only);
         }
+        if (onNet && auto)
+            this._addAutoSwitch(autoOn, _('Local gateway if there is one, else VPN'));
         if (locked) {
-            const note = new PopupMenu.PopupMenuItem(onNet && usable.length === 2 && choice
+            const note = new PopupMenu.PopupMenuItem(onNet && choice && (usable.length === 2 || auto)
                 ? _('The rest is set by your network') : _('Set by your network'));
             note.setSensitive(false);
             this._vpns.addMenuItem(note);
@@ -203,9 +213,28 @@ const KillSwitchToggle = GObject.registerClass({
             const on = mode === 'own' && st.vpn === name;
             pick(active === 'yes' ? `${name}  ✓` : name, 'Arm', name, on);
             if (on)
-                this._addSplitSwitch(name, Boolean(st.split));
+                this._addOwnSwitches(name, Boolean(st.split), st.auto_connect);
         }
         pick(_('Off'), 'SetMode', 'off', mode === 'off');
+    }
+
+    // On a Kiwi network its agent does it, for your own VPN the daemon. The
+    // name alone does not say which way "on" is, so the line under it does.
+    _addAutoSwitch(on, line) {
+        const item = new PopupMenu.PopupSwitchMenuItem(_('Auto-connect'), on);
+        item.label.clutter_text.set_markup(`${_('Auto-connect')}\n<span size="smaller" alpha="65%">${line}</span>`);
+        item.connect('toggled', (_item, state) => this._act('SetAutoConnect',
+            new GLib.Variant('(b)', [state])));
+        this._vpns.addMenuItem(item);
+    }
+
+    // The switches under the connection you picked. Auto-connect goes with
+    // everything through it: with "Only its networks" there is no node that
+    // stands in for it. (Undefined: a daemon that does not have it.)
+    _addOwnSwitches(name, split, auto) {
+        this._addSplitSwitch(name, split);
+        if (!split && auto !== undefined)
+            this._addAutoSwitch(Boolean(auto), _('Off at a trusted node, on elsewhere'));
     }
 
     // "Only its networks" under the connection you picked: its networks
@@ -218,8 +247,8 @@ const KillSwitchToggle = GObject.registerClass({
         this._vpns.addMenuItem(only);
     }
 
-    _buildVpnList(vpns, current, split = false) {
-        if (this._same([vpns, current, split]))
+    _buildVpnList(vpns, current, split = false, auto = undefined) {
+        if (this._same([vpns, current, split, auto]))
             return;
         this.menu.setHeader('network-vpn-symbolic', _('Kiwi Kill Switch'), '');
         this._vpns.removeAll();
@@ -241,7 +270,7 @@ const KillSwitchToggle = GObject.registerClass({
                 ? PopupMenu.Ornament.DOT : PopupMenu.Ornament.NONE);
             this._vpns.addMenuItem(item);
             if (name === current)
-                this._addSplitSwitch(name, split);
+                this._addOwnSwitches(name, split, auto);
         }
     }
 
@@ -296,7 +325,7 @@ const KillSwitchToggle = GObject.registerClass({
         this.subtitle = method === 'Disarm' ? _('Turning off…')
             : method === 'Arm' ? _('Arming…') : _('Switching…');
         try {
-            await call(this._limited && method === 'SetMode' ? 'ChooseMode' : method,
+            await call(this._limited ? FOR_EVERYONE[method] ?? method : method,
                 params, null, this._cancellable);
         } catch (e) {
             if (cancelled(e))
@@ -390,7 +419,7 @@ const KillSwitchToggle = GObject.registerClass({
         if (st.network)
             this._buildModeList(st, vpns);
         else
-            this._buildVpnList(vpns, st.vpn || '', Boolean(st.split));
+            this._buildVpnList(vpns, st.vpn || '', Boolean(st.split), st.auto_connect);
 
         let sub;
         switch (state) {

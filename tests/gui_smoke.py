@@ -656,7 +656,7 @@ def pages_and_kit(app):
 # ── the round trip, against the real daemon ──────────────────────────────────
 ROUND = [  # (setting, a new value), in an order that works: auto_node after
     # trusted_node, instant_apply last (from then on a change is in effect at once)
-    ("mode", "node"), ("trusted_node", "n1"), ("auto_node", "1"), ("dns_mode", "custom"),
+    ("mode", "node"), ("trusted_node", "n1"), ("auto_node", "1"), ("auto_connect", "1"), ("dns_mode", "custom"),
     ("dns_custom", "9.9.9.9"), ("dns_dot", "1"), ("dns_search", "~kiwi"),
     ("bypass_subnets", "192.168.1.0/24"), ("allow_lan", "1"), ("allow_in_ports", "22 2222"),
     ("mgmt_subnets", "192.168.0.0/16"), ("strict_input", "1"), ("hardening", "standard"),

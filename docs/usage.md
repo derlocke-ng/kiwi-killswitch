@@ -108,6 +108,35 @@ connection. You can name them yourself with `kiwi-killswitch split subnets`
 and `split domains`. Without the switch, such a VPN is protected as a full
 kill switch: everything else is blocked, and the status says so.
 
+## Auto-connect
+
+**Auto-connect**, the switch under your connection in Quick Settings and in the
+app under *Trusted Node*, turns your VPN off and on for you:
+
+- Behind a [trusted node](settings.md#mode-and-trusted-node) your VPN goes off.
+  The node tunnels for you, so everything goes through it, and you reach the
+  LAN there.
+- Everywhere else your VPN comes on: on other Wi-Fi, on another cable, on
+  mobile data. If it does not come up, it is tried again, at growing intervals.
+
+It is off by default. It works while the kill switch is on, and nothing leaves
+outside the node or the VPN while it changes. With two cards in use, such as
+Wi-Fi and mobile data, the one your computer sends through decides: the VPN
+goes off only when that one leads to the node.
+
+If you start the VPN by hand behind the node, it stays on until you come there
+the next time. Without a trusted node in the kill switch, your VPN is always
+on. The connection has to be able to start without asking you for a password:
+in GNOME Settings, store it for all users. From a terminal:
+
+```bash
+kiwi-killswitch set auto_connect 1
+kiwi-killswitch apply
+```
+
+On a computer in a Kiwi network, the network has an Auto-connect of its own
+([Auto-connect](network.md#auto-connect)).
+
 ## Before you arm on a machine you reach over SSH
 
 Arming pins the rule for established connections to the exit interface, so a

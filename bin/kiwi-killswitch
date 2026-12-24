@@ -162,7 +162,7 @@ usage: kiwi-killswitch <command>
 
   nodes                  list trusted kiwi-nodes
 
-Settings: vpn, mode, trusted_node, auto_node, dns_mode, dns_custom, dns_dot,
+Settings: vpn, mode, trusted_node, auto_node, auto_connect, dns_mode, dns_custom, dns_dot,
 dns_search, bypass_subnets, allow_lan, allow_in_ports, mgmt_subnets,
 strict_input, hardening, hardening_confirm_sec, instant_apply, doh_servers,
 doh_path, developer_mode, deadman_sec

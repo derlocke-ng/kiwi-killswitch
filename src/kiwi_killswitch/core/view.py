@@ -26,6 +26,7 @@ OWN_KEYS = (
     "mode",
     "trusted_node",
     "auto_node",
+    "auto_connect",
     "dns_mode",
     "dns_custom",
     "dns_dot",
@@ -250,6 +251,7 @@ STORED = {  # the network's full and network modes: kept, used again in `own`
     "mode": "stored: {net}'s mode is used now",
     "trusted_node": "stored: {net}'s gateways stand in now",
     "auto_node": "stored: {net}'s gateways stand in now",
+    "auto_connect": "stored: {net}'s own connection is used now",
     "nodes": "stored: {net}'s gateways stand in now",
     "dns_mode": "stored: every name goes to {net}'s resolvers now",
     "dns_custom": "stored: every name goes to {net}'s resolvers now",
@@ -272,6 +274,7 @@ SPLIT = {  # your own connection with "Only its networks" (design/ARCHITECTURE.m
     "dns_search": "not used: with “Only its networks” only its domains go to its resolver",
     "trusted_node": "not used with “Only its networks”",
     "auto_node": "not used with “Only its networks”",
+    "auto_connect": "not used with “Only its networks”",
     "nodes": "not used with “Only its networks”",
 }
 NODE = "not used: with node access the Internet stays open"
