@@ -3,6 +3,23 @@
 Releases of kiwi-killswitch. The newest is on top; its heading is the
 version in kiwi.manifest.
 
+## Unreleased
+
+For computers that a Kiwi network manages. The next release of kiwi-server
+lets them reach the network's machines on the same LAN directly.
+
+- **A machine on the LAN is not taken for the master.** The network's agent
+  adds these machines to the VPN connection as WireGuard peers of their own.
+  The kill switch let WireGuard out to their LAN addresses on every LAN, also
+  on one that nobody had checked. They get no rule of their own now, and are
+  reached only on a LAN whose gateway is trusted. See
+  [Other peers in a master's connection](docs/network-masters.md#other-peers-in-a-masters-connection).
+- **The status says when the master does not answer**, also while such a
+  machine does. Until now its connection hid that the master was gone, and
+  names were still asked there.
+- The guide says that a person's choice of the tunnel comes back when the
+  network allows the choice again.
+
 ## 0.5.0 — 2026-12-22
 
 For computers that a Kiwi network manages.

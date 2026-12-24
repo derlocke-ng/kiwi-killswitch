@@ -1712,11 +1712,40 @@ class Net:
         return eps
 
     @staticmethod
-    def _wg_endpoints(iface):
+    def _wg_shortcuts(iface):
+        """The peers (public keys) that only shorten the way to single
+        addresses of another peer's range. On a LAN it checked, a Kiwi
+        network's agent adds one for each node there: the node's one address,
+        out of the range its master carries, or no address yet while it still
+        tries the node. Such a peer says nothing about the VPN itself."""
+        nets = {}
+        for ln in run(["wg", "show", iface, "allowed-ips"]).stdout.splitlines():
+            key, _, val = ln.partition("\t")
+            toks = [] if val.strip() == "(none)" else val.split()
+            got = [norm_subnet(t) for t in toks]
+            if key and all(got):            # unreadable: it counts like any peer
+                nets[key] = [ipaddress.ip_network(n) for n in got]
+        wide = [n for ns in nets.values() for n in ns if n.num_addresses > 1]
+        if not wide:
+            return set()
+        return {key for key, ns in nets.items()
+                if all(n.num_addresses == 1
+                       and any(n.version == w.version and n.subnet_of(w) for w in wide)
+                       for n in ns)}
+
+    @staticmethod
+    def _wg_endpoints(iface, network=False):
+        """The servers of a WireGuard tunnel that is up. `network`: a Kiwi
+        network's connection, whose masters are its servers. Its nodes on this
+        LAN are not: they are reached because the LAN is trusted, and a rule
+        of their own would outlive that trust. In a person's own connection
+        every peer is one they put there, and its handshake has to get out."""
         eps = []
-        for ln in run(["wg", "show", iface, "endpoints"]).stdout.splitlines():
+        lines = run(["wg", "show", iface, "endpoints"]).stdout.splitlines()
+        skip = Net._wg_shortcuts(iface) if network and len(lines) > 1 else ()
+        for ln in lines:
             f = ln.split()
-            if len(f) > 1 and f[1] != "(none)":
+            if len(f) > 1 and f[1] != "(none)" and f[0] not in skip:
                 host, port, _ = Net._split_hostport(f[1])
                 eps.append((host, "udp", port))
         return eps
@@ -1728,7 +1757,9 @@ class Net:
         renews its session every two minutes) has had none for longer than
         WireGuard keeps keys. A quiet peer without keepalive handshakes only
         when there is something to send, so its age proves nothing — it is
-        not silent. Not WireGuard, or unreadable: not silent either."""
+        not silent. A peer that only shortens the way to single addresses
+        (_wg_shortcuts) is not asked: a node that answers on the LAN hid that
+        the master was gone. Not WireGuard, or unreadable: not silent either."""
         return Net.wg_state(iface) is True
 
     @staticmethod
@@ -1744,9 +1775,11 @@ class Net:
             if len(f) == 2:
                 ka[f[0]] = f[1]
         now, peers = time.time(), 0
-        for ln in hs.stdout.splitlines():
+        lines = hs.stdout.splitlines()
+        skip = Net._wg_shortcuts(iface) if len(lines) > 1 else ()
+        for ln in lines:
             f = ln.split()
-            if len(f) != 2 or not f[1].isascii() or not f[1].isdigit():
+            if len(f) != 2 or not f[1].isascii() or not f[1].isdigit() or f[0] in skip:
                 continue
             peers += 1
             ts = int(f[1])
@@ -1774,16 +1807,17 @@ class Net:
             pass
 
     @staticmethod
-    def resolve_layer(spec):
-        """(iface, [(host, proto, port)]) for a VPN connection or raw iface."""
+    def resolve_layer(spec, network=False):
+        """(iface, [(host, proto, port)]) for a VPN connection or raw iface.
+        `network`: it is a Kiwi network's (see _wg_endpoints)."""
         iface, eps = "", []
         if run(["wg", "show", spec]).returncode == 0:          # native wg iface
             iface = spec
-            eps = Net._wg_endpoints(spec)
+            eps = Net._wg_endpoints(spec, network)
         elif Net.conn_active(spec):
             iface = Net.ip_iface(spec)
             if iface and Net.iface_up(iface) and run(["wg", "show", iface]).returncode == 0:
-                eps = Net._wg_endpoints(iface)
+                eps = Net._wg_endpoints(iface, network)
         elif spec and Net.iface_up(spec):
             iface = spec
         if not eps:
@@ -2493,7 +2527,7 @@ class Situation:
         # connected.
         vpn_ifc = ""
         if p["vpn"]:
-            vpn_ifc, raw = Net.resolve_layer(p["vpn"])
+            vpn_ifc, raw = Net.resolve_layer(p["vpn"], self.policy is not None)
             eps = []
             for host, proto, port in raw:
                 if not is_literal_ip(host):
@@ -4426,7 +4460,7 @@ class KillSwitch:
         live = Net.route_dev()
         found = []
         for m in pol.masters:
-            iface, raw = Net.resolve_layer(m["vpn"])
+            iface, raw = Net.resolve_layer(m["vpn"], True)
             found.append((m, iface if valid_iface(iface) else "", raw))
         up = [f for f in found if f[1]]
         self._v2_tuns = [(m["name"], m["vpn"], iface) for m, iface, _raw in found]

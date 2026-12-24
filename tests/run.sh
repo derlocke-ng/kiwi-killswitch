@@ -14,7 +14,7 @@
 set -u
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-all=(validate limits endpoints nm rulesets failclosed inject mgmt net6 arp classify fwd hotspot churn monitor dbus
+all=(validate limits endpoints near nm rulesets failclosed inject mgmt net6 arp classify fwd hotspot churn monitor dbus
      netfile netabsent netfull netgateway nexthop gatecut wayin lanrange netv2 netv2dns netnetwork netoff netbad netlocked netchoice netown netsettings ownsplit netfallback netdbus
      rights ext install forall gui)
 groups=("$@")

@@ -3924,6 +3924,165 @@ def t_classify():
         peer.close()
 
 
+def t_near():
+    """A Kiwi network's nodes on this LAN, as WireGuard peers of their own
+    beside the master (kiwi-server's one-address.md, "A PC at home"): the
+    agent adds them, NetworkManager's connection does not know them. Real
+    WireGuard on both sides, real handshakes."""
+    def keys():
+        k = subprocess.run(["wg", "genkey"], capture_output=True, text=True, check=True).stdout.strip()
+        return k, subprocess.run(["wg", "pubkey"], input=k, capture_output=True, text=True,
+                                 check=True).stdout.strip()
+
+    def keyfile(k):
+        f = os.path.join(SCR, f"wg{len(files)}.key")
+        with open(f, "w", opener=lambda n, fl: os.open(n, fl, 0o600)) as fh:
+            fh.write(k)
+        files.append(f)
+
+    def ends():
+        """The servers the rules let out to."""
+        return sorted(ln.strip() for ln in chain("output").splitlines() if "vpn endpoint" in ln)
+
+    def seen(pub):
+        out = sh("wg", "show", "kiwi-a", "latest-handshakes")
+        return int(dict(ln.split("\t") for ln in out.splitlines()).get(pub, "0"))
+
+    def master_a():
+        return {m["name"]: m["state"] for m in json.loads(ks.status["network_master_states"])}["a"]
+
+    def ping(addr, n=3):
+        return subprocess.run(["ping", "-n", "-q", "-c", str(n), "-i", "0.3", "-W", "1", addr],
+                              capture_output=True).returncode == 0
+
+    peer, files = Peer(), []
+    REAL.add("wg")
+    try:
+        real = lan(peer)
+        v2_world()
+        (pc, pc_pub), (ka, ka_pub), (kn, kn_pub), (_kt, kt_pub) = keys(), keys(), keys(), keys()
+        for k in (pc, ka, kn):
+            keyfile(k)
+        # a: the master (10.9.0.2, not there yet), a node at 10.9.0.3, and one
+        # the agent is still trying: no address of its own yet
+        r = sh("wg", "set", "kiwi-a", "private-key", files[0], "listen-port", "51900",
+               "peer", ka_pub, "endpoint", "10.9.0.2:51820", "persistent-keepalive", "25",
+               "allowed-ips", "0.0.0.0/0,::/0",
+               "peer", kn_pub, "endpoint", "10.9.0.3:51821", "persistent-keepalive", "1",
+               "allowed-ips", "10.99.0.5/32",
+               "peer", kt_pub, "endpoint", "10.9.0.4:51821", "allowed-ips", "")
+        check("real WireGuard is there for this group", r == "", r)
+        peer.run("ip", "addr", "add", "10.9.0.3/24", "dev", "peer0")
+        for name, f, port, addr in (("node", files[2], "51821", "10.99.0.5/32"),
+                                    ("hub", files[1], "51820", "10.99.0.1/32")):
+            peer.run("ip", "link", "add", name, "type", "wireguard")
+            peer.run("wg", "set", name, "private-key", f, "listen-port", port,
+                     "peer", pc_pub, "allowed-ips", "10.99.0.7/32")
+            peer.run("ip", "addr", "add", addr, "dev", name)
+        peer.run("ip", "link", "set", "node", "up")         # the master stays off
+        peer.run("ip", "route", "add", "10.99.0.7/32", "dev", "node")
+        v2_route("kiwi-a")
+        cfg, ks = fresh()
+        gws = [dict(POLICY2["gateways"][0], macs=[real])]
+        net_file(d=dict(POLICY2, gateways=gws))
+        ks.load_policy()
+        ks.follow_policy()
+        st = ks.status
+        check("on a LAN that is not checked: out through the master's connection, not its LAN",
+              st["state"] == "protected" and st["exit_iface"] == "kiwi-a", str(st))
+        check("...only the masters are servers: no rule for a node's LAN address",
+              ends() == ['ip daddr 10.9.0.2 udp dport 51820 accept comment "vpn endpoint"',
+                         'ip daddr 10.9.0.2 udp dport 51821 accept comment "vpn endpoint"'], str(ends()))
+        check("...so a node there gets no handshake", not ping("10.99.0.5") and seen(kn_pub) == 0)
+
+        # home: the agent checked this LAN, the gateway carries the Internet
+        v2_route("")
+        FAKE["show"][("GENERAL.CON-PATH", "lan0")] = f"GENERAL.CON-PATH:{ACTIVE7}"
+        FAKE["nm_invocation"] = NM_RUN
+        net_file(d=dict(POLICY2, gateways=gws, verified={
+            "gateway": "home gateway", "device": "lan0", "activation": ACTIVE7,
+            "nm_invocation": NM_RUN}))
+        ks.load_policy()
+        ks.sync()
+        st = ks.status
+        check("behind the checked gateway: it carries the Internet",
+              st["state"] == "trusted-node" and st["network_gateway"] == "trusted", str(st))
+        for _ in range(8):
+            if ping("10.99.0.5"):
+                break
+        check("...the node answers at its VPN address, directly over the LAN",
+              seen(kn_pub) > 0 and ping("10.99.0.5"), sh("wg", "show", "kiwi-a"))
+        check("...because the LAN is trusted: it still has no rule of its own",
+              "10.9.0.3" not in chain("output") + chain("via_gate"), chain("output"))
+        ks.sync()
+        check("the master does not answer: the status says so, though a node does",
+              master_a() == "no session" and ks.watch[1] is True, ks.status["network_master_states"])
+        check("...and names go through the gateway, not to the silent master",
+              "no WireGuard session on kiwi-a" in ks.status["detail"], ks.status["detail"])
+        svc = ksd.Service.__new__(ksd.Service)
+        svc.cfg, svc.ks, svc.conn = cfg, ks, None
+        peer.run("ip", "link", "set", "hub", "up")
+        for _ in range(12):
+            ping("10.99.0.1", 1)
+            if seen(ka_pub):
+                break
+            time.sleep(0.5)
+        check("the master is back: noticed on the next tick",
+              seen(ka_pub) > 0 and svc._tunnel_changed(), sh("wg", "show", "kiwi-a"))
+        ks.sync()
+        check("...and said", master_a() == "session" and ks.watch[1] is False,
+              ks.status["network_master_states"])
+
+        # the same card in another activation: a cable in another LAN, perhaps
+        FAKE["show"][("GENERAL.CON-PATH", "lan0")] = \
+            "GENERAL.CON-PATH:/org/freedesktop/NetworkManager/ActiveConnection/8"
+        v2_route("kiwi-a")
+        ks.sync()
+        got = probe(peer, [("node", socket.AF_INET, "10.9.0.3")], port=51999)
+        check("the LAN counts as checked no more: a node's LAN address is closed at once",
+              ks.status["state"] == "protected" and not got and "10.9.0.3" not in chain("output")
+              and len(ends()) == 2, f"{got} {ends()}")
+        was = seen(kn_pub)
+        time.sleep(2.5)                     # its keepalive, every second
+        check("...also for WireGuard's own packets to it", not ping("10.99.0.5", 1), str(was))
+
+        # a person's own VPN, with a hub and a server of its own beside it
+        both = [("10.9.0.2", "udp", "51820"), ("10.9.0.3", "udp", "51821"), ("10.9.0.4", "udp", "51821")]
+        check("a person's own connection: every peer they put there is a server",
+              sorted(Net.resolve_layer("kiwi-a")[1]) == both, str(Net.resolve_layer("kiwi-a")))
+        check("...the network's: its master alone",
+              Net.resolve_layer("kiwi-a", True)[1] == both[:1], str(Net.resolve_layer("kiwi-a", True)))
+
+        # which peers count, from what the real wg prints
+        sh("ip", "link", "add", "wgx", "type", "wireguard")
+        for peers, short, what in (
+                ([(ka_pub, "10.99.0.0/16"), (kn_pub, "10.99.0.5/32")], {kn_pub},
+                 "one address out of the master's range: a shortcut"),
+                ([(ka_pub, "10.99.0.0/16"), (kn_pub, "")], {kn_pub}, "no address yet: one that is tried"),
+                ([(ka_pub, "10.99.0.0/16"), (kn_pub, "10.98.0.5/32")], set(),
+                 "an address nobody else carries: a peer like any other"),
+                ([(ka_pub, "0.0.0.0/0"), (kn_pub, "10.98.0.0/16")], set(),
+                 "a range of its own: a peer like any other"),
+                ([(ka_pub, "10.99.0.1/32"), (kn_pub, "10.99.0.5/32")], set(),
+                 "single addresses only, no range: all of them count"),
+                ([(ka_pub, "10.99.0.0/16,fd00:99::/64"), (kn_pub, "10.99.0.5/32,fd00:99::5/128")],
+                 {kn_pub}, "with IPv6 beside IPv4: a shortcut"),
+                ([(ka_pub, "10.99.0.0/16"), (kn_pub, "10.99.0.5/32,fd00:99::5/128")], set(),
+                 "its IPv6 address is nobody else's: it counts"),
+                ([(kn_pub, "")], set(), "alone and without an address: it counts")):
+            for x in sh("wg", "show", "wgx", "peers").split():
+                sh("wg", "set", "wgx", "peer", x, "remove")
+            for k, ips in peers:
+                sh("wg", "set", "wgx", "peer", k, "allowed-ips", ips)
+            check(f"peers: {what}", Net._wg_shortcuts("wgx") == short, sh("wg", "show", "wgx", "allowed-ips"))
+        check("...and an interface that is not WireGuard has none", Net._wg_shortcuts("lan0") == set())
+    finally:
+        REAL.discard("wg")
+        for f in files:
+            os.unlink(f)
+        peer.close()
+
+
 def t_endpoints():
     sp = Net._split_hostport
     for tok, want in (("198.51.100.44:51820", ("198.51.100.44", "51820", "")),
@@ -4571,7 +4730,7 @@ def t_install():
 
 
 GROUPS = {"validate": t_validate, "limits": t_limits, "rulesets": t_rulesets, "failclosed": t_failclosed,
-          "inject": t_inject, "mgmt": t_mgmt, "endpoints": t_endpoints, "net6": t_net6,
+          "inject": t_inject, "mgmt": t_mgmt, "endpoints": t_endpoints, "near": t_near, "net6": t_net6,
           "arp": t_arp, "classify": t_classify, "nm": t_nm, "fwd": t_fwd, "churn": t_churn,
           "monitor": t_monitor, "dbus": t_dbus, "install": t_install, "hotspot": t_hotspot,
           "netfile": t_netfile, "netabsent": t_netabsent, "netfull": t_netfull,

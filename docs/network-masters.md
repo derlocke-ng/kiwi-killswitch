@@ -65,6 +65,21 @@ each, and 256 gateways with 16 MAC addresses and 4 `check` addresses each. It
 can be up to 256 KiB. A file over one of these limits is refused as a whole.
 Versions before 0.4.5 accept 32 gateways, 32 ranges and 64 KiB.
 
+### Other peers in a master's connection
+
+On a LAN it checked, the agent may add WireGuard peers to a master's
+connection that is up, one for each of the network's machines on that LAN.
+Such a peer carries a single address (`/32`, or `/128` for IPv6) out of the
+range the master's peer carries, or no address while the agent still tries
+it. The kill switch does not take such a peer for the master:
+
+- It gets no rule of its own. In `full` it can be reached only while a trusted
+  gateway carries the Internet, because the LAN's private range is open then.
+  Everywhere else its LAN address is blocked, unless one of your settings
+  allows that network.
+- Its handshakes do not count for the master's session. The status says when
+  the master does not answer, also while such a machine does.
+
 ## Which master carries traffic
 
 The master whose connection the kernel's default route uses. The status
