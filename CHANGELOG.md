@@ -3,9 +3,10 @@
 Releases of kiwi-killswitch. The newest is on top; its heading is the
 version in kiwi.manifest.
 
-## Unreleased
+## 0.7.0 — 2026-12-24
 
-On a computer in a Kiwi network, with a later release of kiwi-server:
+For computers in a Kiwi network. The first two need a later release of
+kiwi-server.
 
 - **At home, the VPN ends at your own node.** The VPN connection stays up all
   the time; on a LAN with one of the network's machines, that machine is its
