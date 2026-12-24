@@ -100,7 +100,9 @@ too: see [Known limits](limits.md#known-limits).
 Only the server of the protected connection can be reached. Any other tunnel
 you start cannot connect, and the status names it under `conflicts`. The kill
 switch never brings your connections down to enforce this; the firewall alone
-does it.
+does it. The one time it switches a connection is
+[Auto-connect](usage.md#auto-connect), when you turned that on, and only the
+connection it protects.
 
 ## When a ruleset is refused
 

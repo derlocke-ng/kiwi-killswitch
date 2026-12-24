@@ -94,6 +94,7 @@ DEFAULTS = {
     "mode": "full",                 # full | node
     "trusted_node": "",             # a kiwi-node that may stand in for the VPN
     "auto_node": False,             # ...accept it automatically when present
+    "auto_connect": False,          # turn the VPN off behind a trusted node, on elsewhere
     "dns_mode": "tunnel",           # tunnel | system | custom
     "dns_custom": "",
     "dns_dot": False,
@@ -131,20 +132,22 @@ DEFAULTS = {
     # mgmt routes pinned forever, with nothing left that knows to undo them.
     # Observed on the test box: after a restart, disarm left enp1s0 with
     # "Default Route: no" and DNS broken system-wide.
-    "runtime": {"dns_links": [], "dns_served": [], "mgmt_routes": [], "network_conn": {}},
+    "runtime": {"dns_links": [], "dns_served": [], "mgmt_routes": [], "network_conn": {},
+                # the connection Auto-connect turned off, until it is on again
+                "auto_down": ""},
 }
 
 # Everything the user can change. One flat namespace on purpose: the thing being
 # configured is "this machine, right now", and an earlier design that wrapped it
 # in named profiles put a layer of bookkeeping in front of the one setting
 # people actually come here for — which VPN is protected.
-SETTABLE = ("vpn", "mode", "trusted_node", "auto_node", "dns_mode", "dns_custom",
+SETTABLE = ("vpn", "mode", "trusted_node", "auto_node", "auto_connect", "dns_mode", "dns_custom",
             "dns_dot", "dns_search", "bypass_subnets", "allow_lan",
             "allow_in_ports", "mgmt_subnets", "strict_input", "hardening",
             "hardening_confirmed", "instant_apply", "hardening_confirm_sec",
             "developer_mode", "deadman_sec", "doh_servers", "doh_path")
 BOOLS = {"dns_dot", "allow_lan", "strict_input", "hardening_confirmed",
-         "instant_apply", "auto_node", "developer_mode"}
+         "instant_apply", "auto_node", "auto_connect", "developer_mode"}
 
 HARDENING_LEVELS = ("standard", "strict", "paranoid")
 MODES = ("full", "node")
@@ -179,7 +182,7 @@ NETWORK_MAX_BYTES = 256 * 1024
 # DNS. In the network's modes the file decides these instead; they stay the
 # person's, stored and used in `own`. Only a LOCKED file (a managed computer)
 # refuses them, because there `own` does not exist.
-NET_DECIDES = ("vpn", "mode", "trusted_node", "auto_node", "dns_mode",
+NET_DECIDES = ("vpn", "mode", "trusted_node", "auto_node", "auto_connect", "dns_mode",
                "dns_custom", "dns_dot", "dns_search")
 # ...and on a locked computer, the settings that would let traffic leave around
 # the tunnel or switch the protection off unattended. Picking `off` is refused
@@ -1274,6 +1277,8 @@ class Config:
         for k in ("dns_links", "dns_served", "mgmt_routes"):
             if not isinstance(rt.get(k), list):
                 rt[k] = []
+        if not isinstance(rt.get("auto_down"), str):
+            rt["auto_down"] = ""
         if not isinstance(rt.get("network_conn"), dict):
             rt["network_conn"] = {}
 
@@ -3698,6 +3703,126 @@ class NetConn:
 
 
 # ---------------------------------------------------------------------------
+class AutoConn:
+    """The person's own VPN, switched for them: off behind a trusted node,
+    which tunnels for this computer already, and on everywhere else.
+
+    The one place where a connection somebody else made is brought up and
+    down, so only when its owner asked for it (`auto_connect`, off by
+    default), only the connection they protect, and only up and down: no
+    setting of the connection is touched. The firewall does not depend on it.
+    It runs after the rules are loaded, and they block in between by
+    themselves: a tunnel that goes down takes its exit with it, a node that is
+    gone is no exit any more.
+
+    Behind a node the connection goes off once, on arrival. Somebody who
+    brings it up there by hand afterwards wants it, and is left alone.
+    Elsewhere it comes on whenever it is off, asked at growing intervals: a
+    server that is gone, or a password nobody types, must not end in a
+    request every few seconds."""
+
+    UP_AFTER = (0, 15, 30, 60, 120, 300)    # seconds since the request before
+    SETTLE_SEC = 60         # NetworkManager's own autoconnect may come later than we do
+    MISSED_SEC = 3          # a node that does not answer once is asked again first
+
+    def __init__(self, cfg, on_retry=None):
+        self.cfg = cfg
+        self.on_retry = on_retry
+        self._retry = 0
+        self._home = None           # (node, card, activation) we arrived at
+        self._home_at = 0.0
+        self._missed = False
+        self._asked = (None, 0, 0.0)    # (the uplinks then, how often, when)
+
+    def _again_in(self, secs):
+        if self.on_retry and not self._retry:
+            self._retry = GLib.timeout_add(int(secs * 1000), self._due)
+
+    def _due(self):
+        self._retry = 0
+        if self.on_retry:
+            self.on_retry()
+        return False
+
+    def _record(self, name):
+        if self.cfg["runtime"]["auto_down"] != name:
+            self.cfg["runtime"]["auto_down"] = name
+            self.cfg.save()
+
+    @staticmethod
+    def _switch(verb, name):
+        r = run(["nmcli", "-w", "0", "connection", verb, "id", name])
+        if r.returncode != 0:
+            log(f"auto-connect: cannot bring {name} {verb} — "
+                f"{r.stderr.strip() or r.stdout.strip() or 'nmcli failed'}")
+        return r.returncode == 0
+
+    def undo(self):
+        """Switched off: a connection we turned off is on again."""
+        self._home, self._asked = None, (None, 0, 0.0)
+        name = self.cfg["runtime"]["auto_down"]
+        self._record("")
+        if name and name == str(self.cfg["vpn"]) and not Net.conn_active(name):
+            log(f"auto-connect: off — {name} comes back on")
+            self._switch("up", name)
+
+    def follow(self, p, ev):
+        """After an apply of the person's own settings."""
+        if not truthy(p["auto_connect"]):
+            if self.cfg["runtime"]["auto_down"]:
+                self.undo()
+            return
+        name = str(p["vpn"])
+        # the cards that lead somewhere, the kernel's choice first: a node on
+        # a card that is not the one in use (5G beside its Wi-Fi) carries nothing
+        ups = [dev for gw, dev, _m in Net.default_routes() if gw and Net.is_uplink(dev)]
+        if not name or not ups:
+            return
+        active = Net.conn_active(name)
+        if ev.gw_node and ev.gw_dev == ups[0]:
+            self._at_home(name, str(ev.gw_node.get("name", "")), ups[0], active)
+            return
+        if self._home and not self._missed and not active and self._home[1] == ups[0] \
+                and Net.active_path(ups[0]) == self._home[2]:
+            # the same card on the same LAN: one lost answer is not a journey
+            self._missed = True
+            self._again_in(self.MISSED_SEC)
+            return
+        self._home, self._missed = None, False
+        if active:
+            self._asked = (None, 0, 0.0)
+            self._record("")
+            return
+        where = tuple((d, Net.active_path(d)) for d in ups)
+        was, tries, at = self._asked
+        if was != where:
+            tries, at = 0, 0.0              # another network: at once
+        wait = self.UP_AFTER[min(tries, len(self.UP_AFTER) - 1)] - (time.monotonic() - at)
+        if tries and wait > 0:
+            self._again_in(wait + 0.5)
+            return
+        self._asked = (where, tries + 1, time.monotonic())
+        log(f"auto-connect: no trusted node here — {name} comes on")
+        self._switch("up", name)
+        # nothing else may come along to ask again
+        self._again_in(self.UP_AFTER[min(tries + 1, len(self.UP_AFTER) - 1)] + 0.5)
+
+    def _at_home(self, name, node, dev, active):
+        self._missed, self._asked = False, (None, 0, 0.0)
+        if self._home and self._home[:2] == (node, dev) and not active:
+            return
+        here = (node, dev, Net.active_path(dev))
+        if self._home != here:
+            self._home, self._home_at = here, time.monotonic()
+        elif time.monotonic() - self._home_at > self.SETTLE_SEC:
+            return                          # brought up by hand: theirs
+        if active:
+            log(f"auto-connect: {node} carries the traffic here — {name} goes off")
+            if self._switch("down", name):
+                self._record(name)
+
+
+# ---------------------------------------------------------------------------
 class KillSwitch:
     def __init__(self, cfg, on_change):
         self.cfg = cfg
@@ -3748,6 +3873,7 @@ class KillSwitch:
         self.policy_digest = ""
         self._policy_sig = ()       # never equal to a real signature: first load reads
         self.conn = NetConn(cfg, on_retry=self.sync)
+        self.auto = AutoConn(cfg, on_retry=self.sync)
         self.status.update(self._net_fields())
 
     # ---- a Kiwi network's policy ----
@@ -3798,6 +3924,7 @@ class KillSwitch:
         # "Only its networks" for the person's own connection: whether it is
         # set for it, and what is routed and asked through it right now
         entry = self.cfg["split"].get(str(self.cfg["vpn"]), {})
+        f["auto_connect"] = truthy(self.cfg["auto_connect"])    # the person's own VPN's
         now = getattr(self, "_split_now", None) or ("", "")
         f.update(split=bool(entry.get("split")), split_subnets=now[0], split_domains=now[1],
                  # "Only its networks" in force: waiting (its tunnel is not up),
@@ -3963,16 +4090,30 @@ class KillSwitch:
                     and (pol.choice or not pol.locked))
 
     def set_auto_connect(self, on, anyone=False):
-        """Auto-connect: on a checked LAN the network's gateway carries the
-        Internet, everywhere else the VPN does. The network's agent moves the
-        connections; we keep the person's pick and say it in the status. No
-        rule changes here: what may leave is the same with it on and off.
+        """Auto-connect: behind a trusted gateway or node that carries the
+        traffic, everywhere else the VPN does. On a Kiwi network its agent
+        switches the connections; we keep the person's pick and say it in the
+        status. For the person's own VPN we switch it (AutoConn). No rule
+        changes here: what may leave is the same with it on and off.
         `anyone`: asked by somebody without admin rights (ChooseAutoConnect)."""
         pol = self.policy
+        if not anyone and (pol is None or self.network_mode() == "own"):
+            if truthy(self.cfg["auto_connect"]) == on:
+                return
+            with self.cfg.change("Auto-connect"):
+                self.cfg["auto_connect"] = on
+                self.cfg["pending"].pop("auto_connect", None)
+                self.cfg.save()
+            log(f"auto-connect: {'on' if on else 'off'} for {self.cfg['vpn'] or 'your VPN'}")
+            if not on:
+                self._aux("auto-connect", self.auto.undo)
+            if self.cfg["armed"]:
+                self.sync()
+            self.status.update(self._net_fields())
+            self._notify()
+            return
         if anyone and (pol is None or not pol.locked):
             raise ValueError("only administrators can change the kill switch on this computer")
-        if pol is None:
-            raise ValueError("this computer is not on a Kiwi network")
         if not self._auto_offered():
             raise ValueError(f"Auto-connect is set by your network {pol.network}" if pol.locked
                              else f"{pol.network} does not offer Auto-connect on this computer")
@@ -4843,6 +4984,8 @@ class KillSwitch:
             # kill switch is already closed while the connection is changed.
             # Version 2: the connections are its agent's, never changed here.
             self._aux("network connection", self.conn.ensure, pol, "full", bool(ev.gw_node))
+        if pol is None and ok and enforcing:
+            self._aux("auto-connect", self.auto.follow, p, ev)
 
         if not enforcing:
             state = "unprotected"

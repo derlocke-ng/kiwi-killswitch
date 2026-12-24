@@ -17,14 +17,22 @@ lets them reach the network's machines on the same LAN directly.
 - **The status says when the master does not answer**, also while such a
   machine does. Until now its connection hid that the master was gone, and
   names were still asked there.
-- **Auto-connect in Quick Settings.** On: everything goes through the local
-  gateway where there is one, and through the VPN everywhere else. Off:
+- **Auto-connect in Quick Settings.** On: everything goes through the network's
+  local gateway where there is one, and through the VPN everywhere else. Off:
   everything always goes through the VPN. The switch is there on a computer
   that the network leaves to its person, once the network offers it (a later
   release of kiwi-server). On other managed computers the network decides. See
-  [Auto-connect](docs/network-masters.md#auto-connect).
+  [Auto-connect](docs/network.md#auto-connect).
 - The guide says that a person's choice of the tunnel comes back when the
   network allows the choice again.
+
+For everybody:
+
+- **Auto-connect for your own VPN.** When you turn it on, the kill switch turns
+  your VPN off behind a trusted node and on everywhere else, by itself. Nothing
+  leaves in between. It is off by default, and without it the kill switch still
+  never touches your connections. See
+  [Auto-connect](docs/usage.md#auto-connect).
 
 ## 0.5.0 — 2026-12-22
 

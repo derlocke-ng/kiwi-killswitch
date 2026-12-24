@@ -219,9 +219,22 @@ async function main() {
     await until(() => idle() && item('own-wg')?.ornament === DOT);
     check('your own connection: picking it protects it with your own settings, as before',
         item('own-wg').ornament === DOT && items()[0].ornament !== DOT && toggle.checked, labels());
+    const told = Stubs.notifications.length;
     check('...the network\'s switch goes, and your connection gets its own: Only its networks',
-        labels() === JSON.stringify(['home (Kiwi network)', 'own-wg', 'Only its networks', 'Off'])
+        labels() === JSON.stringify(['home (Kiwi network)', 'own-wg', 'Only its networks', 'Auto-connect', 'Off'])
         && item('Only its networks').state === false, labels());
+    check('...and Auto-connect, off until you want it, with a line that says what it does',
+        item('Auto-connect').state === false && Stubs.markups.at(-1).includes('Off at a trusted node, on elsewhere'),
+        JSON.stringify(Stubs.markups));
+    item('Auto-connect').toggle();
+    await until(() => idle() && item('Auto-connect')?.state === true);
+    await sleep(600);
+    check('...switched on: it stays on', item('Auto-connect')?.state === true
+        && Stubs.notifications.length === told, JSON.stringify(Stubs.notifications));
+    item('Auto-connect').toggle();
+    await until(() => idle() && item('Auto-connect')?.state === false);
+    await sleep(600);
+    check('...and off again', item('Auto-connect')?.state === false);
 
     item('Only its networks').toggle();
     await until(() => idle() && item('Only its networks')?.state === true
