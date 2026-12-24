@@ -85,6 +85,9 @@ packets included. As soon as the connection has a session, lookups go back
 into it. In `network` mode, lookups are blocked until the connection (or a
 gateway) is there.
 
+A network can also leave all other names to the LAN: then only its own names
+go to its resolvers ([Names in split tunnel](network-masters.md#names-in-split-tunnel)).
+
 **`network` is not leak protection.** Traffic outside the network leaves with
 your real address. Quick Settings and the app never show it as protected.
 
