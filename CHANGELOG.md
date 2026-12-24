@@ -17,6 +17,14 @@ On a computer in a Kiwi network, with a later release of kiwi-server:
   you allow them, or on a managed computer the network does (`lan_allow`). A
   device the network allows is open only at home, not at the same address on
   another LAN.
+- **A new computer whose first network file cannot be used is closed.** The
+  kill switch used to behave as if there were no file, so everything was open.
+  Now only WireGuard gets out until a good file is here, which arrives through
+  the VPN. A file that says `off` still leaves it off. See
+  [A file that cannot be used](docs/network.md#a-file-that-cannot-be-used).
+- `kiwi-killswitch status` ends with exit code 3 while the network's file is
+  refused, and `network_refused` says whether the computer is closed or open.
+- A version 2 file no longer needs `gateways`.
 
 ## 0.6.0 — 2026-12-24
 

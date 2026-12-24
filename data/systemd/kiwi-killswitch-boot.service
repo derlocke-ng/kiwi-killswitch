@@ -12,7 +12,9 @@ DefaultDependencies=no
 After=local-fs.target nftables.service
 Wants=network-pre.target
 Before=network-pre.target NetworkManager.service systemd-networkd.service
-ConditionPathExists=/etc/kiwi-killswitch/config.json
+# either: a new computer may have its network's file before it has settings
+ConditionPathExists=|/etc/kiwi-killswitch/config.json
+ConditionPathExists=|/etc/kiwi-killswitch/network.json
 
 [Service]
 Type=oneshot

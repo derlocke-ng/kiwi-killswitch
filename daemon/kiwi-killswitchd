@@ -78,7 +78,7 @@ PRIO = -10
 
 # In GetStatus, for programs that depend on what this version can do. The same
 # as in kiwi.manifest; tests/lab.py compares them.
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 
 DEBOUNCE_MS = 1200        # collapse event bursts
 DEBOUNCE_MAX_MS = 5000    # ...but never sit on a pending event longer than this
@@ -172,8 +172,8 @@ NET_FIELDS = ("version", "network", "vpn", "modes", "default", "locked",
 # Version 2: several masters, each with its own connection, ranges, resolvers
 # and domains, up at once. The agent that writes the file owns those
 # connections; the kill switch only reads them (docs/network.md, "Version 2").
-NET2_FIELDS = ("version", "network", "modes", "default", "locked", "gateways", "masters")
-NET2_OPTIONAL = ("prefer", "verified", "choice", "auto_connect", "nodes", "lan_allow")
+NET2_FIELDS = ("version", "network", "modes", "default", "locked", "masters")
+NET2_OPTIONAL = ("gateways", "prefer", "verified", "choice", "auto_connect", "nodes", "lan_allow")
 _WG_KEY_RE = re.compile(r"^[A-Za-z0-9+/]{43}=$")
 # NetworkManager's active connection on a device: a new one on every activation
 # — but numbered from 1 again whenever NetworkManager starts, so it is only
@@ -726,7 +726,7 @@ class NetworkPolicy:
     @classmethod
     def _gateways(cls, d, checks=False):
         gateways = []
-        for g in cls._list(d, "gateways", cls.MAX_GATEWAYS):
+        for g in cls._list(dict({"gateways": []}, **d), "gateways", cls.MAX_GATEWAYS):
             if not isinstance(g, dict):
                 raise ValueError(f"gateways: {_show(g)} is not an object")
             gname, ip, macs = g.get("name"), g.get("ip"), g.get("macs")
@@ -1046,9 +1046,8 @@ def read_network(cfg):
 
     A refused file is answered with the LAST GOOD policy (kept in the config),
     never with "no policy": a network that locked this computer to `full` must
-    not be undone by a torn or hostile write. With nothing good to fall back on
-    the kill switch carries on as if there were no file, which is what it did
-    before the file existed. A missing file is the network letting go."""
+    not be undone by a torn or hostile write. With nothing good to fall back
+    on, see held_by_network. A missing file is the network letting go."""
     try:
         raw = read_network_file()
     except FileNotFoundError:
@@ -1067,6 +1066,35 @@ def read_network(cfg):
     except Exception:  # noqa: BLE001 — a hand-edited copy is checked like the file
         pol = None
     return pol, err, (str(last.get("sha256", "")) if pol else "")
+
+
+def held_by_network(cfg):
+    """A refused network file with no good one before it, a new computer for
+    example: {"sum", "locked"} when it is kept closed for that, else None.
+
+    It was open then, for as long as nobody looked. Only a file that says
+    `off` leaves it so. Everything else, a file that cannot be read at all
+    included, asks for protection or may do so. Nothing else of such a file
+    counts: no address, no name (Firewall.held). The network's agent fetches a
+    good one through the VPN, which keeps working. `sum` is what `--panic`
+    sets aside, `locked` whether turning it off is refused."""
+    try:
+        raw = read_network_file()
+    except FileNotFoundError:
+        return None
+    except Exception:  # noqa: BLE001 — any reading problem
+        raw = None
+    said = {}
+    if raw is not None:
+        try:
+            said = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            pass
+    said = said if isinstance(said, dict) else {}
+    digest = hashlib.sha256(raw).hexdigest() if raw is not None else "unreadable"
+    if said.get("default") == "off" or cfg["network_aside"] == digest:
+        return None
+    return {"sum": digest, "locked": said.get("locked") is not False}
 
 
 def network_mode_of(pol, chosen, aside, digest):
@@ -1517,6 +1545,16 @@ class Net:
             p = Net._terse(line, 3)
             if p and any(t in p[1] for t in Net.VPN_TYPES):
                 out.append(tuple(p))
+        return out
+
+    @staticmethod
+    def wireguards():
+        """The names of all WireGuard connections NetworkManager has."""
+        out = []
+        for line in run(["nmcli", "-t", "-f", "NAME,TYPE", "connection", "show"]).stdout.splitlines():
+            p = Net._terse(line, 2)
+            if p and p[1] == "wireguard":
+                out.append(p[0])
         return out
 
     @staticmethod
@@ -3444,6 +3482,21 @@ class Firewall:
               '    counter comment "ks-drop-fwd"', "  }", "}"]
         return self._wrap(o, [])
 
+    def held(self, marks, tunnels, p):
+        """A computer that a refused network file keeps closed
+        (held_by_network): the hard block, and WireGuard. Its own packets by
+        the marks of the connections NetworkManager has, which only root can
+        put on anything, and what goes into those tunnels. No address is
+        needed for that, so none has to be believed."""
+        tuns = [t for t in dict.fromkeys(tunnels) if valid_iface(t)]
+        text = self.hard_block(p)
+        more = [f'    meta mark {m:#x} meta l4proto udp accept comment "wireguard"'
+                for m in dict.fromkeys(marks) if m]
+        if tuns:
+            more += [f'    oifname {self._set(tuns)} accept comment "exit"']
+        at = '    ct state established,related oifname "lo" accept'
+        return text.replace(at, "\n".join([at] + more), 1)
+
     def lockdown(self):
         """The last resort: loopback and DHCP, built from no input at all.
 
@@ -4061,9 +4114,20 @@ class KillSwitch:
         self.policy_error = ""
         self.policy_digest = ""
         self._policy_sig = ()       # never equal to a real signature: first load reads
+        self.held = None            # held_by_network's answer, while a refused file holds
         self.conn = NetConn(cfg, on_retry=self.sync)
         self.auto = AutoConn(cfg, on_retry=self.sync)
         self.status.update(self._net_fields())
+
+    def on(self):
+        """Is anything to be enforced: what the person or the network armed,
+        or a refused network file?"""
+        return bool(self.cfg["armed"] or self.held)
+
+    def _holds(self):
+        """...the latter, with rules of its own. Not beside an own VPN that is
+        protected: those rules are closed as well, and it would be cut."""
+        return bool(self.held and not (self.cfg["armed"] and self.cfg["vpn"]))
 
     # ---- a Kiwi network's policy ----
     def network_mode(self):
@@ -4080,7 +4144,8 @@ class KillSwitch:
              "network_default": "", "network_locked": False, "network_choice": False,
              "network_aside": False,
              "network_auto_connect": "", "network_auto_default": "",
-             "network_error": self.policy_error, "network_gateways": "",
+             "network_error": self.policy_error, "network_refused": self._refused(),
+             "network_gateways": "",
              "network_dns": "", "network_mesh": "", "network_domains": "",
              "network_version": 0, "network_masters": "", "network_exit": "",
              "network_master_states": "", "network_gateway": "", "network_nodes": ""}
@@ -4125,6 +4190,19 @@ class KillSwitch:
                  split_route=getattr(self, "_split_route", ""))
         return f
 
+    def _refused(self):
+        """While the network's file is refused: "closed" when nothing gets out
+        beside the VPN (or a trusted gateway), else "open". "" otherwise."""
+        if not self.policy_error:
+            return ""
+        mode = self.network_mode() if self.policy is not None else "own"
+        if mode == "own":
+            closed = self._holds() or (self.cfg["armed"] and self.cfg["mode"] == "full"
+                                       and not self._split_entry())
+        else:
+            closed = mode == "full"
+        return "closed" if closed else "open"
+
     # ---- "Only its networks" for the person's own connections ----
     def _split_entry(self):
         name = str(self.cfg["vpn"])
@@ -4167,9 +4245,10 @@ class KillSwitch:
         if sig == self._policy_sig:
             return False
         self._policy_sig = sig
-        before = (self.policy_digest, self.policy_error, self.policy is None)
+        before = (self.policy_digest, self.policy_error, self.policy is None, self.held)
         pol, err, digest = read_network(self.cfg)
         self.policy, self.policy_error, self.policy_digest = pol, err, digest
+        self.held = held_by_network(self.cfg) if pol is None and err else None
         cfg = self.cfg
         if sig is None:
             # the pick goes too: a network this computer joins later starts
@@ -4193,14 +4272,16 @@ class KillSwitch:
         if err and err != before[1]:
             log(f"network: network.json refused — {err}; "
                 + ("keeping the last good settings" if pol is not None else
-                   "there are no earlier ones to keep, so the kill switch carries "
-                   "on as if there were no file"))
-        if cfg["network_aside"] and cfg["network_aside"] != digest:
+                   "there are no earlier ones to keep, "
+                   + ("so only WireGuard gets out until a good one is here" if self.held
+                      else "and it does not ask for protection, or was set aside")))
+        if (cfg["network_aside"] and cfg["network_aside"] != digest
+                and not (pol is None and err and not self.held)):
             cfg["network_aside"] = ""
             cfg.save()
             log("network: new settings from the network — they apply again")
         self.status.update(self._net_fields())
-        return (self.policy_digest, self.policy_error, self.policy is None) != before
+        return (self.policy_digest, self.policy_error, self.policy is None, self.held) != before
 
     def follow_policy(self):
         """Bring the armed state, the rules and the network's connection in
@@ -4212,10 +4293,12 @@ class KillSwitch:
             # or not exactly as they were left — fail-closed, not fail-open.
             # Disarmed, the status still has to say so at once: it named the
             # network's connection until now (seen on the test box).
-            if self.cfg["armed"]:
+            if self.on():
                 with self._lock:
                     self.apply()
             else:
+                if self._loaded:
+                    self._disarm_now()      # a refused file held it until now
                 self._status_disarmed()
             self.status.update(self._net_fields())
             self._notify()
@@ -4671,7 +4754,7 @@ class KillSwitch:
         the ruleset (`systemctl restart nftables` does) left this computer
         open until the next regular check, up to 15 s. True if it was."""
         text = self._loaded
-        if not self.cfg["armed"] or nft_present(
+        if not self.on() or nft_present(
                 netdev=bool(text) and f"table netdev {NETDEV_TABLE} {{" in text):
             return False
         log("our ruleset was deleted — loading it again")
@@ -4769,8 +4852,11 @@ class KillSwitch:
         self._direct_exit = False
         self._v2_active = self._v2_exit = self._v2_states = self._v2_gateway = ""
         self._v2_nodes = ""
-        self._v2_tuns, self._v2_tun = [], ""
+        self._v2_tuns, self._v2_tun, self._v2_home = [], "", ("", False)
         Net.profiles = {}
+        if self._holds():
+            self._apply_held()
+            return
         try:
             mode = self.network_mode()
             # `own` is the kill switch as without a network: the person's own
@@ -4817,6 +4903,46 @@ class KillSwitch:
                 Net.nudge(tun, resolver)
         self._uplink_opened(self._direct_exit
                             or self.status.get("state") in ("trusted-node", "dns-only"))
+
+    def _apply_held(self):
+        """See held_by_network and Firewall.held."""
+        Net.gate_dev, Net.gate_ip, Net.gate_macs = "", "", []
+        marks, tunnels = [], []
+        try:
+            active = {name: dev for name, kind, dev in Net.active_conns() if kind == "wireguard"}
+            for name in Net.wireguards():
+                mark = Net.wg_profile(name)[1]
+                if mark:
+                    marks.append(mark)
+                    dev = active.get(name, "")
+                    if dev and Net.is_tunnel(dev) and Net.iface_up(dev):
+                        tunnels.append(dev)
+        except Exception as e:  # noqa: BLE001 — closed without WireGuard, then
+            log(f"looking for WireGuard connections failed — {type(e).__name__}: {e}")
+        p = locked_settings(self.cfg.settings())
+        ok = self._load(self.fw.held(marks, tunnels, p))
+        if not ok:
+            log("ruleset rejected — falling back to a hard block")
+            tunnels = []
+            self._load_fallback(p)
+        enforcing = nft_present()
+        self._aux("dns", self.dns.clear)
+        self._aux("mgmt", self._del_mgmt_routes)
+        self._cancel_watchdog()
+        live = Net.route_dev()
+        through = live if ok and live in tunnels else ""
+        why = f"the network's file was refused ({self.policy_error}), and there was no good one yet"
+        self.status.update(
+            armed=True, enforcing=enforcing, mode="full", vpn="", node="", conflicts="",
+            state="unprotected" if not enforcing else "protected" if through else "blocking",
+            exit_iface=through, dns_path="tunnel" if through else "blocked",
+            hardening=self.cfg["hardening"],
+            detail=("NOT PROTECTED — firewall failed, check the journal" if not enforcing else
+                    f"only WireGuard gets out: {why}"))
+        self.status.update(self._net_fields())
+        self._log_change(f"applied, network file refused: marks={len(set(marks))} "
+                         f"via={','.join(tunnels) or 'none'} enforcing={enforcing}")
+        self._uplink_opened(False)
 
     def _uplink_opened(self, open_now):
         """Ask NetworkManager to test the Internet again when a network card is
@@ -5365,6 +5491,18 @@ class KillSwitch:
             log(line)
 
     # ---- public ops ----
+    def let_go(self, method):
+        """On or off while a refused file holds this computer. A file that
+        says `locked`, or does not say, leaves that to the network (and to
+        root's --panic); else it is the person's."""
+        if self.held["locked"]:
+            raise ValueError("the network's file was refused, and it may manage this computer: "
+                             "only WireGuard gets out until a good one is here (root: "
+                             "kiwi-killswitch panic)")
+        if method == "Disarm":
+            self.cfg["network_aside"] = self.held["sum"]
+            self.held = None
+
     def arm(self, vpn=None):
         if vpn:
             # picking a connection from the Quick Settings menu both selects
@@ -5418,7 +5556,7 @@ class KillSwitch:
     def sync(self):
         """Re-evaluate. Tells the front-ends only if the answer changed — they
         each re-read everything on a signal, and most syncs change nothing."""
-        if self.cfg["armed"]:
+        if self.on():
             before = dict(self.status)
             with self._lock:
                 self.apply()
@@ -5426,7 +5564,7 @@ class KillSwitch:
                 self._notify()
 
     def restore(self):
-        if self.cfg["armed"]:
+        if self.on():
             with self._lock:
                 self.apply()
             log("restored armed state at startup")
@@ -5644,7 +5782,7 @@ class Service:
             if self.cfg["armed"] != want:
                 self.cfg["armed"] = want
                 self.cfg.save()
-        if not self.cfg["armed"]:
+        if not self.ks.on():
             self.ks.cleanup_orphans()
         if self.ks.policy is not None:
             self.ks.follow_policy()
@@ -5696,8 +5834,7 @@ class Service:
     def _on_event(self):
         self._fp = Net.fingerprint()          # we are acting on this state now
         self._last_sync = time.monotonic()
-        if self.cfg["armed"]:
-            self.ks.sync()
+        self.ks.sync()
 
     def _reconcile(self):
         """Belt and braces: re-assert a vanished ruleset, and catch network
@@ -5713,7 +5850,7 @@ class Service:
         try:
             # armed or not: a network can arm this computer, or lock it
             self._check_policy()
-            if not self.cfg["armed"]:
+            if not self.ks.on():
                 self._fp = ""             # no baseline while disarmed
                 return True
             # INVARIANT 7. The table can vanish under us at any moment — a stray
@@ -5831,6 +5968,8 @@ class Service:
 
     def _dispatch(self, method, params):
         cfg = self.cfg
+        if self.ks.held and method in ("Arm", "Disarm"):
+            self.ks.let_go(method)
         if method == "Arm":
             vpn = clean_setting("vpn", params.unpack()[0])
             if self.ks.policy is not None:
@@ -5968,9 +6107,10 @@ def blocks_at_start(cfg):
     A network's file may have changed while nothing was running. Either side
     asking for protection is enough; neither can lift it. Raises when the
     policy cannot be read: what that means is the caller's decision."""
-    pol, _err, digest = read_network(cfg)
+    pol, err, digest = read_network(cfg)
     return bool(cfg["armed"]) or network_mode_of(
-        pol, cfg["network_mode"], cfg["network_aside"], digest) not in ("", "off")
+        pol, cfg["network_mode"], cfg["network_aside"], digest) not in ("", "off") or bool(
+        pol is None and err and held_by_network(cfg))
 
 
 def restore_only():
@@ -5998,8 +6138,9 @@ def restore_only():
     fw = Firewall(cfg)
     p = cfg.settings()
     try:
-        pol, _err, digest = read_network(cfg)
-        if pol is not None and pol.locked and cfg["network_aside"] != digest:
+        pol, err, digest = read_network(cfg)
+        if (pol is not None and pol.locked and cfg["network_aside"] != digest) \
+                or (pol is None and err and not cfg["armed"]):
             p = locked_settings(p)
     except Exception as e:  # noqa: BLE001
         log(f"boot: network policy unreadable ({e}) — keeping no management networks open")
@@ -6050,10 +6191,13 @@ def panic():
     except Exception as e:  # noqa: BLE001 — never let cleanup stop the teardown
         log(f"panic: cleanup error (continuing): {e}")
     try:
-        pol, _err, digest = read_network(cfg)
+        pol, err, digest = read_network(cfg)
         if pol is not None and digest:
             cfg["network_aside"] = digest
             log(f"PANIC: {pol.network}'s settings are set aside until it sends new ones")
+        elif pol is None and err:
+            cfg["network_aside"] = (held_by_network(cfg) or {}).get("sum", cfg["network_aside"])
+            log("PANIC: the network's refused file is set aside until it sends another one")
     except Exception as e:  # noqa: BLE001
         log(f"panic: network policy unreadable (continuing): {e}")
     cfg["armed"] = False
