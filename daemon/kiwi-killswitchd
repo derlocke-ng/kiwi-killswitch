@@ -78,7 +78,7 @@ PRIO = -10
 
 # In GetStatus, for programs that depend on what this version can do. The same
 # as in kiwi.manifest; tests/lab.py compares them.
-VERSION = "0.7.0"
+VERSION = "0.8.0"
 
 DEBOUNCE_MS = 1200        # collapse event bursts
 DEBOUNCE_MAX_MS = 5000    # ...but never sit on a pending event longer than this
@@ -923,6 +923,12 @@ class NetworkPolicy:
             domains = cls._domains(cls._list(m, "domains", cls.MAX_LIST), f"{key}: domains")
             masters.append({"name": mname, "vpn": vpn, "mesh": mesh, "dns": dns,
                             "domains": domains})
+            if m.get("server") is not None:
+                # its DNS name, to find it again when its address changed
+                sv = m["server"].strip().lower().rstrip(".") if isinstance(m["server"], str) else ""
+                if not sv or len(sv) > 253 or is_literal_ip(sv) or not _HOST_RE.match(sv):
+                    raise ValueError(f"{key}: server: {_show(m['server'])} is not a DNS name")
+                masters[-1]["server"] = sv
         if not masters:
             raise ValueError("masters: at least one master is needed")
         for k, what in (("name", "name"), ("vpn", "connection")):
@@ -1210,7 +1216,8 @@ class Resolver:
     def doh_ips(self):
         return list(dict.fromkeys(ip for ip, _ in self.servers()))
 
-    def _doh_query(self, server, verify_as, name, qtype):
+    def _doh_query(self, server, verify_as, name, qtype, dev="", mark=0):
+        """`dev` and `mark`: past a VPN that is up, see MasterFinder."""
         wire = self._encode(name, qtype)
         # The certificate IS verified, against the address we dialled. The big
         # public resolvers (1.1.1.1, 9.9.9.9, 8.8.8.8) all carry their IPs as
@@ -1221,7 +1228,7 @@ class Resolver:
         # ruleset whitelists. A server without an IP SAN is configured as
         # ip#hostname and checked against that name instead.
         ctx = ssl.create_default_context()
-        raw = socket.create_connection((server, 443), timeout=self.TIMEOUT)
+        raw = self._dial(server, dev, mark)
         try:
             tls = ctx.wrap_socket(raw, server_hostname=verify_as or server)
         except Exception:
@@ -1248,6 +1255,21 @@ class Resolver:
             return self._decode(resp.read(65535))
         finally:
             conn.close()
+
+    def _dial(self, server, dev, mark):
+        if not dev:
+            return socket.create_connection((server, 443), timeout=self.TIMEOUT)
+        s = socket.socket(socket.AF_INET6 if is_ipv6(server) else socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            s.settimeout(self.TIMEOUT)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, mark)
+            # out of this card, whatever a VPN's policy rules say
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, dev.encode())
+            s.connect((server, 443))
+        except BaseException:
+            s.close()
+            raise
+        return s
 
     def resolve(self, ep):
         if is_literal_ip(ep):
@@ -1290,6 +1312,144 @@ class Resolver:
         else:
             log(f"cannot resolve endpoint {ep!r} and nothing is cached")
         return known
+
+
+# ---------------------------------------------------------------------------
+class MasterFinder:
+    """Find a Kiwi network's master again whose address changed.
+
+    A master may stand on a line that gets a new address now and then. The
+    network's agent writes an address into the connection, and when that one
+    is of yesterday, it has no way left to ask for the new one: every lookup
+    goes into the tunnel that has nobody at its other end, and a LAN's own
+    resolver is shut out on purpose. So the file gives the master's DNS name
+    (`server`), and when no master has had a session for a while, that one
+    name is asked for, over HTTPS, from the configured DoH servers, past the
+    VPN: by this daemon alone, whose packets carry a mark of their own.
+
+    An answer decides nothing about safety. The address opens for WireGuard's
+    own packets only, and whoever has it has to prove the master's key; a
+    wrong one costs time. The connection is the agent's: it reads the address
+    in the status (`network_master_found`) and makes the connection with it."""
+
+    MARK = 0x6B776E73           # of our lookups; only root can set one at all
+    GRACE_SEC = 20              # a tunnel that comes up, or a resume, needs a moment
+    AGAIN = (15, 30, 60, 120, 300)      # seconds until the next lookup
+    LEFT_SEC = 600              # an address that was left is not taken again so soon
+
+    def __init__(self, resolver, on_change):
+        self.resolver = resolver
+        self.on_change = on_change      # look again: KillSwitch.sync
+        self.found = {}                 # master's name -> the address it has now
+        self.looking = []               # the masters' names that are looked for
+        self._since = None              # no master has a session since
+        self._have = {}                 # master's name -> the addresses its connection has
+        self._left = {}                 # (master's name, address) -> when it was left
+        self._tries = (None, 0, 0.0)    # (the cards then, how often, when)
+        self._asking = False
+        self._timer = 0
+
+    def reset(self):
+        self.found, self.looking, self._since = {}, [], None
+        self._tries = (None, 0, 0.0)
+
+    def _again_in(self, secs):
+        if self._timer:
+            GLib.source_remove(self._timer)
+        self._timer = GLib.timeout_add(int(secs * 1000) + 500, self._due)
+
+    def _due(self):
+        self._timer = 0
+        self.on_change()
+        return False
+
+    def look(self, masters, cards):
+        """At every apply. `masters`: [(name, server, state, its connection's
+        addresses)]; `cards`: the uplinks. True while lookups have to get out."""
+        now = time.monotonic()
+        for name, _server, _state, have in masters:
+            was = self._have.get(name, set())
+            for ip in was - set(have):
+                self._left[(name, ip)] = now
+            self._have[name] = set(have)
+            if self.found.get(name) in have:
+                del self.found[name]            # the connection has it now
+        states = {state for _n, _s, state, _h in masters}
+        lost = [(n, s, 28 if is_ipv6(have[0]) else 1) for n, s, state, have in masters
+                if s and have and state == "no session"]
+        if "session" in states or "up" in states or not lost:
+            self.reset()
+            return False
+        if self._since is None:
+            self._since = now
+        if now - self._since < self.GRACE_SEC:
+            self._again_in(self.GRACE_SEC - (now - self._since))
+            return False
+        if not self.looking:
+            log(f"network: no master answers — looking for {', '.join(x[0] for x in lost)} by name")
+        self.looking = [x[0] for x in lost]
+        where, tries, at = self._tries
+        if where != cards:
+            tries = 0                           # another network: at once
+        if cards and not self._asking:
+            wait = self.AGAIN[min(tries, len(self.AGAIN)) - 1] - (now - at) if tries else 0
+            if wait <= 0:
+                self._tries = (cards, tries + 1, now)
+                self._asking = True
+                # started from the main loop, so after the rules of this apply
+                GLib.idle_add(self._start, lost, list(cards), self.resolver.servers())
+            else:
+                self._again_in(wait)
+        return True
+
+    def _start(self, lost, cards, servers):
+        # up to several seconds for each server that does not answer: never on
+        # the main loop
+        threading.Thread(target=self._ask, args=(lost, cards, servers), daemon=True).start()
+        return False
+
+    def _ask(self, lost, cards, servers):
+        answers = {}
+        for name, server, kind in lost:
+            for dev, (ip, verify_as) in ((d, s) for d in cards for s in servers):
+                try:
+                    got = self.resolver._doh_query(ip, verify_as, server, kind, dev=dev, mark=self.MARK)
+                except Exception as e:  # noqa: BLE001 — any failure is just "try next"
+                    log(f"doh {ip} on {dev}: {e}")
+                    continue
+                answers[name] = got
+                break
+        GLib.idle_add(self._answered, answers)
+
+    def _answered(self, answers):
+        self._asking = False
+        now, news = time.monotonic(), False
+        for name, ips in answers.items():
+            if name not in self.looking:
+                continue                        # it answers by now
+            have = self._have.get(name, set())
+            # an address that is there still: the master is only down
+            ips = sorted(ip for ip in set(ips) if self._usable(ip))
+            if have & set(ips):
+                if self.found.pop(name, None):
+                    news = True
+                continue
+            ips = [ip for ip in ips
+                   if now - self._left.get((name, ip), -self.LEFT_SEC) >= self.LEFT_SEC]
+            if ips and self.found.get(name) not in ips:
+                self.found[name], news = ips[0], True
+                log(f"network: {name} has another address now — the network's agent has to "
+                    "put it into its connection")
+        self._again_in(self.AGAIN[min(self._tries[1], len(self.AGAIN)) - 1])
+        if news:
+            self.on_change()
+        return False
+
+    @staticmethod
+    def _usable(ip):
+        a = ipaddress.ip_address(ip)
+        return not (a.is_loopback or a.is_unspecified or a.is_multicast or a.is_link_local
+                    or is_private_net(ip))
 
 
 # ---------------------------------------------------------------------------
@@ -2601,6 +2761,10 @@ class Eval:
         # the one that is the other end of the exit now; and what of the LAN
         # the network lets this computer reach
         self.node_ways = []
+        # no master answers: the daemon may look their names up, and their new
+        # addresses, for WireGuard alone [(mark, [(ip, port)])]
+        self.looking = False
+        self.moved_ways = []
         self.via_node = ""
         self.lan_allow = []
 
@@ -2971,7 +3135,7 @@ class Firewall:
         connection, which the kernel puts on them and only root can put on
         anything else, so no other program gets to that address and port."""
         out = []
-        for mark, eps in ev.node_ways:
+        for mark, eps in ev.node_ways + ev.moved_ways:
             for (six, port), ips in itertools.groupby(
                     sorted(eps, key=lambda e: (is_ipv6(e[0]), int(e[1]), e[0])),
                     key=lambda e: (is_ipv6(e[0]), e[1])):
@@ -2980,6 +3144,16 @@ class Firewall:
                 out.append(f'    meta mark {mark:#x} {"ip6" if six else "ip"} daddr {addrs} '
                            f'udp dport {port} accept comment "wireguard to a node"')
         return out
+
+    def _look_rules(self, ev, doh_ips, way):
+        """MasterFinder's lookups, by their mark."""
+        if not ev.looking:
+            return []
+        if way == "in":
+            return [f'    {"ip6" if is_ipv6(ip) else "ip"} saddr {ip} tcp sport 443 ct state established '
+                    'accept comment "master lookup"' for ip in doh_ips]
+        return self._addr_rules(doh_ips, "tcp dport 443 ", "master lookup",
+                                head=f"meta mark {MasterFinder.MARK:#x} ")
 
     @staticmethod
     def _check_rules(ev, way):
@@ -3141,6 +3315,7 @@ class Firewall:
         # has to work before the tunnel it is building exists
         o += self._endpoint_rules(ev.endpoints, "vpn endpoint")
         o += self._node_rules(ev)
+        o += self._look_rules(ev, doh_ips, "out")
         o += self._check_rules(ev, "out")
         if ev.hostnames and not exits:
             # The DoH hole exists for one caller (this daemon, root) at one
@@ -3194,6 +3369,7 @@ class Firewall:
             o.append(f'    iifname {self._set(exits + ([mtun] if mtun else []))} accept comment "exit"')
         for prt in ports_of(p["allow_in_ports"]):
             o.append(f'    tcp dport {prt} accept comment "mgmt port"')
+        o += self._look_rules(ev, doh_ips, "in")
         o += self._check_rules(ev, "in")
         o += self._subnet_rules(mgmt, "mgmt", sel="saddr")
         o += self._guest_dhcp(mgmt, "in")
@@ -3296,6 +3472,7 @@ class Firewall:
                   '    udp sport 546 udp dport 547 accept comment "dhcp6"']
             o += self._endpoint_rules(ev.endpoints, "encapsulated vpn")
             o += self._node_rules(ev)
+            o += self._look_rules(ev, doh_ips, "out")
             for dev, addr, port in dict.fromkeys(ev.check_holes):
                 # the inet layer holds it to root; down here there is no owner
                 if (nic == dev or nic in Net.physical_under(dev)) and is_literal_ip(addr) \
@@ -4117,6 +4294,7 @@ class KillSwitch:
         self.held = None            # held_by_network's answer, while a refused file holds
         self.conn = NetConn(cfg, on_retry=self.sync)
         self.auto = AutoConn(cfg, on_retry=self.sync)
+        self.finder = MasterFinder(self.resolver, self.sync)
         self.status.update(self._net_fields())
 
     def on(self):
@@ -4148,7 +4326,8 @@ class KillSwitch:
              "network_gateways": "",
              "network_dns": "", "network_mesh": "", "network_domains": "",
              "network_version": 0, "network_masters": "", "network_exit": "",
-             "network_master_states": "", "network_gateway": "", "network_nodes": ""}
+             "network_master_states": "", "network_gateway": "", "network_nodes": "",
+             "network_master_found": ""}
         if pol is not None:
             f.update(network=pol.network, network_mode=self.network_mode(),
                      network_vpn=pol.vpn,
@@ -4172,7 +4351,11 @@ class KillSwitch:
                          network_gateway=getattr(self, "_v2_gateway", ""),
                          # "allowed" when WireGuard's packets may go to the
                          # file's nodes, or why not
-                         network_nodes=getattr(self, "_v2_nodes", ""))
+                         network_nodes=getattr(self, "_v2_nodes", ""),
+                         # for the network's agent: "NAME ADDRESS, …" of the
+                         # masters that have another address now
+                         network_master_found=", ".join(
+                             f"{n} {ip}" for n, ip in sorted(self.finder.found.items())))
                 if self._auto_offered():
                     # for the network's agent, which does it: the person's
                     # pick ("" while there is none), and what counts without
@@ -4869,6 +5052,8 @@ class KillSwitch:
             ev = sit.evaluate()
             if v2 is not None:
                 self._v2_finish(ev, v2)
+            else:
+                self.finder.reset()
             if pol is not None and ev.mesh_tun:
                 # its WireGuard session comes and goes without any event the
                 # monitors see; Service._tunnel_changed watches it
@@ -4907,6 +5092,7 @@ class KillSwitch:
     def _apply_held(self):
         """See held_by_network and Firewall.held."""
         Net.gate_dev, Net.gate_ip, Net.gate_macs = "", "", []
+        self.finder.reset()
         marks, tunnels = [], []
         try:
             active = {name: dev for name, kind, dev in Net.active_conns() if kind == "wireguard"}
@@ -5127,6 +5313,33 @@ class KillSwitch:
             fresh = False
         ev.lan_allow = [a["address"] for a in self.policy.lan_allow or []
                         if a["anywhere"] or fresh]
+        self._look_for_masters(ev)
+
+    def _look_for_masters(self, ev):
+        """No master answers, and the file knows names: see MasterFinder. Not
+        at home: there the masters are sent nothing, and say nothing."""
+        if ev.via_node or not any(m.get("server") for m in self.policy.masters):
+            self.finder.reset()
+            return
+        states = {s["name"]: s["state"] for s in json.loads(self._v2_states or "[]")}
+        rows, ports = [], {}
+        for m in self.policy.masters:
+            eps = [(h, port) for h, _proto, port in Net.static_endpoints(m["vpn"]) if is_literal_ip(h)]
+            ports[m["name"]] = eps[0][1] if eps else ""
+            rows.append((m["name"], m.get("server", ""), states.get(m["name"], "down"),
+                         [h for h, _p in eps]))
+        cards = [dev for gw, dev, _m in Net.default_routes()
+                 if gw and Net.is_uplink(dev) and valid_iface(dev) and Net.has_link(dev)]
+        ev.looking = self.finder.look(rows, list(dict.fromkeys(cards)))
+        for m in self.policy.masters:
+            ip, port, mark = (self.finder.found.get(m["name"], ""), ports[m["name"]],
+                              Net.wg_profile(m["vpn"])[1])
+            if ip and mark and valid_port(str(port)):
+                ev.moved_ways.append((mark, [(ip, port)]))
+
+    def _look_note(self, ev):
+        names = self.finder.looking if ev.looking else []
+        return f" — looking for the new address of {' and '.join(names)}" if names else ""
 
     def node_now(self):
         """(name of the network's node that is the other end of the tunnel in
@@ -5336,7 +5549,7 @@ class KillSwitch:
                 detail += f" — at home through {ev.via_node}"
             if ev.dns_link and ev.dns_detour:
                 detail += self._silent_note(pol, ev)
-            detail += self._shared_note(pol.mesh)
+            detail += self._look_note(ev) + self._shared_note(pol.mesh)
         # no "conflicts" here: the front-ends read that as "cannot reach its
         # server while armed", and with the Internet open another VPN can
         self.status.update(armed=True, enforcing=enforcing, state=state, mode=mode,
@@ -5435,7 +5648,7 @@ class KillSwitch:
             if ev.exit_silent:
                 who = (pol.vpn if pol is not None else p["vpn"]) or ev.exit_iface
                 detail += (f" — but {who} has no WireGuard session (its server is not "
-                           "answering), so nothing gets through")
+                           "answering), so nothing gets through") + self._look_note(ev)
         if ev.conflicts and ev.complete:
             detail += f" — conflicting tunnel: {', '.join(ev.conflicts)}"
         if truthy(p["allow_lan"]):
@@ -5532,6 +5745,7 @@ class KillSwitch:
         self._split_route = ""
         self.watch = ("", False, "")
         self.watch_exit = ("", False, "")
+        self.finder.reset()
         self._status_disarmed()
         self._uplink_opened(True)
 

@@ -68,7 +68,8 @@ read-only disk).
 
 On a Kiwi network the status also has `network`, `network_mode`,
 `network_locked`, `network_choice` (whether the person may switch between the
-network's modes on a locked computer), `network_error`, `network_refused` and
+network's modes on a locked computer), `network_error`, `network_refused`,
+`network_master_found` ([A master that moved](network-masters.md#a-master-that-moved)) and
 more fields from the network's policy ([On a Kiwi network](network.md)). While
 the network's file is refused, `status` ends with exit code 3
 ([A file that cannot be used](network.md#a-file-that-cannot-be-used)).

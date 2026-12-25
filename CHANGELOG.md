@@ -3,6 +3,19 @@
 Releases of kiwi-killswitch. The newest is on top; its heading is the
 version in kiwi.manifest.
 
+## 0.8.0 — 2026-12-26
+
+For computers in a Kiwi network. Needs a later release of kiwi-server to
+write the name.
+
+- **A master whose address changed is found again by its name.** When no
+  master answers, the kill switch looks up the name the network's file gives
+  for the master's server, over DNS-over-HTTPS outside the VPN. Only its own
+  lookups get out for that, to the DNS-over-HTTPS servers alone, so full tunnel
+  stays closed for everything else. The status says what it found, for the
+  network's agent, and the person reads that it is looking. See
+  [A master that moved](docs/network-masters.md#a-master-that-moved).
+
 ## 0.7.0 — 2026-12-24
 
 For computers in a Kiwi network. The first two need a later release of
