@@ -52,7 +52,7 @@ computer, a file that cannot be used, and a file that goes away
 |---|---|
 | `version` | `2`. |
 | `network`, `modes`, `default`, `locked` | As in version 1. |
-| `masters` | 1 to 8 masters. Each has a `name`, its connection `vpn` (WireGuard), its VPN ranges `mesh` (at least one), its resolvers `dns`, which must lie in its own ranges, and its DNS `domains`. No two masters may share a name, a connection, a range or a domain. |
+| `masters` | 1 to 8 masters. Each has a `name`, its connection `vpn` (WireGuard), its VPN ranges `mesh` (at least one), its resolvers `dns`, which must lie in its own ranges, and its DNS `domains`. Optionally its `server`: the DNS name of its WireGuard server, without a port, for a master whose address changes ([A master that moved](#a-master-that-moved)). No two masters may share a name, a connection, a range or a domain. |
 | `choice` | Optional; only with `locked` set to `true`. `true` lets the person switch between `full` and `network`; `modes` may then not contain `off` ([Leaving the choice to the person](network.md#leaving-the-choice-to-the-person)). |
 | `auto_connect` | Optional. `true` or `false`: whether Auto-connect is on when the person picked nothing ([Auto-connect](#auto-connect)). Write it only if the agent follows the person's pick. Versions before 0.6.0 ignore it. |
 | `nodes` | Optional. The network's machines that may be the other end of a master's connection on their own LAN: up to 256, each with its `name`, its WireGuard public `key` and its `endpoint` (`address:port`, a private address) ([At home through a node](#at-home-through-a-node)). Versions before 0.7.0 ignore it. |
@@ -223,6 +223,45 @@ The pick stays through restarts and new files. It is not used while the
 network does not leave it to the person, and it is forgotten when the
 computer leaves the network. A change sends the D-Bus signal `Changed`.
 
+## A master that moved
+
+A master at home often has an address that changes: its line gets a new one,
+and a dynamic DNS name follows it. The master's connection still points to the
+old address, so it gets no WireGuard session. In `full` nothing else gets out
+either, name lookups included, so the agent cannot find the new address. Give
+the master its `server` name in the file and the kill switch looks it up
+itself:
+
+- Only while no master has a WireGuard session (`no session` or `down` in
+  `network_master_states`), after 20 seconds of that, and not at home through a
+  node. A master that answers ends it.
+- It asks the DNS-over-HTTPS servers of the setting `doh_servers`
+  ([Settings](settings.md)) over each network card that has a default route,
+  outside the VPN. Only the kill switch's own lookups get out for this, to
+  those servers on port 443. They carry a mark that only programs running as
+  root can set; a program without it gets nothing out, one of root's neither.
+  No other DNS gets out.
+- It asks at once, then after 15, 30, 60 and 120 seconds, then every 5
+  minutes, and at once again when the computer is on another network.
+- A server whose certificate does not match is not believed.
+- It takes only a public address, and only one the connection does not have.
+  If the name still has the connection's address, the master is only down and
+  nothing changes. An address the connection had is not taken again for ten
+  minutes, so that two addresses are not swapped back and forth.
+- While it looks, the person reads "looking for the new address of" and the
+  master's name at the end of the status line.
+- What it found is in the status: `network_master_found`, as `NAME ADDRESS`,
+  several separated by commas. If the master's connection has a mark
+  (`wireguard.fwmark`), WireGuard's own packets may then go to that address on
+  the connection's port, and nothing else does.
+- The agent has to put the address into the master's connection. From then on
+  it is the master's server as any other, and `network_master_found` is empty.
+
+WireGuard keeps a session for up to 3 minutes after its last handshake, so a
+master that moved can take that long, plus the 20 seconds, before it is looked
+for. A wrong answer costs time, not safety: the kill switch opens nothing but
+WireGuard's packets to it.
+
 ## What the agent has to do
 
 - Make one WireGuard connection per master, each with its own listen port or
@@ -250,6 +289,8 @@ computer leaves the network. A change sends the D-Bus signal `Changed`.
 - Check the LAN again when the card has lost its link, and at regular times
   while a gateway carries the Internet: when a LAN is swapped behind a switch,
   nothing on this computer changes.
+- When the status has `network_master_found`, put that address into the
+  master's connection as its endpoint ([A master that moved](#a-master-that-moved)).
 - Follow the mode: in `own` and `off` bring the masters' connections down,
   and in `full` and `network` up, except behind a trusted gateway
   ([Auto-connect](#auto-connect)). The kill switch does this for a version 1

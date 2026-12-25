@@ -4921,6 +4921,291 @@ def t_refused():
         net_gone()
 
 
+DOH = """
+import base64, http.server, json, socket, ssl, struct, sys
+d = sys.argv[1]
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        q = self.path.partition("dns=")[2]; w = base64.urlsafe_b64decode(q + "=" * (-len(q) % 4))
+        at, name = 12, []
+        while w[at]: name.append(w[at + 1:at + 1 + w[at]].decode()); at += 1 + w[at]
+        kind = struct.unpack(">H", w[at + 1:at + 3])[0]
+        ips = json.load(open(d + "/zone.json")).get(".".join(name), [])
+        ips = [i for i in ips if (":" in i) == (kind == 28)]
+        open(d + "/asked", "a").write(".".join(name) + " " + self.client_address[0] + "\\n")
+        body = struct.pack(">HHHHHH", 0, 0x8180, 1, len(ips), 0, 0) + w[12:at + 5]
+        for i in ips:
+            r = socket.inet_pton(socket.AF_INET6 if ":" in i else socket.AF_INET, i)
+            body += b"\\xc0\\x0c" + struct.pack(">HHIH", kind, 1, 60, len(r)) + r
+        self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+s = http.server.ThreadingHTTPServer(("1.1.1.1", 443), H)
+c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); c.load_cert_chain(d + "/" + sys.argv[2] + ".pem", d + "/" + sys.argv[2] + ".key")
+s.socket = c.wrap_socket(s.socket, server_side=True); print("up", flush=True); s.serve_forever()
+"""
+
+
+def t_moved():
+    """A master whose address changed is found again by its name, while
+    everything is closed. Real WireGuard, and a real DNS over HTTPS server."""
+    P, v4 = ksd.NetworkPolicy, socket.AF_INET
+    one = [dict(POLICY2["masters"][0], server="Home.Example.org."), POLICY2["masters"][1]]
+    base = dict(POLICY2, gateways=[], locked=True, modes=["full"], masters=one)
+    check("server: read, and kept in the last good copy", P.from_dict(base).masters[0]["server"] == "home.example.org"
+          and "server" not in P.from_dict(base).masters[1] and P.from_dict(P.from_dict(base).to_dict()).to_dict()
+          == P.from_dict(base).to_dict())
+    for bad in ("203.0.113.5", "a b", "", 'x"; accept', 5, ["x"], "home.example.org:51820", "a" * 300):
+        why = raised(P.from_dict, dict(base, masters=[dict(one[0], server=bad), one[1]]))
+        check(f"server: {str(bad)[:30]!r} refuses the file", "is not a DNS name" in why, why)
+
+    D = os.path.join(SCR, "doh")
+    os.makedirs(D, exist_ok=True)
+
+    def ssl_(*a):
+        subprocess.run(["openssl", *a], cwd=D, capture_output=True, check=True)
+    ssl_("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-days", "2", "-subj", "/CN=lab",
+         "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+         "-keyout", "ca.key", "-out", "ca.pem")
+    for name, san in (("good", "IP:1.1.1.1"), ("other", "IP:8.8.8.8")):
+        with open(f"{D}/{name}.ext", "w") as fh:
+            # Python's strict verification wants both key identifiers, as public CAs give them.
+            fh.write(f"subjectAltName={san}\nauthorityKeyIdentifier=keyid,issuer\nsubjectKeyIdentifier=hash\n"
+                     "basicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n")
+        ssl_("req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-subj", "/CN=x", "-keyout", f"{name}.key",
+             "-out", f"{name}.csr")
+        ssl_("x509", "-req", "-in", f"{name}.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-days", "2", "-extfile", f"{name}.ext",
+             "-out", f"{name}.pem")
+    with open(f"{D}/doh.py", "w") as fh:
+        fh.write(DOH)
+    os.environ["SSL_CERT_FILE"] = f"{D}/ca.pem"
+
+    def zone(*ips):
+        with open(f"{D}/zone.json", "w") as fh:
+            json.dump({"home.example.org": list(ips)}, fh)
+
+    def asked():
+        try:
+            with open(f"{D}/asked") as fh:
+                return fh.read().splitlines()
+        except OSError:
+            return []
+
+    def serve_(cert="good"):
+        srv = peer.popen("python3", f"{D}/doh.py", D, cert)
+        srv.stdout.readline()
+        return srv
+
+    def turn(secs=12):
+        """The daemon's main loop, until the lookup that is due is answered."""
+        ctx, end = ksd.GLib.MainContext.default(), time.time() + secs
+        while (F._asking or ctx.pending()) and time.time() < end:
+            ctx.iteration(False)
+            time.sleep(0.02)
+        return ks.status
+
+    def due():
+        """...the next one, now."""
+        F._tries = (F._tries[0], F._tries[1], -1000.0)
+        ks.sync()
+        return turn()
+
+    def saved(ip):
+        """What the agent does with an address: the connection has it."""
+        for f in ("wireguard.peers", "wireguard.peers,wireguard.fwmark"):
+            FAKE["show"][(f, "kiwi-a")] = (f"wireguard.peers:{hub_pub} allowed-ips=0.0.0.0/0 endpoint={ip}:51820"
+                                          + ("\nwireguard.fwmark:0xcc4d" if "mark" in f else ""))
+        sh("wg", "set", "kiwi-a", "peer", hub_pub, "remove")
+        sh("wg", "set", "kiwi-a", "peer", hub_pub, "endpoint", f"{ip}:51820", "allowed-ips", "0.0.0.0/0", "persistent-keepalive", "1")
+
+    def shake(secs=8):
+        end = time.time() + secs
+        while time.time() < end and not Net.wg_handshake("kiwi-a", hub_pub):
+            time.sleep(0.2)
+        return Net.wg_handshake("kiwi-a", hub_pub) > 0
+
+    def others():
+        """What a program of root's gets to: the DoH server, the LAN's DNS, the master's new address."""
+        got = probe(peer, [("dns", v4, "10.9.0.2")], secs=2.0, port=53) | probe(peer, [("lan", v4, "10.9.0.2")], secs=2.0, port=5995)
+        for name, addr, kind in (("doh", ("1.1.1.1", 443), socket.SOCK_STREAM), ("master", (NEW, 51820), socket.SOCK_DGRAM)):
+            x = socket.socket(v4, kind)
+            x.settimeout(1)
+            x.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, b"lan0")
+            try:
+                x.connect(addr)
+                x.send(b"x")
+                got.add(name)
+            except OSError:
+                pass
+            x.close()
+        return got
+
+    OLD, NEW = "203.0.113.40", "203.0.113.50"
+    peer, keys, srv = Peer(), [], None
+    REAL.add("wg")
+    try:
+        lan(peer)
+        v2_world()
+        for n in ("pc", "hub"):
+            k = subprocess.run(["wg", "genkey"], capture_output=True, text=True, check=True).stdout.strip()
+            f = os.path.join(SCR, f"mv-{n}.key")
+            with open(f, "w", opener=lambda x, fl: os.open(x, fl, 0o600)) as fh:
+                fh.write(k)
+            keys.append((f, subprocess.run(["wg", "pubkey"], input=k, capture_output=True, text=True).stdout.strip()))
+        (pc, pc_pub), (hub, hub_pub) = keys
+        peer.run("ip", "link", "add", "hub", "type", "wireguard")
+        peer.run("wg", "set", "hub", "private-key", hub, "listen-port", "51820", "peer", pc_pub, "allowed-ips", "10.99.0.7/32")
+        for c in (("addr", "add", "10.99.0.1/32", "dev", "hub"), ("link", "set", "hub", "up"), ("route", "add", "10.99.0.7/32", "dev", "hub"),
+                  ("addr", "add", "1.1.1.1/32", "dev", "peer0"), ("addr", "add", f"{OLD}/32", "dev", "peer0")):
+            peer.run("ip", *c)
+        sh("wg", "set", "kiwi-a", "private-key", pc, "fwmark", "0xcc4d")
+        sh("ip", "route", "add", "default", "dev", "kiwi-a", "table", "52301")
+        sh("ip", "rule", "add", "not", "fwmark", "0xcc4d", "table", "52301", "priority", "31665")
+        sh("ip", "rule", "add", "table", "main", "suppress_prefixlength", "0", "priority", "31664")
+        sh("ip", "link", "set", "kiwi-b", "down")
+        FAKE["active"] = FAKE["active"][:1]
+        zone(OLD)
+        srv = serve_()
+        cfg, ks = fresh(doh_servers="1.1.1.1")
+        F = ks.finder
+        saved(OLD)
+        net_file(d=base)
+        ks.load_policy()
+        ks.follow_policy()
+        check("the master answers: nothing is looked for", shake() and turn()["state"] == "protected"
+              and (ks.sync() or ks.status["network_master_found"] == "") and not F.looking and "master lookup" not in chain("output"),
+              str(ks.status))
+
+        # its line gets another address
+        peer.run("ip", "addr", "del", f"{OLD}/32", "dev", "peer0")
+        peer.run("ip", "addr", "add", f"{NEW}/32", "dev", "peer0")
+        zone(NEW)
+        saved(OLD)                                      # (the session is over: 3 minutes in no time)
+        ks.sync()
+        check("no session: not at once, a tunnel that just comes up needs a moment", not F.looking and not asked()
+              and "master lookup" not in chain("output") and F._timer != 0)
+        F._since -= F.GRACE_SEC
+        ks.sync()
+        out = chain("output")
+        check("20 s later it is looked for: the daemon's lookups get out, by their mark", F.looking == ["a"]
+              and "meta mark 0x6b776e73 ip daddr 1.1.1.1 tcp dport 443 accept" in out, out)
+        check("...the person reads it", ks.status["detail"].endswith("so nothing gets through — looking for the new address of a"),
+              ks.status["detail"])
+        got = others()
+        check("...no other program gets out for it, root's neither", got == set(), str(got))
+        st = turn()
+        check("the new address is found, through a tunnel that is dead, and said for the agent",
+              st["network_master_found"] == f"a {NEW}" and asked() == ["home.example.org 10.9.0.1"], f"{st} {asked()}")
+        out = chain("output")
+        check("...it opens for WireGuard's own packets alone", f"meta mark 0x0000cc4d ip daddr {NEW} udp dport 51820 accept" in out
+              and f"ip daddr {NEW} udp dport 51820 accept comment \"vpn endpoint\"" not in out and others() == set(), out)
+        n = len(asked())
+        ks.sync()
+        turn()
+        check("...not asked again at every look", len(asked()) == n and F._timer != 0)
+        saved(NEW)                                      # the agent
+        ks.sync()
+        check("the agent put it into the connection: it is an ordinary server now", ks.status["network_master_found"] == ""
+              and f"ip daddr {NEW} udp dport 51820 accept comment \"vpn endpoint\"" in chain("output"), chain("output"))
+        check("...the master answers: nothing is looked for any more, the way of the lookups is shut", shake()
+              and (ks.sync() or True) and not F.looking and "master lookup" not in chain("output") + chain("input")
+              and "looking" not in ks.status["detail"], str(ks.status))
+
+        # the master is only down
+        def silent():
+            saved(NEW)
+            sh("wg", "set", "kiwi-a", "peer", hub_pub, "persistent-keepalive", "0")
+            ks.sync()
+            F._since -= F.GRACE_SEC
+        peer.run("ip", "link", "set", "hub", "down")
+        silent()
+        st = due()
+        check("its name still has the address the connection has: nothing found", st["network_master_found"] == "" and F.looking == ["a"])
+        zone(NEW, "203.0.113.60")
+        check("...one of several: the same", due()["network_master_found"] == "")
+        zone(OLD)
+        check("...an address that was left just now: not taken again, no going back and forth", due()["network_master_found"] == "")
+        F._left[("a", OLD)] -= F.LEFT_SEC
+        check("...ten minutes later it is", due()["network_master_found"] == f"a {OLD}")
+        zone(NEW)
+        check("...and dropped when the name has the connection's address again", due()["network_master_found"] == "")
+        zone("127.0.0.1", "10.99.0.9", "192.168.1.1", "0.0.0.0", "224.0.0.1", "169.254.1.1")
+        check("...addresses no master can have on the Internet: not taken", due()["network_master_found"] == "")
+        zone()
+        check("...a name without an address", due()["network_master_found"] == "")
+        zone("203.0.113.60")
+        for k, v in (("strict_input", True), ("hardening", "paranoid")):
+            F.found.clear()
+            cfg[k] = v
+            check(f"...with {k} {v} too", due()["network_master_found"] == "a 203.0.113.60", str(ks.status))
+        rs = sh("nft", "list", "table", "netdev", ksd.NETDEV_TABLE)
+        check("...Paranoid's layer lets out the same and nothing else", "meta mark 0x6b776e73 ip daddr 1.1.1.1 tcp dport 443" in rs
+              and "meta mark 0x0000cc4d ip daddr 203.0.113.60 udp dport 51820" in rs, rs)
+        cfg["strict_input"], cfg["hardening"] = False, "strict"
+
+        # who may answer
+        F.found.clear()
+        srv.kill()
+        srv.wait()
+        srv = serve_("other")
+        n = len(asked())
+        check("a server with another's certificate: no answer is taken", due()["network_master_found"] == "" and len(asked()) == n)
+        srv.kill()
+        srv.wait()
+        t = time.monotonic()
+        F._tries = (F._tries[0], F._tries[1], -1000.0)
+        ks.sync()
+        took = time.monotonic() - t
+        check("no server at all: the daemon goes on meanwhile, and asks again later", took < 3 and turn()["network_master_found"] == ""
+              and F._timer != 0 and F.looking == ["a"], str(took))
+        srv = serve_()
+
+        # when not to
+        sh("ip", "route", "del", "default", "dev", "lan0")
+        n = len(asked())
+        due()
+        check("no network at all: nothing to ask through", len(asked()) == n and not F._asking)
+        sh("ip", "route", "add", "default", "via", "10.9.0.2", "dev", "lan0")
+        ks.sync()
+        turn()
+        check("...a network again: asked at once", len(asked()) == n + 1, str(asked()))
+        REAL.discard("wg")
+        FAKE["wg"]["kiwi-a"] = [("KA=", "0", "25")]
+        FAKE["wg"]["kiwi-b"] = [("KB=", str(int(time.time())), "25")]
+        sh("ip", "link", "set", "kiwi-b", "up")
+        FAKE["active"] = ["kiwi-a:wireguard:kiwi-a", "kiwi-b:wireguard:kiwi-b"]
+        ks.sync()
+        check("another master answers: its agent asks through that one, nothing opens here", not F.looking
+              and "master lookup" not in chain("output"), str(ks.status["network_master_states"]))
+        del FAKE["wg"]["kiwi-b"]
+        FAKE["wg"]["kiwi-b"] = [("KB=", "0", "25")]
+        ks.sync()
+        F._since -= F.GRACE_SEC
+        net_file(d=dict(base, modes=["network"], default="network"))
+        ks.load_policy()
+        ks.follow_policy()
+        st = turn()
+        check("split tunnel: the same, and said", "looking for the new address of a" in st["detail"]
+              and st["network_master_found"] == "a 203.0.113.60", str(st))
+        got = probe(peer, [("dns", v4, "10.9.0.2")], secs=2.0, port=53)
+        check("...the LAN's DNS stays shut", got == set(), str(got))
+        net_file(d=dict(base, masters=POLICY2["masters"]))
+        ks.load_policy()
+        ks.follow_policy()
+        check("a file without names: as before", not F.looking and "master lookup" not in chain("output"))
+        net_file(d=dict(base, modes=["off"], default="off"))
+        ks.load_policy()
+        ks.follow_policy()
+        check("off: nothing is looked for", F._since is None and ks.status["network_master_found"] == "")
+    finally:
+        REAL.discard("wg")
+        os.environ.pop("SSL_CERT_FILE", None)
+        for f, _pub in keys:
+            os.unlink(f)
+        if srv:
+            srv.kill()
+        peer.close()
+
+
 def t_endpoints():
     sp = Net._split_hostport
     for tok, want in (("198.51.100.44:51820", ("198.51.100.44", "51820", "")),
@@ -5568,7 +5853,7 @@ def t_install():
 
 
 GROUPS = {"validate": t_validate, "limits": t_limits, "rulesets": t_rulesets, "failclosed": t_failclosed,
-          "inject": t_inject, "mgmt": t_mgmt, "endpoints": t_endpoints, "near": t_near, "pcathome": t_pcathome, "refused": t_refused, "nodeonly": t_nodeonly, "autoown": t_autoown, "net6": t_net6,
+          "inject": t_inject, "mgmt": t_mgmt, "endpoints": t_endpoints, "near": t_near, "pcathome": t_pcathome, "refused": t_refused, "moved": t_moved, "nodeonly": t_nodeonly, "autoown": t_autoown, "net6": t_net6,
           "arp": t_arp, "classify": t_classify, "nm": t_nm, "fwd": t_fwd, "churn": t_churn,
           "monitor": t_monitor, "dbus": t_dbus, "install": t_install, "hotspot": t_hotspot,
           "netfile": t_netfile, "netabsent": t_netabsent, "netfull": t_netfull,
