@@ -4944,6 +4944,102 @@ c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); c.load_cert_chain(d + "/" + sys.arg
 s.socket = c.wrap_socket(s.socket, server_side=True); print("up", flush=True); s.serve_forever()
 """
 
+ANSWERS = r"""
+import socket, threading, time
+def udp(port, again=False):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("203.0.113.9", port))   # (answers from there, not 10.9.0.2)
+    while True:
+        d, a = s.recvfrom(999); s.sendto(b"re:" + d, a)
+        if again: threading.Timer(2.0, lambda a=a: s.sendto(b"again", a)).start()
+def tcp(port):
+    l = socket.socket(); l.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    l.bind(("0.0.0.0", port)); l.listen(8)
+    while True:
+        c, _ = l.accept(); c.sendall(b"hello"); c.close()
+for p in (51820, 51821, 53): threading.Thread(target=udp, args=(p,), daemon=True).start()
+threading.Thread(target=udp, args=(9999, True), daemon=True).start()
+threading.Thread(target=tcp, args=(8080,), daemon=True).start()
+print("ready", flush=True); time.sleep(600)
+"""
+
+
+def t_replies():
+    """strict_input: the answers of what goes out around the tunnel come in, from there only; a flow opened before
+    arming stays out. With strict_input off, every answer comes in as before."""
+    peer = Peer()
+    link(peer)
+    fake_physical("lan0")
+    sh("ip", "route", "add", "203.0.113.9/32", "via", "10.9.0.2", "dev", "lan0")
+    sh("ip", "link", "add", "wg9", "type", "dummy")
+    sh("ip", "link", "set", "wg9", "up")
+    srv = subprocess.Popen(["nsenter", "-t", peer.pid, "-n", "python3", "-c", ANSWERS],
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    try:
+        srv.stdout.readline()
+        _replies_drill(mark := 0x51820)
+    finally:
+        srv.kill()
+        peer.close()
+        sh("ip", "link", "del", "wg9")
+
+
+def _replies_drill(mark):
+
+    def udp(addr, port, mark=0):
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        if mark:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, mark)
+        s.settimeout(2)
+        try:
+            s.sendto(b"x", (addr, port))
+            return s.recv(99).startswith(b"re:")
+        except OSError:
+            return False
+        finally:
+            s.close()
+
+    def tcp(addr, port):
+        try:
+            with socket.create_connection((addr, port), 2) as c:
+                c.settimeout(2)
+                return c.recv(9) == b"hello"
+        except OSError:
+            return False
+
+    for strict in (False, True):
+        name = "strict_input on" if strict else "strict_input off"
+        ksd.nft_drop_tables()
+        ev = mkev(exit="wg9", eps=[("203.0.113.9", "udp", "51820")], resolver="203.0.113.9", dns_link="lan0")
+        ev.node_ways = [(mark, [("203.0.113.9", "51821")])]
+        # a flow opened while an earlier setting let it out (to the server's address, on another port); the
+        # ruleset below replaces that one in one transaction, as a changed setting does
+        cfg, ks = fresh(bypass_subnets="203.0.113.9/32")
+        early = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        early.settimeout(2)
+        first = ksd.nft_apply(ks.fw.full(ev, cfg.settings(), []))
+        early.sendto(b"x", ("203.0.113.9", 9999))
+        try:
+            first = first and early.recv(99).startswith(b"re:")
+        except OSError:
+            first = False
+        cfg, ks = fresh(strict_input=strict, bypass_subnets="10.9.0.0/24")
+        text = ks.fw.full(ev, cfg.settings(), [])
+        loaded = ksd.nft_apply(text)
+        check(f"{name}: the ruleset loads", loaded and first, (LOG or [""])[-1][:200])
+        check(f"{name}: the VPN server's answer comes in on the card",
+              udp("203.0.113.9", 51820), sh("nft", "list", "chain", "inet", ksd.TABLE, "input")[-600:])
+        check(f"{name}: a node's WireGuard answer comes in", udp("203.0.113.9", 51821, mark))
+        check(f"{name}: the resolver outside the tunnel answers", udp("203.0.113.9", 53))
+        check(f"{name}: a host on a bypass subnet answers", tcp("10.9.0.2", 8080))
+        check(f"{name}: without the node's mark nothing goes there", not udp("203.0.113.9", 51821))
+        try:
+            late = early.recv(99) == b"again"
+        except OSError:
+            late = False
+        early.close()
+        check(f"{name}: the answer to a flow opened before arming " + ("stays out" if strict else "comes in"),
+              late != strict)
+
 
 def t_moved():
     """A master whose address changed is found again by its name, while
@@ -5853,7 +5949,7 @@ def t_install():
 
 
 GROUPS = {"validate": t_validate, "limits": t_limits, "rulesets": t_rulesets, "failclosed": t_failclosed,
-          "inject": t_inject, "mgmt": t_mgmt, "endpoints": t_endpoints, "near": t_near, "pcathome": t_pcathome, "refused": t_refused, "moved": t_moved, "nodeonly": t_nodeonly, "autoown": t_autoown, "net6": t_net6,
+          "inject": t_inject, "mgmt": t_mgmt, "endpoints": t_endpoints, "near": t_near, "pcathome": t_pcathome, "refused": t_refused, "moved": t_moved, "replies": t_replies, "nodeonly": t_nodeonly, "autoown": t_autoown, "net6": t_net6,
           "arp": t_arp, "classify": t_classify, "nm": t_nm, "fwd": t_fwd, "churn": t_churn,
           "monitor": t_monitor, "dbus": t_dbus, "install": t_install, "hotspot": t_hotspot,
           "netfile": t_netfile, "netabsent": t_netabsent, "netfull": t_netfull,
