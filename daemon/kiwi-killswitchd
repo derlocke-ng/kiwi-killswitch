@@ -78,7 +78,7 @@ PRIO = -10
 
 # In GetStatus, for programs that depend on what this version can do. The same
 # as in kiwi.manifest; tests/lab.py compares them.
-VERSION = "0.8.0"
+VERSION = "0.8.1"
 
 DEBOUNCE_MS = 1200        # collapse event bursts
 DEBOUNCE_MAX_MS = 5000    # ...but never sit on a pending event longer than this
@@ -3073,7 +3073,7 @@ class Firewall:
         return "{ %s }" % ", ".join(f'"{n}"' for n in names)
 
     @staticmethod
-    def _addr_rules(ips, tail, comment, head=""):
+    def _addr_rules(ips, tail, comment, head="", side="daddr"):
         """One rule per family; nft will not mix ip and ip6 in a set."""
         out = []
         ips = [a for a in dict.fromkeys(ips) if is_literal_ip(a)]
@@ -3082,7 +3082,7 @@ class Firewall:
             if not batch:
                 continue
             addrs = "{ %s }" % ", ".join(batch) if len(batch) > 1 else batch[0]
-            out.append(f'    {head}{fam} daddr {addrs} {tail}accept comment "{comment}"')
+            out.append(f'    {head}{fam} {side} {addrs} {tail}accept comment "{comment}"')
         return out
 
     @staticmethod
@@ -3144,6 +3144,35 @@ class Firewall:
                 out.append(f'    meta mark {mark:#x} {"ip6" if six else "ip"} daddr {addrs} '
                            f'udp dport {port} accept comment "wireguard to a node"')
         return out
+
+    def _replies(self, ev, bypass):
+        """strict_input's answers to what the output chain lets out around the
+        tunnels, from where it went and nowhere else. A VPN's own server
+        answers on the card, not through the tunnel it is building: without
+        these, strict_input took every tunnel down and the status still said
+        protected. Answers only — conntrack saw this computer open the flow,
+        and only a flow the output chain let out gets an entry at all."""
+        ct = "ct state established ct direction reply "
+        out, groups = [], {}
+        for ip, proto, port in ev.endpoints:
+            groups.setdefault((proto, port), []).append(ip)
+        for (proto, port), ips in groups.items():
+            tail = (f"{proto} sport {port} "
+                    if proto in ("udp", "tcp") and valid_port(str(port)) else "")
+            out += self._addr_rules(ips, tail + ct, "vpn endpoint", side="saddr")
+        for _mark, eps in ev.node_ways + ev.moved_ways:
+            for (six, port), ips in itertools.groupby(
+                    sorted(eps, key=lambda e: (is_ipv6(e[0]), int(e[1]), e[0])),
+                    key=lambda e: (is_ipv6(e[0]), e[1])):
+                ips = [ip for ip, _p in ips]
+                addrs = "{ %s }" % ", ".join(ips) if len(ips) > 1 else ips[0]
+                out.append(f'    {"ip6" if six else "ip"} saddr {addrs} udp sport {port} '
+                           f'{ct}accept comment "wireguard from a node"')
+        for r in self._offtunnel_resolvers(ev):
+            fam = "ip6" if is_ipv6(r) else "ip"
+            out += [f'    {fam} saddr {r} udp sport 53 {ct}accept comment "resolver"',
+                    f'    {fam} saddr {r} tcp sport {{ 53, 853 }} {ct}accept comment "resolver"']
+        return out + self._subnet_rules(bypass, "bypass", sel="saddr", tail=ct)
 
     def _look_rules(self, ev, doh_ips, way):
         """MasterFinder's lookups, by their mark."""
@@ -3363,6 +3392,7 @@ class Firewall:
             # and scoping it raises the lockout risk on a remote box
             o.append("    ct state established,related iifname %s accept"
                      % self._set(["lo"] + exits + ([mtun] if mtun else [])))
+            o += self._replies(ev, bypass)
         else:
             o.append("    ct state established,related accept")
         if exits:

@@ -77,7 +77,7 @@ settings.
 | Always-Allowed Destinations | `bypass_subnets` | empty | Networks this computer may reach outside the tunnel. Outgoing only: replies come back, but nothing on these networks can open a connection to the computer. |
 | Inbound Ports to Keep Open | `allow_in_ports` | `22` | TCP ports that accept incoming connections on every interface while the kill switch is armed. Port numbers from 1 to 65535. |
 | Management Networks | `mgmt_subnets` | empty | Networks that may open connections to this computer, and that it may reach. Their traffic is kept off the tunnel: the kill switch adds a route and a policy rule (priority 90) so that it uses the physical uplink. Put the network you administer from over SSH here, and the subnet of a virtual machine behind NAT. |
-| Also Restrict Inbound Replies | `strict_input` | `0` | Accepts replies to this computer's connections only on the exit interface. This is tighter, but it raises the risk of cutting a remote session. Leave it off on a machine you administer over the network. |
+| Also Restrict Inbound Replies | `strict_input` | `0` | Accepts replies to this computer's connections only on the exit interface, and from the few places the kill switch lets traffic go around it: the VPN's own server, the network's nodes, a resolver outside the tunnel, and the bypass subnets. A reply to anything else, such as a connection opened before arming, stays out. This is tighter, but it raises the risk of cutting a remote session. Leave it off on a machine you administer over the network. |
 
 ## Hardening
 

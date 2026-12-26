@@ -3,6 +3,17 @@
 Releases of kiwi-killswitch. The newest is on top; its heading is the
 version in kiwi.manifest.
 
+## 0.8.1 — 2026-12-26
+
+- **Also Restrict Inbound Replies no longer takes the VPN down.** With
+  `strict_input` on, the replies of the VPN's own server were dropped, because
+  they arrive on the network card and not through the tunnel. Every VPN went
+  dead while the status said protected. Nothing leaked. Now replies also come
+  in from the places the kill switch lets traffic go around the tunnel: the
+  VPN's server, the network's nodes, a resolver outside the tunnel and the
+  bypass subnets. Only replies to connections this computer opened get in.
+  See [Settings](docs/settings.md).
+
 ## 0.8.0 — 2026-12-26
 
 For computers in a Kiwi network. Needs a later release of kiwi-server to
