@@ -1349,6 +1349,26 @@ def t_gatecut():
         check("cut, then our table deleted: loaded again, without the gateway it had cut",
               ks.reassert() and ksd.nft_present() and "nexthop" not in chain("output"), chain("output"))
         ks.sync()
+        # Paranoid: the same when only its egress table goes. The egress hook
+        # leaves out the trusted node's own card, so a second one carries it.
+        sh("ip", "link", "add", "eg0", "type", "dummy")
+        sh("ip", "link", "set", "eg0", "up")
+        fake_physical("eg0")
+        cfg["hardening"], cfg["hardening_confirmed"] = "paranoid", "1"
+        ks.sync()
+        had = ksd.NETDEV_TABLE in tables() and "nexthop 10.9.0.2" in chain("output")
+        ks.link_event("Deleted 2: lan0    inet 10.9.0.1/24 x")
+        sh("nft", "delete", "table", "netdev", ksd.NETDEV_TABLE)
+        again = ks.reassert()
+        check("Paranoid, cut, then only its egress table deleted: noticed, closed at once",
+              had and again and ks.present() and "nexthop" not in chain("output"), f"{had} {again} {tables()}")
+        check("...once: what it loaded is not taken for another deletion", not ks.reassert())
+        ks.sync()
+        check("...and the look after it loads the egress table again",
+              ksd.NETDEV_TABLE in tables() and ks.present(), tables())
+        cfg["hardening"] = "strict"
+        sh("ip", "link", "del", "eg0")
+        ks.sync()
 
         # another machine at the gateway's address, and no event at all
         check("the gateway's own MAC: nothing moved", Net.gate_moved() == "", Net.gate_moved())
@@ -1413,6 +1433,12 @@ def t_gatecut():
         net_gone()
         ks.load_policy()
         ks.follow_policy()
+        ks.disarm()
+        ksd.nft_drop_tables()
+        cfg, ks = fresh(armed=True)
+        first = ks.reassert()
+        check("a start, armed, with no table yet: closed at once, and only once",
+              first and ks.present() and not ks.reassert(), tables())
         ks.disarm()
     finally:
         if mon:

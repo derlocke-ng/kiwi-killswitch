@@ -5139,8 +5139,9 @@ class KillSwitch:
             # read under the lock: a gateway cut since is not loaded again
             # (it left no text, and the fallback blocks until the next look)
             text = self._loaded
-            if not self.on() or nft_present(
-                    netdev=bool(text) and f"table netdev {NETDEV_TABLE} {{" in text):
+            # both tables, as present() asks: a gateway cut leaves no text,
+            # and Paranoid's egress table is still wanted after it
+            if not self.on() or self.present():
                 return False
             log("our ruleset was deleted — loading it again")
             ok = bool(text) and nft_apply(text)
