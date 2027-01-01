@@ -5882,10 +5882,10 @@ class KillSwitch:
         elif ev.stale_conn:
             state = "blocking"
             detail = (f"blocking — NetworkManager still shows '{ev.stale_conn}' "
-                      "as connected, but its tunnel interface is down")
+                      "as connected, but its tunnel interface is down") + self._look_note(ev)
         elif not ev.complete:
             state = "blocking"
-            detail = (f"blocking — waiting for {pol.vpn}" if pol is not None
+            detail = (f"blocking — waiting for {pol.vpn}" + self._look_note(ev) if pol is not None
                       else "blocking (no permitted path — is the VPN up?)")
         elif not ev.exit_is_tunnel:
             state = "trusted-node"
@@ -5910,7 +5910,7 @@ class KillSwitch:
             state = "blocking"
             if pol is not None:
                 detail = (f"blocking — {ev.exit_iface} does not carry everything "
-                          "yet, so everything else is blocked")
+                          "yet, so everything else is blocked") + self._look_note(ev)
             else:
                 who = p["vpn"] or ev.exit_iface
                 detail = (f"blocking — {who} carries only its own networks (it is "

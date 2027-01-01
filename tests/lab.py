@@ -5758,6 +5758,23 @@ def t_moved():
               seen["away"][0] and seen["away"][1] == ["a"], str(seen))
         check("...behind a trusted gateway, where the agent takes them down: nothing looked for",
               not seen["behind the gateway"][0] and seen["behind the gateway"][1] == [], str(seen))
+        sh("ip", "link", "set", "kiwi-a", "down")
+        ks.sync()
+        if F._since is not None:
+            F._since -= F.GRACE_SEC
+        ks.sync()
+        st = turn()
+        check("its tunnel down, NetworkManager still shows it: the person reads that it is looked for",
+              st["state"] == "blocking" and "still shows" in st["detail"]
+              and st["detail"].endswith("— looking for the new address of a"), str(st["detail"]))
+        active, FAKE["active"] = FAKE["active"], []
+        ks.sync()
+        st = turn()
+        check("...the connection down: the person waits, and reads the same",
+              st["state"] == "blocking" and "waiting for" in st["detail"]
+              and st["detail"].endswith("— looking for the new address of a"), str(st["detail"]))
+        FAKE["active"] = active
+        sh("ip", "link", "set", "kiwi-a", "up")
         ks.sync()
         REAL.discard("wg")
         FAKE["wg"]["kiwi-a"] = [("KA=", "0", "25")]
