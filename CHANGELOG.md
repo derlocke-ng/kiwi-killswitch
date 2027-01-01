@@ -45,7 +45,8 @@ Fixes from an outside review of 0.8.1. The update keeps your settings.
   before.
 - A version 2 network in network mode sends names to a master with a WireGuard
   session when the preferred one has none. A master whose connection is down
-  is looked for by its name, as one without a session is.
+  is looked for by its name, as one without a session is. Behind a trusted
+  gateway it is not: there the network's agent may take it down.
 - A node on a routed part of the home LAN is recognised.
 - A management subnet wider than the LAN keeps its route out of the VPN, so
   SSH from a network behind the LAN's router keeps working. In node mode the

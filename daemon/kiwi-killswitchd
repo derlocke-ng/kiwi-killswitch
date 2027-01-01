@@ -5538,8 +5538,12 @@ class KillSwitch:
 
     def _look_for_masters(self, ev):
         """No master answers, and the file knows names: see MasterFinder. Not
-        at home: there the masters are sent nothing, and say nothing."""
-        if ev.via_node or not any(m.get("server") for m in self.policy.masters):
+        at home: there the masters are sent nothing, and say nothing. Nor
+        behind a trusted gateway: there the agent may take the masters'
+        connections down (docs/network-masters.md), and MasterFinder counts a
+        connection that is down as lost."""
+        if (ev.via_node or ev.gw_node
+                or not any(m.get("server") for m in self.policy.masters)):
             self.finder.reset()
             return
         states = {s["name"]: s["state"] for s in json.loads(self._v2_states or "[]")}

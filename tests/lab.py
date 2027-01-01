@@ -27,6 +27,7 @@ import subprocess
 import sys
 import threading
 import time
+import types
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DAEMON = os.path.join(HERE, "..", "daemon", "kiwi-killswitchd")
@@ -5567,6 +5568,25 @@ def t_moved():
         check("the master's connection is down, not only silent: it is looked for all the same",
               F.looking == ["a"], str(F.looking))
         F.reset()
+        # behind a trusted gateway the agent may take the masters' connections
+        # down (docs/network-masters.md): down there is no master that moved
+        keep = ks._v2_states
+        ks._v2_states = json.dumps([{"name": m["name"], "state": "down"} for m in ks.policy.masters])
+        seen = {}
+        for where, gw in (("away", None), ("behind the gateway", {"name": "home gateway"})):
+            F.reset()
+            ev = types.SimpleNamespace(via_node="", gw_node=gw, looking=False, moved_ways=[])
+            ks._look_for_masters(ev)
+            if F._since is not None:
+                F._since -= F.GRACE_SEC
+            ks._look_for_masters(ev)
+            seen[where] = (ev.looking, list(F.looking))
+        ks._v2_states = keep
+        F.reset()
+        check("masters down away from home: looked for (the case below is not empty)",
+              seen["away"][0] and seen["away"][1] == ["a"], str(seen))
+        check("...behind a trusted gateway, where the agent takes them down: nothing looked for",
+              not seen["behind the gateway"][0] and seen["behind the gateway"][1] == [], str(seen))
         ks.sync()
         REAL.discard("wg")
         FAKE["wg"]["kiwi-a"] = [("KA=", "0", "25")]
