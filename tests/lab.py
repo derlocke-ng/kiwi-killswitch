@@ -1039,6 +1039,20 @@ def t_netv2dns():
         check("network mode, the preferred master has no session and the other one has: every name to that one",
               names("kiwi-a") == [] and names("kiwi-b") == ["~.", "~internal", "~home"]
               and ks.status["network_exit"] == "b", f"{ks.status} {RESOLVED}")
+        FAKE["show"][("IP4.DNS,IP6.DNS", "kiwi-b")] = ""
+        net_file(d=dict(POLICY2, masters=[A, dict(B, dns=[])], gateways=gws))
+        ks.load_policy()
+        ks.sync()
+        check("...not to one with no resolver, in the file or on its connection: the preferred one stays",
+              ks.status["network_exit"] == "a" and ks.status["dns_path"] != "blocked", f"{ks.status} {RESOLVED}")
+        FAKE["show"][("IP4.DNS,IP6.DNS", "kiwi-b")] = "IP4.DNS[1]:10.98.0.1"
+        FAKE["calls"].clear()
+        ks.sync()
+        check("...one with a resolver on its connection only, and no gateway: that one, asked in its tunnel",
+              ks.status["network_exit"] == "b" and ks.status["dns_path"] == "network"
+              and resolvectl("dns", "kiwi-b", "10.98.0.1"), f"{ks.status} {FAKE['calls']}")
+        net_file(d=dict(POLICY2, masters=[A, B], gateways=gws))
+        ks.load_policy()
         FAKE["wg"]["kiwi-b"] = [("KB=", "0", "25")]
         ks.sync()
         check("...neither has one: the preferred master, as before", ks.status["network_exit"] == "a"
@@ -1060,7 +1074,21 @@ def t_netv2dns():
               ks.status["state"] == "trusted-node" and names("kiwi-a") == []
               and names("kiwi-b") == [] and names("lan0") == ["~.", "~internal", "~home"],
               f"{ks.status} {RESOLVED}")
-        del FAKE["wg"]["kiwi-a"]
+        # b has a session but nothing a gateway could ask for it: a's resolvers
+        # through the gateway go on working, so a stays
+        FAKE["wg"]["kiwi-b"] = [("KB=", str(int(time.time())), "25")]
+        for conn in ("", "IP4.DNS[1]:10.98.0.1"):
+            FAKE["show"][("IP4.DNS,IP6.DNS", "kiwi-b")] = conn
+            net_file(d=dict(POLICY2, masters=[A, dict(B, dns=[])], gateways=gws, verified={
+                "gateway": "home gateway", "device": "lan0", "activation": ACTIVE7,
+                "nm_invocation": NM_RUN}))
+            ks.load_policy()
+            ks.sync()
+            check("...b has a session, but no resolver in the file" + (" (only on its connection, which "
+                  "the gateway does not ask)" if conn else "") + ": a's resolvers through the gateway",
+                  ks.status["state"] == "trusted-node" and ks.status["dns_path"] == "network"
+                  and names("lan0") == ["~.", "~internal", "~home"], f"{ks.status} {RESOLVED}")
+        del FAKE["wg"]["kiwi-a"], FAKE["wg"]["kiwi-b"]
 
         net_gone()
         ks.load_policy()

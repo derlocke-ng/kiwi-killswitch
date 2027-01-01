@@ -5384,14 +5384,27 @@ class KillSwitch:
                or next((f for f in up if f[0]["name"] == pol.prefer), None)
                or (up[0] if up else next(f for f in found if f[0]["name"] == pol.prefer)))
         said = {s["name"]: s["state"] for s in json.loads(self._v2_states or "[]")}
+        gws, holes, why = self._v2_gateways(pol)
+
+        def answers(m):
+            # Resolvers that will be asked for this master: the file's, and
+            # its connection's only where no gateway is trusted (through one,
+            # full mode's exit is no tunnel, and _pick_dns_network asks only
+            # the file's).
+            if any(is_literal_ip(r) for r in m["dns"]):
+                return True
+            return not gws and any(is_literal_ip(r) for r in Net.conn_dns(m["vpn"]))
+
         if act[1] != live and said.get(act[0]["name"]) == "no session":
             # a tunnel without a session carries nothing: its resolvers got
             # every name and answered none, while another master had one. Only
             # a session with a peer counts (an interface without peers says
-            # nothing), and the one the traffic follows stays.
+            # nothing), and the one the traffic follows stays. Only to one with
+            # resolvers: without, every lookup is blocked, where the first
+            # one's may have worked through a gateway.
             act = next((f for f in up if said.get(f[0]["name"]) == "session"
-                        and run(["wg", "show", f[1], "peers"]).stdout.strip()), act)
-        gws, holes, why = self._v2_gateways(pol)
+                        and run(["wg", "show", f[1], "peers"]).stdout.strip()
+                        and answers(f[0])), act)
         view = NetworkPolicy(**dict(pol.__dict__, vpn=act[0]["vpn"], dns=act[0]["dns"],
                                     domains=act[0]["domains"], gateways=gws))
         return view, {"active": act, "others": [f for f in found if f is not act],

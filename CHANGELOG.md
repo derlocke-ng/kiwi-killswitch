@@ -45,7 +45,8 @@ Fixes from an outside review of 0.8.1. The update keeps your settings.
   status says so. It could never be matched. The rest of the file is used as
   before.
 - A version 2 network in network mode sends names to a master with a WireGuard
-  session when the preferred one has none. A master whose connection is down
+  session when the preferred one has none, if that master has resolvers that
+  can be asked. A master whose connection is down
   is looked for by its name, as one without a session is. Behind a trusted
   gateway it is not: there the network's agent may take it down.
 - A node on a routed part of the home LAN is recognised.
