@@ -10,7 +10,8 @@ Fixes from an outside review of 0.8.1. The update keeps your settings.
 - **The settings and the rulesets are for root alone.** `config.json`, its
   copy and the rulesets in `/run` could be read by every user of the
   computer, and they name the network's gateways, servers and address ranges.
-  They are mode `0600` now; the update changes the old files too. See
+  They are mode `0600` now; the update changes the old files too, once more
+  after the daemon restarts, since the old daemon saves until it stops. See
   [Install](docs/install.md).
 - **A refused first network file holds the computer as it says.** While a
   network's file is refused and no good one came before, the settings the
@@ -21,7 +22,8 @@ Fixes from an outside review of 0.8.1. The update keeps your settings.
   keeps working while it holds, also with a VPN up beside it. See
   [Network](docs/network.md).
 - **After root's panic, an administrator turns the network's protection back
-  on** with the switch on the app's status card.
+  on** with the switch on the app's status card, where the network's file has
+  a mode to turn on.
 - **Leaving a trusted gateway's LAN closes the way in at once**, as it already
   closed the way out. The devices at home that a network allows through its
   node close at that moment too; before, they stayed open for a second or
@@ -45,7 +47,10 @@ Fixes from an outside review of 0.8.1. The update keeps your settings.
 - A computer held by a refused first file looks like a locked one in the
   settings app and in Quick Settings: nothing there can be changed, and the
   status card names the way out (`kiwi-killswitch panic` as root). A file that
-  says `"locked": false` changes nothing there.
+  says `"locked": false` changes nothing there. The hardening page says Strict
+  applies while it holds.
+- In node mode the settings app no longer says that management networks do
+  nothing.
 - A gateway with an IPv6 address in the network's file is left out, and the
   status says so. It could never be matched. The rest of the file is used as
   before.
@@ -57,7 +62,11 @@ Fixes from an outside review of 0.8.1. The update keeps your settings.
 - A node on a routed part of the home LAN is recognised.
 - A management subnet wider than the LAN keeps its route out of the VPN, so
   SSH from a network behind the LAN's router keeps working. In node mode the
-  management routes are kept in step too.
+  management routes are kept in step too. Where the routing table already
+  sends the range, or part of it, into a tunnel at metric 90 or higher, that
+  route is left alone.
+- In full mode, the status while it waits for the network's connection says
+  when a master is being looked for by its name.
 - The boot block takes the answers of DHCP.
 - OpenVPN servers separated by spaces are all used.
 - Links of containers that are gone no longer pile up in the configuration.
