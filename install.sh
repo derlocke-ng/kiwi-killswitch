@@ -134,6 +134,17 @@ sys_preflight() {
     return 0
 }
 
+# The settings and the rulesets name the network's gateways and servers:
+# root's only. Versions before 0.8.2 left them readable by everyone. A file the
+# daemon renames between the test and chmod is gone, which is no failure.
+private_files() {
+    local f
+    for f in /etc/kiwi-killswitch/config.json{,.bak,.tmp,.bak.tmp} \
+             /run/kiwi-killswitch.nft /run/kiwi-killswitch-boot.nft; do
+        if [[ -f "$f" && ! -L "$f" ]]; then chmod 600 "$f" 2>/dev/null || true; fi
+    done
+}
+
 sys_install() {
     sys_preflight
     say "installing kiwi-killswitchd (root daemon) + D-Bus service"
@@ -160,12 +171,7 @@ sys_install() {
     install -dm755 /etc/kiwi-killswitch
     [[ -f /etc/kiwi-killswitch/config.json ]] || \
         (umask 077 && printf '{}\n' > /etc/kiwi-killswitch/config.json)
-    # The settings and the rulesets name the network's gateways and servers:
-    # root's only. Versions before 0.8.2 left them readable by everyone.
-    for f in /etc/kiwi-killswitch/config.json{,.bak,.tmp,.bak.tmp} \
-             /run/kiwi-killswitch.nft /run/kiwi-killswitch-boot.nft; do
-        if [[ -f "$f" && ! -L "$f" ]]; then chmod 600 "$f"; fi
-    done
+    private_files
 
     # The system bus must reload to honour the new policy (passwordless wheel).
     # ReloadConfig is the canonical trigger and works for dbus-daemon AND
@@ -193,6 +199,8 @@ sys_install() {
     if (( ! ready )); then
         warn "the daemon is not answering on $BUS_NAME — check: journalctl -u kiwi-killswitchd"
     fi
+    # again: the old daemon saved until it stopped, and it saved 0644
+    private_files
 
     if [[ -e $FOR_ALL ]]; then
         say "installing the settings app and the GNOME extension for everybody -> /usr/local"

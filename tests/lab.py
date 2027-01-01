@@ -2720,6 +2720,39 @@ def t_forall():
     check("uninstall takes everybody's copy too, and keeps the managers' file", rc == 0 and not any(there(everybody))
           and os.path.exists(flag) and "Kept " + flag in out, out[-400:])
 
+    # an update from before 0.8.2 while the old daemon still saves: a file it
+    # renames under the sweep, and its last save (0644) at the restart
+    inst("system", "install")
+    conf = "/etc/kiwi-killswitch/config.json"
+    stubs = {c: open(os.path.join(stub, c)).read() for c in ("chmod", "systemctl") if os.path.exists(os.path.join(stub, c))}
+
+    def stand_in(c, text):
+        with open(os.path.join(stub, c), "w") as fh:
+            fh.write(text)
+        os.chmod(os.path.join(stub, c), 0o755)
+    stand_in("systemctl", f'#!/bin/sh\necho "systemctl $*" >> "{SCR}/stub-calls"\n'
+                          f'[ "$1" = restart ] && {shutil.which("chmod")} 644 {conf}\nexit 0\n')
+    rc, out = inst("system", "update")
+    mode = oct(os.stat(conf).st_mode & 0o777)
+    check("an update while the old daemon saves: its last save at the restart (0644) is root's alone too",
+          rc == 0 and mode == "0o600" and "systemctl restart kiwi-killswitchd.service"
+          in open(f"{SCR}/stub-calls").read(), f"{rc} {mode} {out[-300:]}")
+    with open(conf + ".tmp", "w") as fh:
+        fh.write("{}\n")
+    stand_in("chmod", '#!/bin/sh\ncase "$2" in *.tmp) echo "chmod: cannot access $2" >&2; exit 1;; esac\n'
+                      f'exec {shutil.which("chmod")} "$@"\n')
+    restarts = open(f"{SCR}/stub-calls").read().count("systemctl restart kiwi-killswitchd.service")
+    rc, out = inst("system", "update")
+    check("...a file it renames between the test and chmod stops nothing: the update goes on to the restart",
+          rc == 0 and open(f"{SCR}/stub-calls").read().count("systemctl restart kiwi-killswitchd.service")
+          == restarts + 1, f"{rc} {out[-300:]}")
+    os.remove(conf + ".tmp")
+    for c in ("chmod", "systemctl"):
+        if c in stubs:
+            stand_in(c, stubs[c])
+        else:
+            os.remove(os.path.join(stub, c))
+
     # `kiwi-killswitch panic` as root, the daemon silent, no sudo, doas, run0
     # or pkexec: it runs the daemon's --panic itself (a stand-in here)
     os.makedirs("/usr/local/sbin", exist_ok=True)
