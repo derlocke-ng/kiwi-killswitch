@@ -21,6 +21,7 @@ import json
 import os
 import re
 import select
+import shutil
 import socket
 import struct
 import subprocess
@@ -2718,6 +2719,23 @@ def t_forall():
     rc, out = inst("system", "uninstall", "--purge")
     check("uninstall takes everybody's copy too, and keeps the managers' file", rc == 0 and not any(there(everybody))
           and os.path.exists(flag) and "Kept " + flag in out, out[-400:])
+
+    # `kiwi-killswitch panic` as root, the daemon silent, no sudo, doas, run0
+    # or pkexec: it runs the daemon's --panic itself (a stand-in here)
+    os.makedirs("/usr/local/sbin", exist_ok=True)
+    with open("/usr/local/sbin/kiwi-killswitchd", "w") as fh:
+        fh.write(f'#!/bin/sh\necho "$*" > "{SCR}/panic-args"\n')
+    os.chmod("/usr/local/sbin/kiwi-killswitchd", 0o755)
+    bare = os.path.join(SCR, "bare")
+    os.makedirs(bare, exist_ok=True)
+    os.symlink(shutil.which("python3"), os.path.join(bare, "python3"))
+    r = subprocess.run([shutil.which("bash"), os.path.join(repo, "bin", "kiwi-killswitch"), "panic"],
+                       capture_output=True, text=True,
+                       env={"PATH": bare, "HOME": home, "KIWI_KILLSWITCH_BUS": "--session",
+                            "DBUS_SESSION_BUS_ADDRESS": f"unix:path={SCR}/no-bus"})
+    said = open(f"{SCR}/panic-args").read().strip() if os.path.exists(f"{SCR}/panic-args") else ""
+    check("panic as root with the daemon silent and no way to root: --panic runs all the same",
+          os.geteuid() == 0 and r.returncode == 0 and said == "--panic", f"{r.returncode} {said!r} {r.stderr[-300:]}")
 
 
 def t_netown():

@@ -25,9 +25,9 @@ kiwi-killswitch panic
 ```
 
 `panic` first asks the daemon to disarm. If the daemon does not answer or
-refuses, the command runs `/usr/local/sbin/kiwi-killswitchd --panic` as root,
-through the first of `sudo`, `doas`, `run0` or `pkexec` it finds. You can also
-run it yourself:
+refuses, the command runs `/usr/local/sbin/kiwi-killswitchd --panic` as root:
+directly when you are root already, else through the first of `sudo`, `doas`,
+`run0` or `pkexec` it finds. You can also run it yourself:
 
 ```bash
 sudo /usr/local/sbin/kiwi-killswitchd --panic
