@@ -292,7 +292,10 @@ SPLIT = {  # your own connection with "Only its networks" (design/ARCHITECTURE.m
     "nodes": "not used with “Only its networks”",
 }
 NODE = "not used: with node access the Internet stays open"
-NODE_DNS = "not used: with node access every lookup goes to the trusted node"
+NODE_DNS = (
+    "with node access every lookup goes to the trusted node's resolver; "
+    "these apply when it has none, or while the VPN carries the traffic"
+)
 LOCK_WORDS = {  # refused on a locked computer
     "bypass_subnets": "Set by your network; yours is kept, but not used here",
     "allow_lan": "Set by your network; yours is kept, but not used here",
@@ -325,7 +328,8 @@ def unused(key: str, st: dict, cfg: dict) -> str:
         if st.get("network_mode") == "network" and key in OPEN:
             return OPEN[key]
     if kind == "own" and str(cfg.get("mode") or "full") == "node":
-        if key in KILL_KEYS:
+        # management networks are kept off a VPN up beside the node (_sync_mgmt)
+        if key in KILL_KEYS and key != "mgmt_subnets":
             return NODE
         if key in ("dns_mode", "dns_custom"):
             return NODE_DNS
@@ -369,7 +373,10 @@ def root_note(which: str, st: dict, cfg: dict) -> str:
             "and confirming Paranoid do nothing; the rest applies."
         )
     if kind == "own" and str(cfg.get("mode") or "full") == "node":
-        return "With node access the Internet stays open: these do nothing now."
+        return (
+            "With node access the Internet stays open: of these, only the management "
+            "networks apply now."
+        )
     if kind == "own" and in_split(st):
         return (
             "With “Only its networks”, incoming ports, inbound replies, endpoint lookup "

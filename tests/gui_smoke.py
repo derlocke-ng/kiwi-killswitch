@@ -239,6 +239,12 @@ def states(app):
     win = window(FakeDaemon(dict(aside, armed=True, state="protected")), app)
     check("...once it is on, not off again", not win.arm_switch.get_sensitive())
     win.destroy()
+    win = window(FakeDaemon(dict(aside, network_modes="off", network_default="off")), app)
+    check("...not where the file allows off alone: there is nothing to turn back on",
+          not win.arm_switch.get_sensitive()
+          and win.arm_switch.get_tooltip_text() != "Turn the network's protection back on",
+          win.arm_switch.get_tooltip_text())
+    win.destroy()
     # a person without admin rights
     fake = FakeDaemon({k: v for k, v in home.items() if k in _ksd.EVERYONE_READS})
     fake.limited = True
@@ -563,6 +569,10 @@ def notes(app):
     check("node access: the kill switch's settings and the lookup policy say why they do nothing",
           "node access" in (group_note(win, win.every_group) or "")
           and "trusted node" in (group_note(win, group_of(win, "dns_mode")) or ""))
+    note = group_note(win, group_of(win, "mgmt_subnets")) or ""
+    check("...but management networks apply: their group names the others, not them",
+          "Inbound Ports" in note and "Management Networks" not in note
+          and "management networks apply" in (group_note(win, win.every_group) or ""), note)
     win.destroy()
 
     for name, st in (("your own VPN", {"state": "protected", "exit_iface": "wg0"}),
