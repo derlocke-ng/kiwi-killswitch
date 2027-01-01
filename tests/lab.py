@@ -1378,6 +1378,26 @@ def t_gatecut():
         check("cut, then our table deleted: loaded again, without the gateway it had cut",
               ks.reassert() and ksd.nft_present() and "nexthop" not in chain("output"), chain("output"))
         ks.sync()
+        # the two at once: the card's connection ends while the deleted table
+        # is loaded again, after the rules to load were read
+        sh("nft", "delete", "table", "inet", ksd.TABLE)
+        present = ksd.nft_present
+        cutter = threading.Thread(target=ks.link_event, args=("Deleted 2: lan0    inet 10.9.0.1/24 x",))
+
+        def racing(**kw):
+            cutter.start()
+            cutter.join(0.5)                    # (it waits for the gate lock, where there is one)
+            return present(**kw)
+        ksd.nft_present = racing
+        try:
+            again = ks.reassert()
+        finally:
+            ksd.nft_present = present
+        cutter.join(5)
+        check("...at the same time: loaded again, and the gateway it cut stays cut",
+              again and not cutter.is_alive() and ksd.nft_present() and "nexthop" not in chain("output"),
+              chain("output"))
+        ks.sync()
         # Paranoid: the same when only its egress table goes. The egress hook
         # leaves out the trusted node's own card, so a second one carries it.
         sh("ip", "link", "add", "eg0", "type", "dummy")
@@ -4207,6 +4227,12 @@ def t_mgmt(phase="1"):
             check(f"a route of {what} through a tunnel at metric {route[-1]}: no pin, it stays, "
                   "also after the disarm", kept and f"{route[0]} dev tun9" in sh("ip", "route"), sh("ip", "route"))
             sh("ip", "route", "del", *route)
+        cfg, ks = fresh(mgmt_subnets="10.9.0.0/16")
+        ks._sync_mgmt(cfg.settings())
+        check("...a range that starts with the LAN itself: its first address is on the LAN, its last in the VPN",
+              dev("10.9.200.1") == "lan0" and dev("10.9.0.2") == "lan0" and dev("10.77.0.9") == "tun9"
+              and "10.9.0.0/24 via" not in sh("ip", "route"), sh("ip", "route"))
+        ks._del_mgmt_routes()
 
         # node mode: the pins follow the setting, and names go to the node's
         # resolver when it has one, else where the DNS settings send them (0.8.1)
@@ -5121,9 +5147,9 @@ def t_refused():
             if up:
                 sh("ip", "route", "replace", "default", "dev", "kiwi-a", "table", "52301")
 
-        def fresh_with(d=None, raw=None):
+        def fresh_with(d=None, raw=None, **kw):
             ksd.nft_drop_tables()       # another computer's life
-            cfg, ks = fresh()
+            cfg, ks = fresh(**kw)
             net_file(d=d, raw=raw)
             return cfg, ks
 
@@ -5172,7 +5198,7 @@ def t_refused():
         # what may change while it holds
         V = ksd.GLib.Variant
         tunnel(False)
-        cfg, ks = fresh_with(bad["full"])
+        cfg, ks = fresh_with(bad["full"], hardening="paranoid")
         st = look(ks)
         svc = ksd.Service.__new__(ksd.Service)
         svc.cfg, svc.ks, svc.conn, svc._fp, svc._last_sync = cfg, ks, None, "", time.monotonic()
@@ -5195,7 +5221,8 @@ def t_refused():
         ks._deadman_expired()
         check("...and a deadman that runs out does not open it", ks.present() and ks.held
               and ks.status["network_refused"] == "closed", str(ks.status))
-        check("...and it says the hardening it has", st["hardening"] == "strict", str(st))
+        check("...and it says the hardening it has: Strict, with Paranoid set", st["hardening"] == "strict"
+              and cfg["hardening"] == "paranoid" and not ksd.nft_present(netdev=True), str(st))
         check("...and that it is held, so the front-ends show it as locked", st["network_held"] is True
               and ks.status["network_held"] is True, str(st))
         tunnel(True)
@@ -6440,8 +6467,10 @@ def serve(fast=False):
     svc = ksd.Service()
     svc.start()
     if os.environ.get("LAB_NO_NM"):
-        with open(os.path.join(SCR, "started"), "w") as fh:
+        # whole or not at all: the test reads it as soon as it is there
+        with open(os.path.join(SCR, "started.tmp"), "w") as fh:
             json.dump({a: getattr(svc, a, None) is not None for a in ("monitor", "links", "tables")}, fh)
+        os.replace(os.path.join(SCR, "started.tmp"), os.path.join(SCR, "started"))
     GLib.MainLoop().run()
 
 
