@@ -710,8 +710,14 @@ class Window(Pages, Adw.ApplicationWindow):
         try:
             locked = view.is_locked(st)
             # on a locked computer the network decides on and off as well;
-            # after root's --panic an admin may turn its protection back on
-            back = locked and bool(st.get("network_aside")) and not st.get("armed")
+            # after root's --panic an admin may turn its protection back on,
+            # where the file has a mode to turn on (the daemon refuses "off" only)
+            back = (
+                locked
+                and bool(st.get("network_aside"))
+                and not st.get("armed")
+                and any(m != "off" for m in view.net_modes(st))
+            )
             self.arm_switch.set_sensitive(not locked or back)
             self.arm_switch.set_tooltip_text(
                 "Turn the network's protection back on" if back
