@@ -63,8 +63,8 @@ Fixes from an outside review of 0.8.1. The update keeps your settings.
 - A management subnet wider than the LAN keeps its route out of the VPN, so
   SSH from a network behind the LAN's router keeps working. In node mode the
   management routes are kept in step too. Where the routing table already
-  sends the range, or part of it, into a tunnel at metric 90 or higher, that
-  route is left alone.
+  sends that same range into a tunnel at metric 90 or higher, that route is
+  left alone.
 - In full mode, the status while it waits for the network's connection says
   when a master is being looked for by its name.
 - The boot block takes the answers of DHCP.

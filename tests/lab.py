@@ -4216,17 +4216,37 @@ def t_mgmt(phase="1"):
               and "10.9.0.0/24 via" not in sh("ip", "route"), sh("ip", "route"))
         ks._del_mgmt_routes()
         # the admin comes in through a tunnel of the range's own: no pin over it
-        for route, what in ((["10.0.0.0/8", "dev", "tun9", "metric", "90"], "the same range"),
-                            (["10.50.0.0/16", "dev", "tun9", "metric", "100"], "a part of it")):
+        for metric in ("90", "100"):
+            route = ["10.0.0.0/8", "dev", "tun9", "metric", metric]
             sh("ip", "route", "add", *route)
             cfg, ks = fresh(mgmt_subnets="10.0.0.0/8")
             ks._sync_mgmt(cfg.settings())
-            kept = (f"{route[0]} dev tun9" in sh("ip", "route") and "10.0.0.0/8 via" not in sh("ip", "route")
-                    and not any(r.get("gw") for r in ks.mgmt_routes))
+            kept = (f"10.0.0.0/8 dev tun9" in sh("ip", "route") and "10.0.0.0/8 via" not in sh("ip", "route")
+                    and not any(r.get("gw") for r in ks.mgmt_routes) and dev("10.50.1.1") == "tun9")
             ks._del_mgmt_routes()
-            check(f"a route of {what} through a tunnel at metric {route[-1]}: no pin, it stays, "
-                  "also after the disarm", kept and f"{route[0]} dev tun9" in sh("ip", "route"), sh("ip", "route"))
+            check(f"a route of the same range through a tunnel at metric {metric}: no pin, it stays, "
+                  "also after the disarm", kept and "10.0.0.0/8 dev tun9" in sh("ip", "route"), sh("ip", "route"))
             sh("ip", "route", "del", *route)
+        cfg, ks = fresh(mgmt_subnets="10.0.0.0/8")
+        ks._sync_mgmt(cfg.settings())
+        pinned = "10.0.0.0/8 via" in sh("ip", "route")
+        sh("ip", "route", "add", "10.0.0.0/8", "dev", "tun9", "metric", "100")
+        ks._sync_mgmt(cfg.settings())
+        check("...one that comes after the pin: the pin goes, the route stays",
+              pinned and "10.0.0.0/8 via" not in sh("ip", "route") and "10.0.0.0/8 dev tun9" in sh("ip", "route")
+              and not any(r.get("gw") for r in ks.mgmt_routes), sh("ip", "route"))
+        sh("ip", "route", "del", "10.0.0.0/8", "dev", "tun9", "metric", "100")
+        ks._sync_mgmt(cfg.settings())
+        check("...and it is pinned again once the route is gone", "10.0.0.0/8 via" in sh("ip", "route"), sh("ip", "route"))
+        ks._del_mgmt_routes()
+        sh("ip", "route", "add", "10.50.0.0/16", "dev", "tun9", "metric", "100")
+        cfg, ks = fresh(mgmt_subnets="10.0.0.0/8")
+        ks._sync_mgmt(cfg.settings())
+        check("a route through a tunnel for a part of it: the range is pinned, the part still goes into the tunnel",
+              "10.0.0.0/8 via" in sh("ip", "route") and dev("10.50.1.1") == "tun9" and dev("10.60.1.1") == "lan0",
+              sh("ip", "route"))
+        ks._del_mgmt_routes()
+        sh("ip", "route", "del", "10.50.0.0/16", "dev", "tun9", "metric", "100")
         cfg, ks = fresh(mgmt_subnets="10.9.0.0/16")
         ks._sync_mgmt(cfg.settings())
         check("...a range that starts with the LAN itself: its first address is on the LAN, its last in the VPN",
