@@ -321,6 +321,9 @@ def states(app):
     check("held: the window's title says it is held, not which connection was ticked before",
           win.header.kit_title.get_subtitle() == "Blocking everything · held by your network",
           win.header.kit_title.get_subtitle())
+    check("held: the hardening page says Strict applies, whatever is chosen",
+          "Strict applies until" in (group_note(win, group_of(win, "hardening")) or ""),
+          group_note(win, group_of(win, "hardening")))
     check("held: the banner still says why the file was refused",
           win.banner.get_revealed() and why in win.banner.get_title(), win.banner.get_title())
     win.destroy()

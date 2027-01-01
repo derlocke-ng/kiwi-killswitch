@@ -317,7 +317,7 @@ def unused(key: str, st: dict, cfg: dict) -> str:
     net = net_of(st)
     kind, _vpn = pick(st, cfg)
     if is_held(st) and key == "hardening":
-        return "Standard waits for a good file from your network; Strict and Paranoid apply"
+        return "Strict applies until your network sends a good file, whichever level is chosen"
     if is_locked(st) and key == "hardening":
         return "your network does not allow Standard; Strict and Paranoid apply"
     if is_locked(st) and key == "mgmt_subnets":
