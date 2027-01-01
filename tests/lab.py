@@ -102,6 +102,8 @@ def guarded(cmd, **kw):
             out = "\n".join(FAKE["all"])
         else:
             out = FAKE["show"].get((fields, cmd[-1]), "")
+    elif cmd[0] == "wg" and cmd[3:4] == ["peers"] and cmd[2] in FAKE["wg"]:
+        out = "\n".join(peer[0] for peer in FAKE["wg"][cmd[2]])
     elif cmd[0] == "wg" and cmd[3:4] in (["latest-handshakes"], ["persistent-keepalive"]) \
             and cmd[2] in FAKE["wg"]:
         # FAKE["wg"][iface] = [(public key, latest handshake, keepalive), ...]
@@ -184,7 +186,7 @@ def our_rules():
 def chain(name):
     """A chain's rules, with those of the gateway's own chains it jumps to."""
     out = sh("nft", "list", "chain", "inet", ksd.TABLE, name)
-    for sub in ("via_gate_dns", "via_gate"):
+    for sub in ("via_gate_dns", "via_gate", "via_gate_in", "via_home"):
         if f"jump {sub} " in out:
             out += "\n" + sh("nft", "list", "chain", "inet", ksd.TABLE, sub)
     return out
@@ -564,6 +566,22 @@ def t_netfull():
         check("a connection still down is asked for again by itself once the wait is over "
               "(no event has to come along)", soon == ups and len(nm("up")) == ups + 1,
               f"{ups} {soon} {len(nm('up'))}")
+
+        # the saved configuration cannot be read; the network's file can
+        tunnel_up(default=True)
+        ks.sync()
+        want = ks.status["state"]
+        for suffix in ("", ".bak"):
+            with open(ksd.CONFIG_JSON + suffix, "w") as fh:
+                fh.write("")
+        c2 = ksd.Config()
+        ks2 = ksd.KillSwitch(c2, None)
+        ks2.load_policy()
+        ks2.follow_policy()
+        check("the saved configuration cannot be read, the network's file is in force: the status says what is so",
+              c2.unreadable and want == "protected" and ks2.status["state"] == want
+              and "could not be read" not in ks2.status["detail"], f"{want} {ks2.status}")
+        tunnel_down()
 
         tunnel_up(default=True)
         FAKE["calls"].clear()
@@ -1012,6 +1030,18 @@ def t_netv2dns():
         check("network mode: the same, one link for every name",
               ks.status["state"] == "dns-only" and names("kiwi-a") == []
               and names("kiwi-b") == ["~.", "~internal", "~home"], str(RESOLVED))
+        v2_route("")
+        FAKE["wg"]["kiwi-a"] = [("KA=", "0", "25")]
+        FAKE["wg"]["kiwi-b"] = [("KB=", str(int(time.time())), "25")]
+        ks.sync()
+        check("network mode, the preferred master has no session and the other one has: every name to that one",
+              names("kiwi-a") == [] and names("kiwi-b") == ["~.", "~internal", "~home"]
+              and ks.status["network_exit"] == "b", f"{ks.status} {RESOLVED}")
+        FAKE["wg"]["kiwi-b"] = [("KB=", "0", "25")]
+        ks.sync()
+        check("...neither has one: the preferred master, as before", ks.status["network_exit"] == "a"
+              and names("kiwi-b") == [], f"{ks.status} {RESOLVED}")
+        del FAKE["wg"]["kiwi-a"], FAKE["wg"]["kiwi-b"]
         ks.request_mode("full")
 
         v2_route("")
@@ -1259,6 +1289,32 @@ def t_gatecut():
             check("...recognised: traffic again", probe(peer, out) == {"internet", "lan"}, str(ks.status))
         n = sum("nothing through the gateway" in x for x in LOG)
         check("...and the journal says so, once each time", n == 2, str(n))
+
+        # from the gateway's LAN in: as from any exit while it is trusted. One
+        # way, as a packet that needs no answer: a TCP test cannot see this
+        # rule, its answer stops at the way out
+        lsn = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        lsn.bind(("0.0.0.0", 2222))
+        lsn.settimeout(0.3)
+
+        def came_in():
+            while True:                         # nothing left over from before
+                try:
+                    lsn.recv(99)
+                except OSError:
+                    break
+            peer.run("python3", "-c", "import socket,time\ns=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\n"
+                     "for i in range(5):\n s.sendto(b'in',('10.9.0.1',2222)); time.sleep(0.1)")
+            try:
+                return lsn.recv(99) == b"in"
+            except OSError:
+                return False
+        check("from the gateway's LAN in: open while it is trusted, as from any exit", came_in(), chain("input"))
+        ks.link_event("Deleted 2: lan0    inet 10.9.0.1/24 x")
+        check("...closed the moment its card's connection ends, like the way out", not came_in(), chain("input"))
+        ks.sync()
+        check("...open again once it is recognised", came_in(), chain("input"))
+        lsn.close()
         text = chain("output")
         sh("ip", "link", "add", "ev9", "type", "dummy")
         sh("ip", "link", "set", "ev9", "up")
@@ -1285,6 +1341,11 @@ def t_gatecut():
         ks.sync()
         Net.default_routes = staticmethod(look)
         check("...or between the look and the load", "nexthop" not in chain("output"), chain("output"))
+        ks.sync()
+        ks.link_event("Deleted 2: lan0    inet 10.9.0.1/24 x")
+        sh("nft", "delete", "table", "inet", ksd.TABLE)
+        check("cut, then our table deleted: loaded again, without the gateway it had cut",
+              ks.reassert() and ksd.nft_present() and "nexthop" not in chain("output"), chain("output"))
         ks.sync()
 
         # another machine at the gateway's address, and no event at all
@@ -1930,6 +1991,11 @@ def t_netbad():
           and chain("output") == before)
     text = open(ksd.RUNTIME_RULESET).read()
     check("...nothing from it reaches a ruleset", "10.9.0.2;" not in text and "evil" not in text)
+    net_file(gateways=[dict(POLICY["gateways"][0], ip="fd00:9::2")])
+    ks.load_policy()
+    ks.follow_policy()
+    check("a gateway by its IPv6 address (it can never be checked): the file is refused, and says why",
+          "'fd00:9::2' is IPv6" in ks.policy_error and chain("output") == before, ks.policy_error)
 
     net_file(modes=["off"], default="off", dns=["not an address"])
     ks.load_policy()
@@ -3577,6 +3643,42 @@ def t_failclosed():
     check("no config at all is a fresh install: disarmed",
           ksd.Config()["armed"] is False and not ksd.Config().unreadable)
 
+    # who may read them: the gateways, resolvers and ranges are in there
+    cfg, ks = fresh(armed=True)
+    os.chmod(ksd.CONFIG_JSON, 0o644)                 # as versions before 0.8.2 left it
+    cfg["vpn"] = "second-save"
+    cfg.save()
+    ksd.restore_only()
+    check("the boot's block lets the answers of DHCP in, or a renewal can fail before the daemon runs",
+          'udp sport 67 udp dport 68 accept' in chain("input"), chain("input"))
+    ks.arm()
+    modes = {os.path.basename(f): oct(os.stat(f).st_mode & 0o777) for f in
+             (ksd.CONFIG_JSON, ksd.CONFIG_JSON + ".bak", ksd.RUNTIME_RULESET, ksd.BOOT_RULESET)}
+    check("the configuration, its copy and both rulesets are for root alone to read",
+          set(modes.values()) == {"0o600"}, str(modes))
+    ks.disarm()
+
+    # a configuration from before a runtime key existed (lan_since: 0.7.0)
+    for what, rt in (("without lan_since", {"dns_links": [], "mgmt_routes": []}),
+                     ("with a value of the wrong kind", {"lan_since": None, "network_conn": [], "auto_down": 5}),
+                     ("with no runtime at all", None)):
+        with open(ksd.CONFIG_JSON, "w") as fh:
+            json.dump({"armed": False, **({"runtime": rt} if rt is not None else {})}, fh)
+        r = ksd.Config()["runtime"]
+        check(f"a configuration {what}: every runtime key, of its kind",
+              all(type(r.get(k)) is type(v) for k, v in ksd.DEFAULTS["runtime"].items()), str(r))
+
+    # started disarmed over a ruleset of ours
+    ksd.nft_drop_tables()
+    cfg, ks = fresh(armed=True)
+    ksd.restore_only()
+    had = "kiwi_ks" in tables()
+    cfg["armed"] = False
+    cfg.save()
+    ksd.KillSwitch(ksd.Config(), None).cleanup_orphans()
+    check("started disarmed over a ruleset of ours: it goes, or it blocks under a status that says off",
+          had and "kiwi_ks" not in tables() and ksd.NETDEV_TABLE not in tables(), tables())
+
     ksd.nft_drop_tables()
     cfg, ks = fresh(armed=True)
     orig_hb = ksd.Firewall.hard_block
@@ -3871,6 +3973,34 @@ def t_mgmt(phase="1"):
         ks._del_mgmt_routes()
         check("the pin is deleted exactly — the connected route survives",
               "172.31.0.0/16" not in sh("ip", "route") and "10.9.0.0/24 dev lan0" in sh("ip", "route"))
+        cfg, ks = fresh(mgmt_subnets="10.0.0.0/8")
+        ks._sync_mgmt(cfg.settings())
+        check("an admin range around the LAN is pinned too: the networks behind its router stay out of the VPN",
+              dev("10.50.1.1") == "lan0" and dev("10.9.0.2") == "lan0" and dev("10.77.0.9") == "tun9"
+              and "10.9.0.0/24 via" not in sh("ip", "route"), sh("ip", "route"))
+        ks._del_mgmt_routes()
+
+        # node mode: the pins follow the setting, and names go to the node's resolver or nowhere
+        mac = peer.run("ip", "-o", "link", "show", "peer0").split("link/ether ")[1].split()[0]
+        for ndns, path, said in (("10.9.0.2", "system", "lookups forced to 10.9.0.2"), ("", "blocked", "has no resolver")):
+            FAKE["calls"].clear()
+            cfg, ks = fresh(mgmt_subnets="172.31.0.0/16", mode="node", dns_mode="custom", dns_custom="9.9.9.9",
+                            nodes=[{"name": "m1", "ip": "10.9.0.2", "mac": mac, "dns": ndns}], trusted_node="m1")
+            ks.arm()
+            st = ks.status
+            check(f"node mode, a node {'with' if ndns else 'without'} a resolver, dns_mode custom: "
+                  f"names {'to it' if ndns else 'nowhere'}, and said so",
+                  st["state"] == "dns-only" and st["node"] == "m1" and st["dns_path"] == path and said in st["detail"]
+                  and (resolvectl("dns", "lan0", ndns) if ndns else not resolvectl("dns", "lan0", "9.9.9.9")),
+                  f"{st} {[c for c in FAKE['calls'] if c[0] == 'resolvectl']}")
+            if ndns:
+                ks.disarm()
+        check("...the admin's pins are made in node mode too", dev("172.31.5.5") == "lan0", sh("ip", "route"))
+        cfg["mgmt_subnets"] = ""
+        ks.sync()
+        check("...and one no longer wanted goes", "172.31.0.0/16" not in sh("ip", "route") and not our_rules(),
+              sh("ip", "route"))
+        ks.disarm()
     finally:
         peer.close()
 
@@ -4605,6 +4735,21 @@ def t_pcathome():
         got = probe(peer, both, port=9100)
         check("an allowed printer is open at home, and one that is allowed anywhere; nothing else",
               got == {"printer", "nas"}, f"{got} {ks._v2_home} {cfg['runtime']['lan_since']}")
+        ks.link_event("Deleted 2: lan0    inet 10.9.0.1/24 x")
+        got = probe(peer, both, port=9100)
+        check("...the card's connection ends: the printer closes at once, before anything looks again",
+              got == {"nas"} and ks.present(), f"{got} {chain('output')}")
+        ks.sync()
+        check("...and opens on the next look, on the same LAN", probe(peer, both, port=9100) == {"printer", "nas"},
+              str(ks._v2_home))
+        nodes = ks.policy.nodes
+        ks.policy.nodes = [dict(nodes[0], endpoint="10.50.0.3:51821")]
+        ks._home_card = ""
+        ks.node_now()
+        ks.policy.nodes = nodes
+        check("a node on a routed part of the home LAN: its way is asked with the connection's mark, as its packets go",
+              Net.route_dev("10.50.0.3") == "kiwi-a" and ks._home_card == "lan0", sh("ip", "rule"))
+        ks.sync()
         # the PC is carried to another LAN with the same addresses; the agent has not noticed yet
         activation(2)
         for a in ("10.9.0.1/24",):
@@ -4646,6 +4791,13 @@ def t_pcathome():
         ks.sync()
         rs = sh("nft", "list", "table", "netdev", ksd.NETDEV_TABLE)
         check("Paranoid: the same way out at the card", "meta mark 0x0000cc4d ip daddr 10.9.0.3 udp dport 51821 accept" in rs, rs)
+        sh("nft", "delete", "table", "netdev", ksd.NETDEV_TABLE)
+        st = svc._status()
+        check("Paranoid: the card's table alone is gone: not said to be protected",
+              st["enforcing"] is False and st["state"] == "unprotected" and ks.present() is False, str(st))
+        svc._fp, svc._last_sync, svc._emit_changed = Net.fingerprint(), time.monotonic(), lambda: None
+        svc._reconcile()
+        check("...the next regular check loads it again", ksd.nft_present(netdev=True) and ks.present())
         cfg["hardening"] = "strict"
 
         FAKE["show"][("wireguard.peers,wireguard.fwmark", "kiwi-a")] = f"wireguard.peers:{saved}\nwireguard.fwmark:0x0"
@@ -4768,6 +4920,55 @@ def t_refused():
         check("...by the marks NetworkManager's connections have, no address, and none for one without a mark",
               rules.count("meta mark") == 2 and "0x0000cc4d meta l4proto udp accept" in rules and "0x0000cc4e" in rules
               and "daddr 10.9.0.2" not in rules, rules)
+
+        # what may change while it holds
+        V = ksd.GLib.Variant
+        tunnel(False)
+        cfg, ks = fresh_with(bad["full"])
+        st = look(ks)
+        svc = ksd.Service.__new__(ksd.Service)
+        svc.cfg, svc.ks, svc.conn, svc._fp, svc._last_sync = cfg, ks, None, "", time.monotonic()
+        svc._emit_changed = lambda: None
+        why = raised(svc._dispatch, "SetPending", V("(ss)", ("allow_lan", "1")))
+        check("held for a file that says locked: what the network decides cannot be staged, and the way back is named",
+              "refused" in why and "kiwi-killswitch panic" in why and not cfg["pending"], why)
+        cfg["pending"]["vpn"] = "plain"         # staged before the file came
+        svc._dispatch("Apply", None)
+        check("...nor applied when it was staged before", not cfg["vpn"] and not cfg["pending"]
+              and ks.status["network_refused"] == "closed", f'{cfg["vpn"]} {cfg["pending"]}')
+        whys = [raised(svc._dispatch, m, V(t, (a,))) for m, t, a in (
+            ("WriteSplit", "(a{ss})", {"vpn": "plain", "split": "1"}),
+            ("WriteNode", "(a{ss})", {"name": "n", "ip": "10.9.0.2", "mac": "02:00:00:00:00:09", "dns": ""}),
+            ("DeleteNode", "(s)", "n"))]
+        check("...nor an own VPN's choice, nor a trusted node", all("refused" in w for w in whys)
+              and not cfg["split"] and not cfg["nodes"], str(whys))
+        why = raised(svc._dispatch, "SetAutoConnect", V("(b)", (True,)))
+        check("...nor Auto-connect", "refused" in why and not ksd.truthy(cfg["auto_connect"]), why)
+        ks._deadman_expired()
+        check("...and a deadman that runs out does not open it", ks.present() and ks.held
+              and ks.status["network_refused"] == "closed", str(ks.status))
+        check("...and it says the hardening it has", st["hardening"] == "strict", str(st))
+        tunnel(True)
+        cfg["mgmt_subnets"] = "172.31.0.0/16"
+        ks.sync()
+        check("...the admin's answers go to the LAN, not into the VPN that is up beside it",
+              Net.route_dev("172.31.5.5") == "lan0" and Net.route_dev("203.0.113.77") == "kiwi-a",
+              sh("ip", "route") + sh("ip", "rule"))
+        ks._del_mgmt_routes()
+        tunnel(False)
+        cfg, ks = fresh_with(dict(bad["full"], locked=False))
+        look(ks)
+        svc.cfg, svc.ks = cfg, ks
+        why = raised(svc._dispatch, "SetPending", V("(ss)", ("allow_lan", "1")))
+        svc._dispatch("Apply", None)
+        st = ks.status
+        check("a refused file that says it is not locked refuses no setting",
+              not why and ksd.truthy(cfg["allow_lan"]), why)
+        check("...and applying one while held leaves the hold in force, and said",
+              st["state"] == "blocking" and st["network_refused"] == "closed" and ks.present(), str(st))
+        why = raised(svc._dispatch, "WriteSplit", V("(a{ss})", ({"vpn": "plain", "split": "1"},)))
+        check("...so does an own VPN's choice", not why and ks.status["state"] == "blocking" and ks.present(),
+              f"{why} {ks.status}")
 
         # its good file arrives through the VPN
         svc = ksd.Service.__new__(ksd.Service)
@@ -5006,10 +5207,13 @@ def _replies_drill(mark):
         except OSError:
             return False
 
-    for strict in (False, True):
-        name = "strict_input on" if strict else "strict_input off"
+    for strict, up in ((False, True), (True, True), (True, False)):
+        # (the tunnel down is when its server answers the handshake, and when
+        # strict_input used to turn itself off)
+        name = ("strict_input on" if strict else "strict_input off") + ("" if up else ", no tunnel up")
         ksd.nft_drop_tables()
-        ev = mkev(exit="wg9", eps=[("203.0.113.9", "udp", "51820")], resolver="203.0.113.9", dns_link="lan0")
+        ev = mkev(exit="wg9" if up else "", eps=[("203.0.113.9", "udp", "51820")], resolver="203.0.113.9",
+                  dns_link="lan0")
         ev.node_ways = [(mark, [("203.0.113.9", "51821")])]
         # a flow opened while an earlier setting let it out (to the server's address, on another port); the
         # ruleset below replaces that one in one transaction, as a changed setting does
@@ -5029,8 +5233,9 @@ def _replies_drill(mark):
         check(f"{name}: the VPN server's answer comes in on the card",
               udp("203.0.113.9", 51820), sh("nft", "list", "chain", "inet", ksd.TABLE, "input")[-600:])
         check(f"{name}: a node's WireGuard answer comes in", udp("203.0.113.9", 51821, mark))
-        check(f"{name}: the resolver outside the tunnel answers", udp("203.0.113.9", 53))
-        check(f"{name}: a host on a bypass subnet answers", tcp("10.9.0.2", 8080))
+        if up:
+            check(f"{name}: the resolver outside the tunnel answers", udp("203.0.113.9", 53))
+            check(f"{name}: a host on a bypass subnet answers", tcp("10.9.0.2", 8080))
         check(f"{name}: without the node's mark nothing goes there", not udp("203.0.113.9", 51821))
         try:
             late = early.recv(99) == b"again"
@@ -5264,6 +5469,16 @@ def t_moved():
         ks.sync()
         turn()
         check("...a network again: asked at once", len(asked()) == n + 1, str(asked()))
+        F.reset()
+        row = [("a", "home.example.org", "down", [OLD])]
+        F.look(row, [])
+        if F._since is not None:                # (not started at all: the fault)
+            F._since -= F.GRACE_SEC
+        F.look(row, [])
+        check("the master's connection is down, not only silent: it is looked for all the same",
+              F.looking == ["a"], str(F.looking))
+        F.reset()
+        ks.sync()
         REAL.discard("wg")
         FAKE["wg"]["kiwi-a"] = [("KA=", "0", "25")]
         FAKE["wg"]["kiwi-b"] = [("KB=", str(int(time.time())), "25")]
@@ -5329,6 +5544,10 @@ def t_endpoints():
                                          "proxy-type = http, remote = far.example:443")
     check("OpenVPN through a proxy: the proxy is the endpoint",
           Net.static_endpoints("ov3") == [("10.1.1.1", "tcp", "3128")])
+    FAKE["show"][("vpn.data", "ov4")] = "vpn.data:port = 1194, remote = 203.0.113.52:443 203.0.113.108 198.51.100.9:53:tcp"
+    check("OpenVPN: servers apart by spaces, as NetworkManager also takes them",
+          Net.static_endpoints("ov4") == [("203.0.113.52", "udp", "443"), ("203.0.113.108", "udp", "1194"),
+                                          ("198.51.100.9", "tcp", "53")], str(Net.static_endpoints("ov4")))
     FAKE["show"] = {}
 
 
@@ -5391,6 +5610,16 @@ def t_fwd():
         check("...and still cannot reach anything else", not ping("203.0.113.9"))
         lan_to_guest = "1 received" in lan.run("ping", "-c1", "-W2", "10.88.0.2")
         check("...and the LAN cannot open a connection INTO the guest", not lan_to_guest)
+
+        def asks(port):
+            """What a resolver on the allowed LAN hears from the guest."""
+            rx = lan.popen("python3", "-c", RECV, "3", str(port))
+            time.sleep(0.5)
+            guest.run("python3", "-c", "import socket,time\ns=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\n"
+                      f"for i in range(6):\n s.sendto(b'asked',('10.9.0.2',{port})); time.sleep(0.3)")
+            return rx.communicate(timeout=10)[0].split()
+        check("...but its lookups do not go to a resolver there, like this computer's own",
+              asks(53) == [] and asks(5353) == ["asked"], chain("forward"))
 
         # The guest asks this computer for an address. It has none yet, so the
         # question comes from 0.0.0.0 and both ways are broadcasts.
@@ -5678,6 +5907,7 @@ def t_churn():
     cfg["armed"] = True
 
     # the resolver path: flush once per change
+    sh("ip", "link", "add", "wg9", "type", "dummy")
     FAKE["calls"].clear()
     ev = mkev(exit="wg9", resolver="10.8.0.1", dns_link="wg9")
     ks.dns.apply(ev, cfg.settings())
@@ -5696,6 +5926,13 @@ def t_churn():
     check("...only once nothing is steered any more", RESOLVED.get("wg9") == ["~.", "~corp"],
           str(RESOLVED))
     del FAKE["show"][live]
+    ks.dns.apply(ev, cfg.settings())
+    sh("ip", "link", "del", "wg9")
+    ks.dns.apply(mkev(exit="nic0", resolver="192.168.60.1", dns_link="nic0"), cfg.settings())
+    check("a link that is gone (a tunnel that ended, a container's) is not kept for ever",
+          "wg9" not in ks.dns.touched
+          and "wg9" not in ksd.Config()["runtime"]["dns_links"], str(ks.dns.touched))
+    ks.dns.clear()
 
     # the resolver TTL
     cfg, ks = fresh()
@@ -5870,6 +6107,22 @@ def t_dbus():
         call("Disarm")
     finally:
         child.kill()
+        child.wait()
+
+    # NetworkManager's monitor cannot start: the kernel's watchers still do
+    started = os.path.join(SCR, "started")
+    child = subprocess.Popen([sys.executable, "-B", __file__, "_serve"], env=dict(os.environ, LAB_NO_NM="1"))
+    try:
+        for _ in range(50):
+            if os.path.exists(started):
+                break
+            time.sleep(0.2)
+        got = json.load(open(started)) if os.path.exists(started) else {}
+        check("NetworkManager's watcher cannot start: the links and the ruleset are still watched",
+              got == {"monitor": False, "links": True, "tables": True}, str(got))
+    finally:
+        child.kill()
+        child.wait()
 
 
 def serve(fast=False):
@@ -5882,8 +6135,16 @@ def serve(fast=False):
         # a file change has to reach the daemon even where inotify does not
         # work (a user namespace may have none to spare): tick every second
         ksd.RECONCILE_SEC = 1
+    if os.environ.get("LAB_NO_NM"):
+        class NoNM:
+            def __init__(self, *_a):
+                raise RuntimeError("NetworkManager is not on this bus")
+        ksd.NMMonitor = NoNM
     svc = ksd.Service()
     svc.start()
+    if os.environ.get("LAB_NO_NM"):
+        with open(os.path.join(SCR, "started"), "w") as fh:
+            json.dump({a: getattr(svc, a, None) is not None for a in ("monitor", "links", "tables")}, fh)
     GLib.MainLoop().run()
 
 
@@ -5946,6 +6207,20 @@ def t_install():
     rc, out = inst("uninstall", "--purge")
     check("purge: the icon and the choice both go",
           now() == "missing" and not os.path.exists(os.path.dirname(choice)), out[-300:])
+    env.pop("USER", None)
+    env.pop("LOGNAME", None)
+    rc, out = inst("install")
+    check("install where USER is not set (a service, su without a login): it still runs to the end",
+          rc == 0 and "unbound" not in out and now() == "stock", out[-300:])
+    mine = os.path.join(os.path.dirname(choice), "icons", "mine.svg")
+    os.makedirs(os.path.dirname(mine))
+    with open(mine, "w") as fh:
+        fh.write(stock)
+    with open(choice, "w") as fh:
+        json.dump({"kit.icon_file": "mine.svg"}, fh)
+    rc, out = inst("uninstall", "--purge")
+    check("purge: the choice goes, the person's own pictures stay, and it says so",
+          rc == 0 and os.path.exists(mine) and not os.path.exists(choice) and "Kept your own icons" in out, out[-300:])
 
 
 GROUPS = {"validate": t_validate, "limits": t_limits, "rulesets": t_rulesets, "failclosed": t_failclosed,

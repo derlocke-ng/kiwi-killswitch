@@ -178,7 +178,8 @@ host, and the kill switch drops them. Add the guests' subnet to
 | a Podman network as root | `podman network inspect <name>` shows it |
 
 `bypass_subnets` and `allow_lan` do not help here: they only allow traffic
-*out*. A person's own containers (Podman without root) need nothing. On a
+*out*. A guest's lookups go through the tunnel, or to the resolver the host
+itself uses, never to another resolver on those subnets. A person's own containers (Podman without root) need nothing. On a
 computer that a Kiwi network locks, `mgmt_subnets` only lets administrators
 in, so guests there get no address and no names from the host.
 

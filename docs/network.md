@@ -19,8 +19,10 @@ writes the file.
 ## The file
 
 The policy is `/etc/kiwi-killswitch/network.json`. It must be a regular file
-owned by root that only root can write (mode `0644`), and it is replaced whole
-by a rename, never edited in place. The kill switch only reads it.
+owned by root that only root can write, and it is replaced whole by a rename,
+never edited in place. Mode `0600` is best, so that only root can read it too;
+`0644` is taken as well. The kill switch only reads it and never changes its
+mode.
 
 ```json
 {
@@ -46,7 +48,7 @@ by a rename, never edited in place. The kill switch only reads it.
 | `modes` | The network's modes it offers this computer, at least one: `full`, `network`, `off`. (`own` is never in the file: it is the person's.) |
 | `default` | The mode the computer starts in. It must be one of `modes`. |
 | `locked` | `true` makes this a managed computer: the network's file decides the mode, and the person can neither change it nor use their own VPN. A version 2 file can leave them the choice between `full` and `network` ([Leaving the choice to the person](#leaving-the-choice-to-the-person)). |
-| `gateways` | Machines that already tunnel for the network. On their LAN they stand in for the VPN. Each has a `name`, an `ip` and one or more `macs`. |
+| `gateways` | Machines that already tunnel for the network. On their LAN they stand in for the VPN. Each has a `name`, an IPv4 address `ip` and one or more `macs`. An IPv6 address refuses the file: a gateway's MAC address cannot be checked over IPv6. |
 | `dns` | The network's resolvers. |
 | `mesh` | The network's VPN subnets, the addresses that are reached through the network. |
 | `domains` | The network's DNS domains, for example `home` for names like `nas.home`. |
@@ -240,6 +242,9 @@ you can always reach it on those ports.
 Root still has a way out: `kiwi-killswitchd --panic` (or `kiwi-killswitch
 panic`) removes all protection and sets the network's current policy aside
 until the network sends a different one. The file itself is not touched.
+An administrator turns the network's protection back on with
+`kiwi-killswitch arm`, or with the switch on the app's status card, which can
+be used for this and nothing else.
 
 ## A file that cannot be used
 
@@ -260,6 +265,9 @@ closes the computer, from the start of the boot on. Only this gets out:
   connections. So the VPN comes up, and the network can send a good file
   through it. It is used at once, without a restart.
 - DHCP, and what IPv6 needs to find its neighbours and routers.
+- Your management networks (`mgmt_subnets`) and the inbound ports in
+  `allow_in_ports`, as under the block at boot, so an administrator can still
+  log in over SSH.
 
 No address in the refused file is used for this. The file's `default` decides
 only one thing: when it can be read and says `off`, the kill switch stays off.
@@ -267,6 +275,12 @@ On a computer whose file says `"locked": false`, you can turn the kill switch
 off as usual. Otherwise only root can, with `kiwi-killswitch panic`, until the
 network sends another file. If you already protect a connection of your own,
 its rules stay in force instead.
+
+Until then, on a computer whose file does not say `"locked": false`, the
+settings a locked computer's network decides are refused too, and the message
+names the way out: your own VPN, the mode, DNS, trusted nodes, the split
+tunnel, `bypass_subnets`, `allow_lan`, the auto-disarm, and `hardening`
+`standard`. A file that says `"locked": false` refuses no setting.
 
 `kiwi-killswitch status` ends with exit code 3 while the network's file is
 refused. `network_refused` says what that means at the moment: `closed` when
@@ -298,6 +312,18 @@ IPv6 mesh subnets get no route. The journal says so.
 
 - `network` mode steers only this computer. Containers and virtual machines
   that route through it are not forced to the network's resolvers.
+- A Wi-Fi with a sign-in page, in a hotel or on a train, cannot be used
+  directly on a computer the network locks, and the kill switch makes no
+  exception for it. In `full` nothing but the VPN gets out. In `network` mode
+  the web is open, but no name can be looked up while the VPN is down, so the
+  sign-in page does not load either. The way around it is a phone: the phone
+  joins the Wi-Fi and signs in on its page, then shares that connection with
+  the computer by USB tethering. The computer needs no sign-in page then, and
+  its VPN comes up through the phone. An Android phone can share its Wi-Fi
+  over USB; an iPhone shares only its mobile data, which works too. This has
+  not been tried with the kill switch yet. The last resort is an
+  administrator's `kiwi-killswitch panic`; after signing in,
+  `kiwi-killswitch arm` turns the network's protection back on.
 - The modes are tested on real hardware with `tests/hw-network.sh` (see
   [Verify that it is leak-proof](verify.md#20-a-kiwi-networks-modes)), but
   `full` mode carrying the Internet through the tunnel has not been seen there

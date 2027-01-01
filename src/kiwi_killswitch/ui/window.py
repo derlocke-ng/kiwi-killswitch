@@ -707,10 +707,13 @@ class Window(Pages, Adw.ApplicationWindow):
         self._loading = True
         try:
             locked = view.is_locked(st)
-            # on a locked computer the network decides on and off as well
-            self.arm_switch.set_sensitive(not locked)
+            # on a locked computer the network decides on and off as well;
+            # after root's --panic an admin may turn its protection back on
+            back = locked and bool(st.get("network_aside")) and not st.get("armed")
+            self.arm_switch.set_sensitive(not locked or back)
             self.arm_switch.set_tooltip_text(
-                view.LOCKED.rstrip(".") if locked else "Kill switch on or off"
+                "Turn the network's protection back on" if back
+                else view.LOCKED.rstrip(".") if locked else "Kill switch on or off"
             )
             self.arm_switch.set_active(bool(st.get("armed")))
             self._set_hero(*view.hero(st))

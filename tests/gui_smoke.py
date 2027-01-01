@@ -227,6 +227,18 @@ def states(app):
     win.only_net.set_active(True)
     check("...and asks for that mode", ("set_mode", ("network",)) in win.d.calls, str(win.d.calls))
     win.destroy()
+    aside = dict(NET_CASES[0][1], network_locked=True, network_aside=True, armed=False, state="off")
+    win = window(FakeDaemon(aside), app)
+    check("locked, after root's panic: the switch on the card turns the network's protection back on",
+          win.arm_switch.get_sensitive() and not win.arm_switch.get_active()
+          and win.arm_switch.get_tooltip_text() == "Turn the network's protection back on",
+          win.arm_switch.get_tooltip_text())
+    check("...and nothing else changes", all(not c.get_sensitive() for _i, _r, c in win._entry_rows if c)
+          and not win._settings["dns_mode"].row.get_sensitive())
+    win.destroy()
+    win = window(FakeDaemon(dict(aside, armed=True, state="protected")), app)
+    check("...once it is on, not off again", not win.arm_switch.get_sensitive())
+    win.destroy()
     # a person without admin rights
     fake = FakeDaemon({k: v for k, v in home.items() if k in _ksd.EVERYONE_READS})
     fake.limited = True

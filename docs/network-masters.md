@@ -57,7 +57,7 @@ computer, a file that cannot be used, and a file that goes away
 | `auto_connect` | Optional. `true` or `false`: whether Auto-connect is on when the person picked nothing ([Auto-connect](#auto-connect)). Write it only if the agent follows the person's pick. Versions before 0.6.0 ignore it. |
 | `nodes` | Optional. The network's machines that may be the other end of a master's connection on their own LAN: up to 256, each with its `name`, its WireGuard public `key` and its `endpoint` (`address:port`, a private address) ([At home through a node](#at-home-through-a-node)). Versions before 0.7.0 ignore it. |
 | `lan_allow` | Optional. Devices the computer may reach beside the VPN in `full`, such as a printer: up to 64, each with a `name` and its `address` (a private address or network, not one of the network's own). An entry counts only at home, that is while one of the `nodes` is the other end of the VPN; with `"anywhere": true` it counts everywhere. Versions before 0.7.0 ignore it. |
-| `prefer` | The master whose resolvers get every name while no master is the default route: on a gateway's LAN, and in `network` mode. Optional; the first master when it is left out. |
+| `prefer` | The master whose resolvers get every name while no master is the default route: on a gateway's LAN, and in `network` mode. Optional; the first master when it is left out. While its connection has no WireGuard session, a master whose connection has one gets the names instead. |
 | `gateways` | Optional; without it as with an empty list (versions before 0.7.0 need it). As in version 1, plus an optional `check`: up to 4 `address:port` (TCP) where the agent checks that this LAN is the network's own. |
 | `verified` | Optional. The agent's record that it checked a gateway: the gateway's `name`, the network card (`device`), that card's NetworkManager activation (`nmcli -g GENERAL.CON-PATH device show <device>`) and NetworkManager's current run (`nm_invocation`: `systemctl show -p InvocationID --value NetworkManager.service`). All four are required. A fifth, `link_losses`, is optional: how often that card had lost its link when the check began ([Recognising home](#recognising-home)). |
 
@@ -271,8 +271,8 @@ WireGuard's packets to it.
 - Give the masters' peers persistent keepalive, so that the status can say
   when the master in use has no WireGuard session.
 - Write the file whole, by renaming a new file over it, owned by root, mode
-  `0644`, and only when something in it changed: every write makes the kill
-  switch look at everything again.
+  `0600` (`0644` is taken too), and only when something in it changed: every
+  write makes the kill switch look at everything again.
 - When adding a master, write the file first and bring the connection up
   after; its handshake needs the kill switch to know the server. When
   removing one, bring the connection down first and write the file after.

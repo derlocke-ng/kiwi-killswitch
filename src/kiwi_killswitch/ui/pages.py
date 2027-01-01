@@ -160,10 +160,11 @@ class Pages:
         else:
             note = view.unused("nodes", self._st, self._cfg)
             note = note[:1].upper() + note[1:]
-        self._nodes_add.set_sensitive(not view.is_locked(self._st))
+        locked = view.is_locked(self._st)
+        self._nodes_add.set_sensitive(not locked)
         self.nodes_note.set_title(GLib.markup_escape_text(note))
         self.nodes_note.set_visible(bool(note))
-        key = repr(self._nodes)
+        key = repr((self._nodes, locked))
         if key == self._nodes_key:
             return
         self._nodes_key = key
@@ -190,6 +191,8 @@ class Pages:
             remove.connect("clicked", lambda _b, nm=name: self._delete_node(nm))
             row.add_suffix(remove)
             row.add_suffix(Gtk.Image(icon_name="go-next-symbolic"))
+            # the daemon refuses changes to them there as well (refuse_nodes)
+            row.set_sensitive(not locked)
             self.nodes_group.add(row)
             self._node_rows.append(row)
 
