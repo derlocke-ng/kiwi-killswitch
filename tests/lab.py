@@ -4195,6 +4195,18 @@ def t_mgmt(phase="1"):
               dev("10.50.1.1") == "lan0" and dev("10.9.0.2") == "lan0" and dev("10.77.0.9") == "tun9"
               and "10.9.0.0/24 via" not in sh("ip", "route"), sh("ip", "route"))
         ks._del_mgmt_routes()
+        # the admin comes in through a tunnel of the range's own: no pin over it
+        for route, what in ((["10.0.0.0/8", "dev", "tun9", "metric", "90"], "the same range"),
+                            (["10.50.0.0/16", "dev", "tun9", "metric", "100"], "a part of it")):
+            sh("ip", "route", "add", *route)
+            cfg, ks = fresh(mgmt_subnets="10.0.0.0/8")
+            ks._sync_mgmt(cfg.settings())
+            kept = (f"{route[0]} dev tun9" in sh("ip", "route") and "10.0.0.0/8 via" not in sh("ip", "route")
+                    and not any(r.get("gw") for r in ks.mgmt_routes))
+            ks._del_mgmt_routes()
+            check(f"a route of {what} through a tunnel at metric {route[-1]}: no pin, it stays, "
+                  "also after the disarm", kept and f"{route[0]} dev tun9" in sh("ip", "route"), sh("ip", "route"))
+            sh("ip", "route", "del", *route)
 
         # node mode: the pins follow the setting, and names go to the node's
         # resolver when it has one, else where the DNS settings send them (0.8.1)

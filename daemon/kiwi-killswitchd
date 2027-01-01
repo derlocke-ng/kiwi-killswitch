@@ -2420,6 +2420,35 @@ class Net:
         return False
 
     @staticmethod
+    def tunnel_route_within(subnet):
+        """A route of main through a tunnel for this subnet or a part of it,
+        at MGMT_METRIC or worse: someone routes it into a tunnel on purpose (an
+        admin who comes in through a VPN). A pin, `ip route replace` at
+        MGMT_METRIC, overwrote such a route for the same range and outranked
+        one at a worse metric, and the answers left on the LAN. A better
+        metric, such as NetworkManager's, and a tunnel's own connected route
+        already win over a pin, so they do not count."""
+        try:
+            net = ipaddress.ip_network(subnet, strict=False)
+        except ValueError:
+            return False
+        fam = ["-6"] if net.version == 6 else ["-4"]
+        for ln in run(["ip"] + fam + ["route", "show", "table", "main"]).stdout.splitlines():
+            f = ln.split()
+            if not f or "dev" not in f or f.index("dev") + 1 >= len(f):
+                continue
+            metric = f[f.index("metric") + 1] if "metric" in f[:-1] else "0"
+            try:
+                part = ipaddress.ip_network(f[0], strict=False)
+            except ValueError:
+                continue                    # default, or a route type first
+            if (part.version == net.version and part.subnet_of(net)
+                    and metric.isdigit() and int(metric) >= MGMT_METRIC
+                    and Net.is_tunnel(f[f.index("dev") + 1])):
+                return True
+        return False
+
+    @staticmethod
     def gate_moved():
         """The MAC the kernel now sends the trusted gateway's packets to, when
         it is none of the gateway's own; else "". A LAN swapped behind a switch
@@ -4941,7 +4970,8 @@ class KillSwitch:
                      "metric", str(MGMT_METRIC)])
                 rec["gw"], rec["dev"] = "", ""
             wanted_pin = bool(rec["gw"]) or (not onlink and bool(gw and dev)
-                                             and Net.routed_via_tunnel(sn))
+                                             and Net.routed_via_tunnel(sn)
+                                             and not Net.tunnel_route_within(sn))
             if wanted_pin and not (rec["gw"] and self._pin_present(rec)):
                 if run(["ip", "route", "replace", sn, "via", gw, "dev", dev,
                         "metric", str(MGMT_METRIC)]).returncode == 0:
