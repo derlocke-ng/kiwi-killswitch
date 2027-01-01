@@ -855,6 +855,8 @@ means what it says and the settings app greys out the picker while it is on.
 
 ## Next
 
+- [ ] The points of the outside review of 2026-12-29 that 0.8.2 leaves open.
+      They are kept in a private list until each is fixed and released.
 - [ ] Run `tests/hw-network.sh` against a network whose master forwards the
       test box's traffic, so `full` mode is seen carrying the Internet through
       the tunnel, not only blocking. Look at the toggle and the app in a GNOME

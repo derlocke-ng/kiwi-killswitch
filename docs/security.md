@@ -118,7 +118,9 @@ Bad input cannot take the firewall down:
   one of them fails, that is logged and the ruleset stays.
 - If `/etc/kiwi-killswitch/config.json` exists but cannot be read, the daemon
   uses the last good copy, `config.json.bak`. If there is none, the computer
-  is treated as armed with nothing allowed, until you disarm it.
+  is treated as armed with nothing allowed, until you disarm it. On a computer
+  with a Kiwi network's file, the network's rules still apply, with your own
+  settings at their defaults, and the status says which.
 
 ## After a reboot
 

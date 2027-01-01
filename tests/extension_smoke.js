@@ -290,6 +290,38 @@ async function main() {
     ext.disable();
 }
 
+// A refused first file and nothing good before it: held (network_held). The
+// menu and the toggle say so and name the way out; the switch is not sent to
+// the daemon to be refused. Then a refused file that says it is not locked:
+// everything works as on a computer of one's own.
+async function held() {
+    const ext = new KiwiKillSwitchExtension();
+    ext.enable();
+    const toggle = Stubs.added[0].quickSettingsItems[0];
+    const items = () => toggle._vpns.items;
+    const labels = () => JSON.stringify(items().map(i => i.label));
+    await until(() => toggle.subtitle.endsWith(' · held by your network'));
+    check('held: the toggle is on, keeps its word, and says who holds it',
+        toggle.checked && toggle.subtitle === 'Blocking everything · held by your network', toggle.subtitle);
+    check('...the menu says why and names the way out, nothing to pick',
+        labels() === JSON.stringify(['Held until your network sends a good file',
+            'To let this computer go, as root: kiwi-killswitch panic'])
+        && items().every(i => !i.sensitive), labels());
+    toggle.checked = false;
+    toggle.emit('clicked');
+    await until(() => Stubs.notifications.length > 0 && toggle.checked);
+    check('held: switching it off is not sent, the way out is shown, the toggle is on again',
+        toggle.checked && Stubs.notifications.some(n => n.includes('as root: kiwi-killswitch panic'))
+        && !Stubs.notifications.some(n => n.includes('waits for a good file')),
+        JSON.stringify(Stubs.notifications));
+    GLib.file_set_contents(policyPath, JSON.stringify({version: 3, locked: false}));
+    await until(() => !toggle.subtitle.includes('held') && labels().includes('own-wg'));
+    check('held by a file that says it is not locked: your own list, the switch is yours',
+        !toggle.subtitle.includes('held') && labels().includes('own-wg') && !toggle._held,
+        `${toggle.subtitle} ${labels()}`);
+    ext.disable();
+}
+
 // A top-level await, not a GLib.MainLoop: gjs keeps its own loop turning
 // while the module awaits, and runs the extension's async D-Bus replies on it.
 // A MainLoop.run() inside module evaluation never delivers them.
@@ -298,6 +330,8 @@ try {
         await gone();
     else if (System.programArgs[1] === 'limited')
         await limited();
+    else if (System.programArgs[1] === 'held')
+        await held();
     else
         await main();
     print('END');

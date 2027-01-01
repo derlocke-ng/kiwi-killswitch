@@ -103,8 +103,9 @@ status() {
     else
         printf '%s\n' "$st"
     fi
-    # the daemon answers, but it could not use the network's file
-    ! grep -qE '^network_error = .+' <<<"$st" || exit 3
+    # the daemon answers, but it could not use the network's file (a part
+    # left out of a file in force is in network_error too, and is no refusal)
+    ! grep -qE '^network_refused = .+' <<<"$st" || exit 3
 }
 
 # "Only its networks" for one of your own connections (default: the one you protect)
@@ -246,6 +247,9 @@ case "${1:-status}" in
                   echo "disarmed"
               else
                   echo "the daemon did not turn it off — tearing it down directly (needs root)" >&2
+                  # root already: no way to root needed, and a small system
+                  # may have none (it is the way out every refusal names)
+                  [[ $EUID -eq 0 ]] && exec /usr/local/sbin/kiwi-killswitchd --panic
                   # whichever way to root this system has: sudo (Fedora,
                   # Debian, Ubuntu…), doas (Alpine), run0, or pkexec
                   for r in sudo doas run0 pkexec; do

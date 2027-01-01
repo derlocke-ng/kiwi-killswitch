@@ -134,6 +134,17 @@ sys_preflight() {
     return 0
 }
 
+# The settings and the rulesets name the network's gateways and servers:
+# root's only. Versions before 0.8.2 left them readable by everyone. A file the
+# daemon renames between the test and chmod is gone, which is no failure.
+private_files() {
+    local f
+    for f in /etc/kiwi-killswitch/config.json{,.bak,.tmp,.bak.tmp} \
+             /run/kiwi-killswitch.nft /run/kiwi-killswitch-boot.nft; do
+        if [[ -f "$f" && ! -L "$f" ]]; then chmod 600 "$f" 2>/dev/null || true; fi
+    done
+}
+
 sys_install() {
     sys_preflight
     say "installing kiwi-killswitchd (root daemon) + D-Bus service"
@@ -159,7 +170,8 @@ sys_install() {
         /etc/systemd/system/kiwi-killswitch-boot.service
     install -dm755 /etc/kiwi-killswitch
     [[ -f /etc/kiwi-killswitch/config.json ]] || \
-        printf '{}\n' > /etc/kiwi-killswitch/config.json
+        (umask 077 && printf '{}\n' > /etc/kiwi-killswitch/config.json)
+    private_files
 
     # The system bus must reload to honour the new policy (passwordless wheel).
     # ReloadConfig is the canonical trigger and works for dbus-daemon AND
@@ -187,6 +199,8 @@ sys_install() {
     if (( ! ready )); then
         warn "the daemon is not answering on $BUS_NAME — check: journalctl -u kiwi-killswitchd"
     fi
+    # again: the old daemon saved until it stopped, and it saved 0644
+    private_files
 
     if [[ -e $FOR_ALL ]]; then
         say "installing the settings app and the GNOME extension for everybody -> /usr/local"
@@ -332,8 +346,9 @@ sys.exit(1 if icon.apply(INFO, Store(INFO, {})) else 0)' 2>/dev/null; then
         gnome-extensions enable "$EXT_UUID" 2>/dev/null || true
 
     local grp; grp="$(admin_group)" || grp=wheel
-    id -nG "$USER" | tr ' ' '\n' | grep -qx "$grp" || \
-        warn "$USER is not in the '$grp' group — only administrators can use the kill switch, except for what a Kiwi network that manages this computer allows. To make $USER one: sudo usermod -aG $grp $USER, then log in again"
+    local me; me="$(id -un)"
+    id -nG | tr ' ' '\n' | grep -qx "$grp" || \
+        warn "$me is not in the '$grp' group — only administrators can use the kill switch, except for what a Kiwi network that manages this computer allows. To make $me one: sudo usermod -aG $grp $me, then log in again"
 
     say "installed — log out and back in (or Alt+F2 'r' on X11) to load the extension"
 }
@@ -348,8 +363,14 @@ user_uninstall() {
     gui_files_remove "$APP_LIB" "$APP_BIN" "$data"
     gui_caches "$data"
     if [[ $PURGE == 1 ]]; then
-        rm -rf "${APP_CONFIG:?}"
-        say "extension + settings app removed, its window size and icon choice too (--purge)"
+        # only the app's own files: icons/ holds pictures the person put there
+        rm -f "$APP_CONFIG/settings.json" "$APP_CONFIG/settings.tmp" "$APP_CONFIG/window.json"
+        rmdir "$APP_CONFIG" 2>/dev/null || true
+        if [[ -d $APP_CONFIG/icons ]]; then
+            say "extension + settings app removed, its window size and icon choice too (--purge). Kept your own icons in $APP_CONFIG/icons"
+        else
+            say "extension + settings app removed, its window size and icon choice too (--purge)"
+        fi
     else
         say "extension + settings app removed. Kept $APP_CONFIG (window size, icon choice) — uninstall with --purge to drop it too."
     fi

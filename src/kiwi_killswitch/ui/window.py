@@ -427,7 +427,9 @@ class Window(Pages, Adw.ApplicationWindow):
         self._split_widgets = {}  # own connection: (switch, networks, domains)
         self.only_net = None
         net = view.net_of(st)
-        if view.is_locked(st):
+        if view.is_held(st):
+            self.list_group.set_description(view.HELD + ".")
+        elif view.is_locked(st):
             self.list_group.set_description(
                 view.CHOICE if only and only[0] and only[2] else view.LOCKED
             )
@@ -707,10 +709,20 @@ class Window(Pages, Adw.ApplicationWindow):
         self._loading = True
         try:
             locked = view.is_locked(st)
-            # on a locked computer the network decides on and off as well
-            self.arm_switch.set_sensitive(not locked)
+            # on a locked computer the network decides on and off as well;
+            # after root's --panic an admin may turn its protection back on,
+            # where the file has a mode to turn on (the daemon refuses "off" only)
+            back = (
+                locked
+                and bool(st.get("network_aside"))
+                and not st.get("armed")
+                and any(m != "off" for m in view.net_modes(st))
+            )
+            self.arm_switch.set_sensitive(not locked or back)
             self.arm_switch.set_tooltip_text(
-                view.LOCKED.rstrip(".") if locked else "Kill switch on or off"
+                "Turn the network's protection back on" if back
+                else view.HELD if view.is_held(st)
+                else view.LOCKED.rstrip(".") if locked else "Kill switch on or off"
             )
             self.arm_switch.set_active(bool(st.get("armed")))
             self._set_hero(*view.hero(st))
@@ -731,6 +743,9 @@ class Window(Pages, Adw.ApplicationWindow):
                 "own": vpn or "no VPN",
                 "off": "",
             }[kind]
+            if view.is_held(st):
+                # not the connection ticked before: the hold decides what gets out
+                picked = "held by your network"
             words = self.hero_title.get_label()
             self.header.kit_title.set_subtitle(f"{words} · {picked}" if picked else words)
             self._on_page()  # the network page's title may have changed
@@ -759,6 +774,10 @@ class Window(Pages, Adw.ApplicationWindow):
             self.banner.set_title(
                 f"Another tunnel is running: {conflicts}. It cannot reach its server while armed."
             )
+            self.banner.set_button_label(None)
+        elif net_error and not st.get("network_refused"):
+            # the file is in force, less a part that could never work
+            self.banner.set_title(f"Your network's settings are in use, with one part left out: {net_error}.")
             self.banner.set_button_label(None)
         elif net_error:
             self.banner.set_title(

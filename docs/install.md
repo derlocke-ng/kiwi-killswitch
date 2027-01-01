@@ -96,6 +96,9 @@ The system half:
 
 While it runs, the daemon writes the ruleset it loads to
 `/run/kiwi-killswitch.nft`, and the boot unit to `/run/kiwi-killswitch-boot.nft`.
+Only root can read these files and `config.json` (mode `0600`): they name your
+VPN servers, your networks and the machines you allow. An install or update
+sets that mode on files an older version left readable.
 
 The user half:
 
@@ -156,8 +159,9 @@ install starts where you left off.
 Add `--purge` to remove the settings too. `--purge` never removes
 `/etc/kiwi-killswitch/network.json`: that file belongs to your Kiwi network.
 It keeps `/etc/kiwi-killswitch/gui-for-all` as well.
-For the user half, `--purge` also removes `~/.config/kiwi-killswitch` (the
-app's window size and icon choice).
+For the user half, `--purge` also removes the app's window size and icon
+choice from `~/.config/kiwi-killswitch`. Pictures you put in its `icons`
+folder stay, and so does the folder.
 
 On a computer that its Kiwi network locks, the uninstall goes through
 `--panic`, which sets the network's policy aside. A new install stays off

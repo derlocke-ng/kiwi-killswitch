@@ -42,6 +42,8 @@ You connect and disconnect your own VPN connections in GNOME Settings; the
 kill switch never does. On a computer the network locks, the list shows only
 the network's entry, marked "Set by your network", and nothing can be changed,
 except the switch "Only the network" when the network leaves that to you.
+After root's `--panic` has set the network's file aside, the switch on the
+status card turns the network's protection back on.
 See [On a Kiwi network](network.md) for the modes.
 
 Without admin rights, the app shows the status card and the network's entry on
@@ -106,7 +108,8 @@ toggle:
 | `~/.local/share/icons/hicolor/scalable/apps/eu.kiwinetwork.KiwiKillSwitch.svg` | the icon; an update keeps one you chose in Preferences |
 
 `./install.sh uninstall` removes them and keeps `~/.config/kiwi-killswitch/`;
-`./install.sh uninstall --purge` removes that too.
+`./install.sh uninstall --purge` removes that too, except pictures you put in
+its `icons` folder.
 
 ## Tests
 

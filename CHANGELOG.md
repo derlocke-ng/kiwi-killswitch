@@ -3,6 +3,78 @@
 Releases of kiwi-killswitch. The newest is on top; its heading is the
 version in kiwi.manifest.
 
+## 0.8.2 — 2027-01-01
+
+Fixes from an outside review of 0.8.1. The update keeps your settings.
+
+- **The settings and the rulesets are for root alone.** `config.json`, its
+  copy and the rulesets in `/run` could be read by every user of the
+  computer, and they name the network's gateways, servers and address ranges.
+  They are mode `0600` now; the update changes the old files too, once more
+  after the daemon restarts, since the old daemon saves until it stops. See
+  [Install](docs/install.md).
+- **A refused first network file holds the computer as it says.** While a
+  network's file is refused and no good one came before, the settings the
+  network decides, an own VPN, trusted nodes and Auto-connect cannot be
+  changed, and a deadman timer does not turn protection off. Each refusal
+  names the way out: root runs `kiwi-killswitch panic`. A file that says
+  `"locked": false` refuses no setting. SSH from the management subnets
+  keeps working while it holds, also with a VPN up beside it. See
+  [Network](docs/network.md).
+- **After root's panic, an administrator turns the network's protection back
+  on** with the switch on the app's status card, where the network's file has
+  a mode to turn on.
+- **Leaving a trusted gateway's LAN closes the way in at once**, as it already
+  closed the way out. The devices at home that a network allows through its
+  node close at that moment too; before, they stayed open for a second or
+  more.
+- **An update from before 0.7.0 works on a Kiwi network with devices at
+  home.** A setting of the wrong kind in the saved configuration is repaired
+  instead of stopping the rules.
+- Starting disarmed removes rules a previous run left behind.
+- Turning protection off at the moment a network card's connection ends no
+  longer leaves everything blocked under a status that says off.
+- `kiwi-killswitch panic` run as root, with the daemon silent, runs the
+  daemon's `--panic` itself. Before, on a system without `sudo`, `doas`,
+  `run0` or `pkexec`, it only printed that command.
+- A saved configuration that cannot be read, with a network file in force:
+  the network's rules apply, and the status says that instead of "blocking".
+- Also Restrict Inbound Replies (`strict_input`) holds while no tunnel is up.
+- In node mode, lookups go to the node's resolver when it has one. Before,
+  they could be sent to another resolver, which the node's rules dropped.
+- Virtual machines and containers of this computer cannot ask a resolver on
+  the LAN or a bypass subnet. Their lookups go through the tunnel.
+- A computer held by a refused first file looks like a locked one in the
+  settings app and in Quick Settings: nothing there can be changed, and the
+  status card names the way out (`kiwi-killswitch panic` as root). A file that
+  says `"locked": false` changes nothing there. The hardening page says Strict
+  applies while it holds.
+- In node mode the settings app no longer says that management networks do
+  nothing.
+- A gateway with an IPv6 address in the network's file is left out, and the
+  status says so. It could never be matched. The rest of the file is used as
+  before.
+- A version 2 network in network mode sends names to a master with a WireGuard
+  session when the preferred one has none, if that master has resolvers that
+  can be asked. A master whose connection is down
+  is looked for by its name, as one without a session is. Behind a trusted
+  gateway it is not: there the network's agent may take it down.
+- A node on a routed part of the home LAN is recognised.
+- A management subnet wider than the LAN keeps its route out of the VPN, so
+  SSH from a network behind the LAN's router keeps working. In node mode the
+  management routes are kept in step too. Where the routing table already
+  sends that same range into a tunnel at metric 90 or higher, that route is
+  left alone.
+- In full mode, the status while it waits for the network's connection says
+  when a master is being looked for by its name.
+- The boot block takes the answers of DHCP.
+- OpenVPN servers separated by spaces are all used.
+- Links of containers that are gone no longer pile up in the configuration.
+- Paranoid: a missing egress table is noticed and loaded again.
+- One of the daemon's watchers failing to start no longer stops the others.
+- `install.sh` works where `$USER` is not set, and `--purge` keeps your own
+  icons.
+
 ## 0.8.1 — 2026-12-26
 
 - **Also Restrict Inbound Replies no longer takes the VPN down.** With
