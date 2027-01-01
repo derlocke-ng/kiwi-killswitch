@@ -269,10 +269,17 @@ def states(app):
           [i["name"] for i, _r, _c in rows(win, "vpn")] == ["wg-home"])
     win.destroy()
 
-    win = window(FakeDaemon({"state": "off", "armed": False, "network": "",
+    win = window(FakeDaemon({"state": "off", "armed": False, "network": "", "network_refused": "open",
                              "network_error": "version 2 is not one this kill switch reads (1)"}), app)
     check("a refused network.json is said in the banner",
-          win.banner.get_revealed() and "version 2" in win.banner.get_title(), win.banner.get_title())
+          win.banner.get_revealed() and "could not be used: version 2" in win.banner.get_title(),
+          win.banner.get_title())
+    win.destroy()
+    left = "gateway gw: fd00:9::2 is IPv6, so it is left out; a gateway needs its IPv4 address"
+    win = window(FakeDaemon(dict(NET_CASES[0][1], network_error=left)), app)
+    check("a part the daemon left out of a file in force: said, and not as a refusal",
+          win.banner.get_revealed() and "in use, with one part left out: gateway gw" in win.banner.get_title(),
+          win.banner.get_title())
     win.destroy()
     win = window(FakeDaemon({"state": "blocking", "conflicts": "riseup-ovpn"}), app)
     check("another tunnel is named in the banner",

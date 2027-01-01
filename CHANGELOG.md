@@ -36,8 +36,9 @@ Fixes from an outside review of 0.8.1. The update keeps your settings.
 - Node mode sends names to the node's resolver, or blocks them and says so.
 - Virtual machines and containers of this computer cannot ask a resolver on
   the LAN or a bypass subnet. Their lookups go through the tunnel.
-- A network file with an IPv6 address for a gateway is refused: it could never
-  be matched.
+- A gateway with an IPv6 address in the network's file is left out, and the
+  status says so. It could never be matched. The rest of the file is used as
+  before.
 - A version 2 network in network mode sends names to a master with a WireGuard
   session when the preferred one has none. A master whose connection is down
   is looked for by its name, as one without a session is.

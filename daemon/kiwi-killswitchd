@@ -681,6 +681,9 @@ class NetworkPolicy:
     # computer may reach beside the VPN [{name, address, anywhere}]
     nodes = None
     lan_allow = None
+    # why a part of the file is not used (an IPv6 gateway), for the status;
+    # never stored: the stored copy gives the same reasons when read again
+    left_out = ()
 
     def __init__(self, **fields):
         self.__dict__.update(fields)
@@ -738,7 +741,8 @@ class NetworkPolicy:
         return modes, default, locked
 
     @classmethod
-    def _gateways(cls, d, checks=False):
+    def _gateways(cls, d, checks=False, left=None):
+        """`left` gets the gateways that are checked but not used."""
         gateways = []
         for g in cls._list(dict({"gateways": []}, **d), "gateways", cls.MAX_GATEWAYS):
             if not isinstance(g, dict):
@@ -748,11 +752,6 @@ class NetworkPolicy:
                 raise ValueError(f"gateways: {_show(gname)} is not a usable name")
             if not is_literal_ip(ip):
                 raise ValueError(f"gateways: {_show(ip)} is not an IP address")
-            if is_ipv6(ip):
-                # recognised by ARP and the IPv4 default route, like a node of
-                # one's own (clean_node): it could never match, only be shown
-                raise ValueError(f"gateways: {gname.strip()}: {_show(ip)} is IPv6; a gateway "
-                                 "needs its IPv4 address")
             # A gateway the network vouches for is trusted without the person
             # opting in, so the weak IP-only match a hand-made node may use is
             # not on offer here: at least one MAC, always.
@@ -769,8 +768,21 @@ class NetworkPolicy:
                   "macs": list(dict.fromkeys(clean))}
             if checks and g.get("check"):
                 gw["check"] = cls._checks(g["check"], gw["name"])
+            if is_ipv6(gw["ip"]):
+                # recognised by ARP and the IPv4 default route, like a node of
+                # one's own (clean_node): it could never match, only be shown.
+                # Left out, not refused: 0.8.1 took such a file, and refusing
+                # it now would hold a computer that works (held_by_network)
+                if left is not None:
+                    left.append(gw)
+                continue
             gateways.append(gw)
         return gateways
+
+    @staticmethod
+    def _left_out(left):
+        return tuple(f"gateway {g['name']}: {g['ip']} is IPv6, so it is left out; "
+                     "a gateway needs its IPv4 address" for g in left)
 
     @classmethod
     def _checks(cls, v, gname):
@@ -888,13 +900,14 @@ class NetworkPolicy:
         name = cls._name(d["network"], "network")
         vpn = cls._conn(d["vpn"], "vpn")
         modes, default, locked = cls._modes(d)
-        gateways = cls._gateways(d)
+        left = []
+        gateways = cls._gateways(d, left=left)
         dns = cls._dns(cls._list(d, "dns", cls.MAX_DNS), "dns")
         mesh = cls._mesh(cls._list(d, "mesh", cls.MAX_MESH), "mesh")
         domains = cls._domains(cls._list(d, "domains", cls.MAX_LIST), "domains")
         return cls(version=1, network=name, vpn=vpn, modes=modes,
                    default=default, locked=locked, gateways=gateways,
-                   dns=dns, mesh=mesh, domains=domains)
+                   dns=dns, mesh=mesh, domains=domains, left_out=cls._left_out(left))
 
     @classmethod
     def _from_v2(cls, d):
@@ -918,8 +931,10 @@ class NetworkPolicy:
         auto = d.get("auto_connect")
         if auto is not None and type(auto) is not bool:
             raise ValueError(f"auto_connect: true or false, not {_show(auto)}")
-        gateways = cls._gateways(d, checks=True)
-        if len({g["name"] for g in gateways}) != len(gateways):
+        left = []
+        gateways = cls._gateways(d, checks=True, left=left)
+        named = [g["name"] for g in gateways + left]      # checked as 0.8.1 did
+        if len(set(named)) != len(named):
             raise ValueError("gateways: a name is listed twice")
         masters = []
         for m in cls._list(d, "masters", cls.MAX_MASTERS):
@@ -974,7 +989,7 @@ class NetworkPolicy:
                 raise ValueError(f"verified: {_show(verified)} is not an object")
             vg, vd, va, vn = (verified.get("gateway"), verified.get("device"),
                               verified.get("activation"), verified.get("nm_invocation"))
-            if vg not in [g["name"] for g in gateways]:
+            if vg not in named:
                 raise ValueError(f"verified: gateway {_show(vg)} is not one of the gateways")
             if not isinstance(vd, str) or not valid_iface(vd):
                 raise ValueError(f"verified: device {_show(vd)} is not a usable interface name")
@@ -1008,7 +1023,7 @@ class NetworkPolicy:
                    vpn=pm["vpn"],
                    dns=list(dict.fromkeys(r for m in masters for r in m["dns"])),
                    mesh=list(dict.fromkeys(n for m in masters for n in m["mesh"])),
-                   domains=doms)
+                   domains=doms, left_out=cls._left_out(left))
 
     def to_dict(self):
         keys = NET_FIELDS
@@ -4443,7 +4458,11 @@ class KillSwitch:
              "network_default": "", "network_locked": False, "network_choice": False,
              "network_aside": False,
              "network_auto_connect": "", "network_auto_default": "",
-             "network_error": self.policy_error, "network_refused": self._refused(),
+             # a file in force can still leave a part out: said here too, but
+             # network_refused stays "" (the front-ends and the CLI go by that)
+             "network_error": self.policy_error or "; ".join(
+                 self.policy.left_out if self.policy is not None else ()),
+             "network_refused": self._refused(),
              "network_gateways": "",
              "network_dns": "", "network_mesh": "", "network_domains": "",
              "network_version": 0, "network_masters": "", "network_exit": "",
@@ -4574,6 +4593,8 @@ class KillSwitch:
         pol, err, digest = read_network(self.cfg)
         self.policy, self.policy_error, self.policy_digest = pol, err, digest
         self.held = held_by_network(self.cfg) if pol is None and err else None
+        if pol is not None and pol.left_out:
+            log_once(f"left:{digest}", f"network: {pol.network} — " + "; ".join(pol.left_out))
         cfg = self.cfg
         if sig is None:
             # the pick goes too: a network this computer joins later starts

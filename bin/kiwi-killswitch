@@ -103,8 +103,9 @@ status() {
     else
         printf '%s\n' "$st"
     fi
-    # the daemon answers, but it could not use the network's file
-    ! grep -qE '^network_error = .+' <<<"$st" || exit 3
+    # the daemon answers, but it could not use the network's file (a part
+    # left out of a file in force is in network_error too, and is no refusal)
+    ! grep -qE '^network_refused = .+' <<<"$st" || exit 3
 }
 
 # "Only its networks" for one of your own connections (default: the one you protect)

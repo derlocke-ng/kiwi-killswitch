@@ -763,6 +763,10 @@ class Window(Pages, Adw.ApplicationWindow):
                 f"Another tunnel is running: {conflicts}. It cannot reach its server while armed."
             )
             self.banner.set_button_label(None)
+        elif net_error and not st.get("network_refused"):
+            # the file is in force, less a part that could never work
+            self.banner.set_title(f"Your network's settings are in use, with one part left out: {net_error}.")
+            self.banner.set_button_label(None)
         elif net_error:
             self.banner.set_title(
                 f"Your network's settings could not be used: {net_error}."

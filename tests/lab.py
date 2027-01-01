@@ -16,6 +16,7 @@ import errno
 import importlib.machinery
 import importlib.util
 import itertools
+import hashlib
 import json
 import os
 import re
@@ -1973,6 +1974,64 @@ def t_netoff():
           and NM["kiwi-home"]["connection.autoconnect"] == "yes")
 
 
+def t_gate6():
+    """A gateway by its IPv6 address, which 0.8.1 took and which could never
+    match (gateways are found by ARP and the IPv4 default route): left out,
+    with the rest of the file in force. Refusing the file instead would hold a
+    computer that works, also through the copy 0.8.1 stored (read_network)."""
+    net_world()
+    six = [dict(POLICY["gateways"][0], ip="fd00:9::2")]
+    for locked in (False, True):
+        how = "locked" if locked else "not locked"
+        # a new file
+        LOG.clear()
+        cfg, ks = on_network(gateways=six, locked=locked)
+        st = ks.status
+        check(f"{how}, a new file with an IPv6 gateway: in force, not refused, not held",
+              ks.policy is not None and not ks.policy_error and ks.held is None
+              and st["network_refused"] == "" and st["network"] == "home", st["network_error"])
+        check("...the gateway left out, and the status says so and why",
+              ks.policy.gateways == [] and "fd00:9::2 is IPv6, so it is left out" in st["network_error"],
+              st["network_error"])
+        check("...and the journal, once", sum("left out" in line for line in LOG) == 1, LOG[-4:])
+        check("...the file works as it says: full, armed, locked as it says",
+              cfg["armed"] and st["network_mode"] == "full" and st["network_locked"] is locked
+              and "kiwi_ks" in tables())
+        check("...its stored copy has no gateway either", cfg["network"]["policy"]["gateways"] == [])
+        net_file(raw=b"{ torn")
+        ks.load_policy()
+        ks.follow_policy()
+        check("...a torn file after it: refused, the good one stays, nothing held",
+              ks.policy is not None and ks.held is None and ks.status["network_refused"]
+              and "JSON" in ks.status["network_error"] and cfg["armed"]
+              and ks.status["network_locked"] is locked, ks.status["network_error"])
+
+        # a computer updated from 0.8.1: it took the same file and stored it
+        # whole, the IPv6 gateway in it
+        raw = json.dumps(dict(POLICY, gateways=six, locked=locked)).encode()
+        stored = {"policy": dict(POLICY, gateways=six, locked=locked),
+                  "sha256": hashlib.sha256(raw).hexdigest()}
+        cfg, ks = fresh(network=stored, armed=True)
+        net_file(raw=raw)
+        ks.load_policy()
+        ks.follow_policy()
+        st = ks.status
+        check(f"{how}, updated from 0.8.1 with that file: in force, not refused, not held",
+              ks.policy is not None and not ks.policy_error and ks.held is None
+              and st["network_refused"] == "" and cfg["armed"] and st["network_mode"] == "full"
+              and st["network_locked"] is locked and ks.policy.gateways == []
+              and "is IPv6, so it is left out" in st["network_error"], st["network_error"])
+        net_file(raw=b"{ torn")
+        ks.load_policy()
+        ks.follow_policy()
+        check("...and a torn file then: 0.8.1's stored copy is read, so nothing is held",
+              ks.policy is not None and ks.held is None and not ks._held_locked()
+              and ks.policy.gateways == [] and ks.status["network_refused"] and cfg["armed"]
+              and ks.status["network_locked"] is locked and ks.status["network"] == "home",
+              ks.status["network_error"])
+    net_gone()
+
+
 def t_netbad():
     net_world()
     cfg, ks = on_network()
@@ -1991,11 +2050,6 @@ def t_netbad():
           and chain("output") == before)
     text = open(ksd.RUNTIME_RULESET).read()
     check("...nothing from it reaches a ruleset", "10.9.0.2;" not in text and "evil" not in text)
-    net_file(gateways=[dict(POLICY["gateways"][0], ip="fd00:9::2")])
-    ks.load_policy()
-    ks.follow_policy()
-    check("a gateway by its IPv6 address (it can never be checked): the file is refused, and says why",
-          "'fd00:9::2' is IPv6" in ks.policy_error and chain("output") == before, ks.policy_error)
 
     net_file(modes=["off"], default="off", dns=["not an address"])
     ks.load_policy()
@@ -5116,6 +5170,16 @@ def t_refused():
             time.sleep(0.25)
         check("...a good file: exit code 0, nothing refused", rc == 0 and "network_error = \n" in text + "\n"
               and "network_refused = \n" in text + "\n", f"{rc} {text}")
+        net_file(d=dict(good, default="off", modes=["off"],
+                        gateways=[dict(POLICY2["gateways"][0], ip="fd00:9::2")]))
+        for _ in range(40):
+            rc, text = cli("status")
+            if "left out" in text:
+                break
+            time.sleep(0.25)
+        check("...one with an IPv6 gateway: exit code 0, the part left out is said, nothing refused",
+              rc == 0 and "is IPv6, so it is left out" in text and "network_refused = \n" in text + "\n",
+              f"{rc} {text}")
     finally:
         child.kill()
         child.wait()
@@ -6229,7 +6293,7 @@ GROUPS = {"validate": t_validate, "limits": t_limits, "rulesets": t_rulesets, "f
           "monitor": t_monitor, "dbus": t_dbus, "install": t_install, "hotspot": t_hotspot,
           "netfile": t_netfile, "netabsent": t_netabsent, "netfull": t_netfull,
           "nexthop": t_nexthop, "gatecut": t_gatecut, "wayin": t_wayin, "lanrange": t_lanrange, "netgateway": t_netgateway, "netv2": t_netv2, "netv2dns": t_netv2dns,
-          "netnetwork": t_netnetwork, "netoff": t_netoff, "netbad": t_netbad, "netlocked": t_netlocked,
+          "netnetwork": t_netnetwork, "netoff": t_netoff, "netbad": t_netbad, "gate6": t_gate6, "netlocked": t_netlocked,
           "netchoice": t_netchoice, "netauto": t_netauto, "rights": t_rights, "forall": t_forall,
           "netown": t_netown, "netsettings": t_netsettings, "ownsplit": t_ownsplit,
           "netfallback": t_netfallback, "netdbus": t_netdbus, "ext": t_ext}

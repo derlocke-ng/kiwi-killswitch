@@ -48,7 +48,7 @@ mode.
 | `modes` | The network's modes it offers this computer, at least one: `full`, `network`, `off`. (`own` is never in the file: it is the person's.) |
 | `default` | The mode the computer starts in. It must be one of `modes`. |
 | `locked` | `true` makes this a managed computer: the network's file decides the mode, and the person can neither change it nor use their own VPN. A version 2 file can leave them the choice between `full` and `network` ([Leaving the choice to the person](#leaving-the-choice-to-the-person)). |
-| `gateways` | Machines that already tunnel for the network. On their LAN they stand in for the VPN. Each has a `name`, an IPv4 address `ip` and one or more `macs`. An IPv6 address refuses the file: a gateway's MAC address cannot be checked over IPv6. |
+| `gateways` | Machines that already tunnel for the network. On their LAN they stand in for the VPN. Each has a `name`, an IPv4 address `ip` and one or more `macs`. A gateway with an IPv6 address is left out and the rest of the file is used: a gateway's MAC address cannot be checked over IPv6. The status says which gateway was left out. |
 | `dns` | The network's resolvers. |
 | `mesh` | The network's VPN subnets, the addresses that are reached through the network. |
 | `domains` | The network's DNS domains, for example `home` for names like `nas.home`. |
