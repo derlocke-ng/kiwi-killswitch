@@ -265,9 +265,11 @@ closes the computer, from the start of the boot on. Only this gets out:
   connections. So the VPN comes up, and the network can send a good file
   through it. It is used at once, without a restart.
 - DHCP, and what IPv6 needs to find its neighbours and routers.
-- Your management networks (`mgmt_subnets`) and the inbound ports in
-  `allow_in_ports`, as under the block at boot, so an administrator can still
-  log in over SSH.
+- Connections from your management networks (`mgmt_subnets`) to the inbound
+  ports in `allow_in_ports`, and their answers. Only management networks in
+  private ranges count, and nothing on this computer can open a connection to
+  them. So an administrator can still log in over SSH from there, when SSH's
+  port is among the inbound ports.
 
 No address in the refused file is used for this. The file's `default` decides
 only one thing: when it can be read and says `off`, the kill switch stays off.

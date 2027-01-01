@@ -108,7 +108,8 @@ toggle:
 | `~/.local/share/icons/hicolor/scalable/apps/eu.kiwinetwork.KiwiKillSwitch.svg` | the icon; an update keeps one you chose in Preferences |
 
 `./install.sh uninstall` removes them and keeps `~/.config/kiwi-killswitch/`;
-`./install.sh uninstall --purge` removes that too.
+`./install.sh uninstall --purge` removes that too, except pictures you put in
+its `icons` folder.
 
 ## Tests
 
