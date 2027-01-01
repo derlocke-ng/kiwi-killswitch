@@ -30,6 +30,8 @@ Fixes from an outside review of 0.8.1. The update keeps your settings.
   home.** A setting of the wrong kind in the saved configuration is repaired
   instead of stopping the rules.
 - Starting disarmed removes rules a previous run left behind.
+- Turning protection off at the moment a network card's connection ends no
+  longer leaves everything blocked under a status that says off.
 - A saved configuration that cannot be read, with a network file in force:
   the network's rules apply, and the status says that instead of "blocking".
 - Also Restrict Inbound Replies (`strict_input`) holds while no tunnel is up.

@@ -5987,8 +5987,15 @@ class KillSwitch:
     def _disarm_now(self):
         self._cancel_watchdog()
         self._cancel_deadman()
-        nft_drop_tables()
-        self._loaded = None
+        # with cut_gate, on LinkMonitor's thread: a flush that failed there
+        # loads the lockdown, and after the tables were removed here that
+        # left everything blocked under a status that said off. Under the
+        # lock the cut ends before they go, or finds nothing left to cut.
+        with self._gate_lock:
+            nft_drop_tables()
+            self._loaded = None
+            self._gate_chains, self._gate_cards = (), frozenset()
+            self.netdev_wanted = False
         self._last_line = None
         self.cfg["armed"] = False
         self.cfg.unreadable = False

@@ -1398,6 +1398,40 @@ def t_gatecut():
         sh("ip", "link", "del", "eg0")
         ks.sync()
 
+        # turned off while LinkMonitor's cut fails: its lockdown must not come
+        # after the tables are gone, under a status that says off
+        real_run, meet, gone = ksd.run, threading.Barrier(2, timeout=5), threading.Event()
+
+        def run(cmd, **kw):
+            if cmd[:2] == ["nft", "-f"] and "flush chain" in kw.get("input", ""):
+                return subprocess.CompletedProcess(cmd, 1, "", "busy")
+            r = real_run(cmd, **kw)
+            if cmd[:3] == ["nft", "list", "chain"] and threading.current_thread() is cutter:
+                meet.wait()                 # the cut has seen its chain is still there
+                gone.wait(1.5)              # the disarm's removal, if it gets in first
+            return r
+
+        def off():
+            meet.wait()
+            ks.disarm()
+            gone.set()
+        had = bool(ks._gate_chains) and "nexthop 10.9.0.2" in chain("output")
+        cutter = threading.Thread(target=ks.cut_gate)
+        turner = threading.Thread(target=off)
+        ksd.run = run
+        try:
+            cutter.start()
+            turner.start()
+            cutter.join(10)
+            turner.join(10)
+        finally:
+            ksd.run = real_run
+        check("turned off while a failed cut loads its lockdown: no table left, and off",
+              had and not cutter.is_alive() and not turner.is_alive() and not ksd.nft_present()
+              and ks.status["state"] == "off" and not ks._gate_chains and not ks.netdev_wanted,
+              f"{had} {tables()} {ks.status['state']}")
+        ks.arm()
+
         # another machine at the gateway's address, and no event at all
         check("the gateway's own MAC: nothing moved", Net.gate_moved() == "", Net.gate_moved())
         sh("ip", "neigh", "del", "10.9.0.2", "dev", "lan0")
