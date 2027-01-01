@@ -154,6 +154,13 @@ VPN_BESIDE = (
     "connect and disconnect your own connections in GNOME Settings."
 )
 LOCKED = "Set by your network."
+# a refused first file, with no good one before it (the daemon's network_held)
+HELD = "Held until your network sends a good file"
+HELD_CARD = (
+    "Your network's file was refused, and there was no good one before it. Only "
+    "WireGuard gets out, and nothing here can be changed until a good file comes."
+)
+HELD_OUT = "To let this computer go, as root: kiwi-killswitch panic"
 CHOICE = (
     "Set by your network. You choose whether everything goes through it, or only "
     "the network itself."
@@ -183,8 +190,15 @@ def net_of(st: dict) -> str:
     return str(st.get("network") or "")
 
 
+def is_held(st: dict) -> bool:
+    """A refused first file holds this computer, locked: the daemon refuses
+    every change until a good file comes, or root lets it go."""
+    return bool(st.get("network_held"))
+
+
 def is_locked(st: dict) -> bool:
-    return bool(net_of(st) and st.get("network_locked"))
+    """Its network decides here: a file that locks it, or one that holds it."""
+    return bool(net_of(st) and st.get("network_locked")) or is_held(st)
 
 
 def may_choose(st: dict) -> bool:
@@ -290,7 +304,7 @@ LOCK_WORDS = {  # refused on a locked computer
 def locked(key: str, st: dict) -> str:
     """Why the network refuses this setting here; "" if it does not."""
     if is_locked(st) and (key in OWN_KEYS or key in LOCK_KEYS or key == "nodes"):
-        return LOCK_WORDS.get(key, LOCKED.rstrip("."))
+        return HELD if is_held(st) else LOCK_WORDS.get(key, LOCKED.rstrip("."))
     return ""
 
 
@@ -299,6 +313,8 @@ def unused(key: str, st: dict, cfg: dict) -> str:
     applies. Off is said once, by the list, not on every setting."""
     net = net_of(st)
     kind, _vpn = pick(st, cfg)
+    if is_held(st) and key == "hardening":
+        return "Standard waits for a good file from your network; Strict and Paranoid apply"
     if is_locked(st) and key == "hardening":
         return "your network does not allow Standard; Strict and Paranoid apply"
     if is_locked(st) and key == "mgmt_subnets":
@@ -332,6 +348,8 @@ def root_note(which: str, st: dict, cfg: dict) -> str:
     net = net_of(st)
     kind, _vpn = pick(st, cfg)
     if which == "own":
+        if is_held(st):
+            return HELD + "."
         if is_locked(st):
             return LOCKED
         if kind == "net":
@@ -357,6 +375,8 @@ def root_note(which: str, st: dict, cfg: dict) -> str:
             "With “Only its networks”, incoming ports, inbound replies, endpoint lookup "
             "and confirming Paranoid do nothing; the rest applies."
         )
+    if is_held(st):
+        return "Some of these wait for a good file from your network; their pages say which."
     if is_locked(st):
         return "Some of these are set by your network; their pages say which."
     return ""
@@ -368,6 +388,15 @@ def hero(st: dict) -> tuple[str, str, str, str]:
     A kill switch has exactly one question — am I protected — and burying the
     answer in a subtitle is how people end up trusting a switch that is not
     actually enforcing anything."""
+    tone, icon, title, sub = _hero(st)
+    # held: the state keeps its colour and word, the card says why nothing can
+    # be changed and the one way out. Never over NOT PROTECTED (INVARIANT 5).
+    if is_held(st) and state(st) in ("blocking", "protected"):
+        sub = f"{HELD_CARD}\n{HELD_OUT}"
+    return tone, icon, title, sub
+
+
+def _hero(st: dict) -> tuple[str, str, str, str]:
     net = net_of(st)
     locked_here = is_locked(st)
     detail = str(st.get("detail", ""))
@@ -466,6 +495,21 @@ def entries(
     On a Kiwi network its entry comes first, then your own connections, then
     Off; a network adds itself, it takes nothing away. A computer the network
     locks shows only the network's entry (and Off while it is off)."""
+    if is_held(st):
+        # nothing to pick: there is no network's entry yet, and the daemon
+        # refuses the person's own connections until a good file comes
+        return [
+            {
+                "kind": "empty",
+                "name": "",
+                "title": "Held by your network",
+                "subtitle": "Your own connections wait until it sends a good file.",
+                "pill": None,
+                "ticked": False,
+                "can": False,
+                "staged": False,
+            }
+        ]
     net, locked_here = net_of(st), is_locked(st)
     kind, picked_vpn = pick(st, cfg)
     now = state(st)

@@ -36,6 +36,10 @@ Fixes from an outside review of 0.8.1. The update keeps your settings.
 - Node mode sends names to the node's resolver, or blocks them and says so.
 - Virtual machines and containers of this computer cannot ask a resolver on
   the LAN or a bypass subnet. Their lookups go through the tunnel.
+- A computer held by a refused first file looks like a locked one in the
+  settings app and in Quick Settings: nothing there can be changed, and the
+  status card names the way out (`kiwi-killswitch panic` as root). A file that
+  says `"locked": false` changes nothing there.
 - A gateway with an IPv6 address in the network's file is left out, and the
   status says so. It could never be matched. The rest of the file is used as
   before.

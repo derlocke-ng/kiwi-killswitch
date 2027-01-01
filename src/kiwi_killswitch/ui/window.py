@@ -427,7 +427,9 @@ class Window(Pages, Adw.ApplicationWindow):
         self._split_widgets = {}  # own connection: (switch, networks, domains)
         self.only_net = None
         net = view.net_of(st)
-        if view.is_locked(st):
+        if view.is_held(st):
+            self.list_group.set_description(view.HELD + ".")
+        elif view.is_locked(st):
             self.list_group.set_description(
                 view.CHOICE if only and only[0] and only[2] else view.LOCKED
             )
@@ -713,6 +715,7 @@ class Window(Pages, Adw.ApplicationWindow):
             self.arm_switch.set_sensitive(not locked or back)
             self.arm_switch.set_tooltip_text(
                 "Turn the network's protection back on" if back
+                else view.HELD if view.is_held(st)
                 else view.LOCKED.rstrip(".") if locked else "Kill switch on or off"
             )
             self.arm_switch.set_active(bool(st.get("armed")))
@@ -734,6 +737,9 @@ class Window(Pages, Adw.ApplicationWindow):
                 "own": vpn or "no VPN",
                 "off": "",
             }[kind]
+            if view.is_held(st):
+                # not the connection ticked before: the hold decides what gets out
+                picked = "held by your network"
             words = self.hero_title.get_label()
             self.header.kit_title.set_subtitle(f"{words} · {picked}" if picked else words)
             self._on_page()  # the network page's title may have changed

@@ -155,7 +155,9 @@ class Pages:
         return _page("nodes", "kiwi-nodes", g)
 
     def _fill_nodes(self) -> None:
-        if view.is_locked(self._st):
+        if view.is_held(self._st):
+            note = view.HELD
+        elif view.is_locked(self._st):
             note = "Not used on this computer: your network locks it to its own gateways"
         else:
             note = view.unused("nodes", self._st, self._cfg)

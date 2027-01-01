@@ -282,6 +282,12 @@ names the way out: your own VPN, the mode, DNS, trusted nodes, the split
 tunnel, `bypass_subnets`, `allow_lan`, the auto-disarm, and `hardening`
 `standard`. A file that says `"locked": false` refuses no setting.
 
+The status says `network_held = true` while the computer is held this way. The
+settings app then shows it like a locked computer: the switch on the status
+card and the settings above cannot be changed, and the card names the way out,
+`kiwi-killswitch panic` as root. The Quick Settings menu says the same, and its
+switch does not try to turn the kill switch off.
+
 `kiwi-killswitch status` ends with exit code 3 while the network's file is
 refused. `network_refused` says what that means at the moment: `closed` when
 nothing gets out beside the VPN or a trusted gateway, `open` when it does

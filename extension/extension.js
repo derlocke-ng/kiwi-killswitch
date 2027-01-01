@@ -13,6 +13,10 @@ const OBJ = '/eu/kiwinetwork/KillSwitch';
 // What a person without admin rights calls instead (see call).
 const FOR_EVERYONE = {SetMode: 'ChooseMode', SetAutoConnect: 'ChooseAutoConnect'};
 
+// The one way out of a hold (network_held), as the settings app says it. A
+// function: gettext needs the extension loaded, not just this module.
+const heldOut = () => _('To let this computer go, as root: kiwi-killswitch panic');
+
 // Talk to kiwi-killswitchd over the system bus. Passwordless via its bus
 // policy, so there is no pkexec and no authentication dialog. The policy lets
 // administrators make every call. Everyone else may make three, which answer
@@ -98,6 +102,7 @@ const KillSwitchToggle = GObject.registerClass({
         // no admin rights: found out by the first refusal and remembered,
         // because the bus writes every refusal to the journal
         this._limited = false;
+        this._held = false;     // a refused first file holds it (network_held)
         this._serial = 0;
         this._menuKey = null;
         this._cancellable = new Gio.Cancellable();
@@ -287,6 +292,21 @@ const KillSwitchToggle = GObject.registerClass({
         this._vpns.addMenuItem(item);
     }
 
+    // A refused first file holds this computer (network_held): nothing to pick,
+    // the daemon refuses every change until a good file comes. Same words as
+    // the settings app's status card.
+    _buildHeld() {
+        if (this._same(['held']))
+            return;
+        this.menu.setHeader('network-vpn-symbolic', _('Kiwi Kill Switch'), '');
+        this._vpns.removeAll();
+        for (const line of [_('Held until your network sends a good file'), heldOut()]) {
+            const item = new PopupMenu.PopupMenuItem(line);
+            item.setSensitive(false);
+            this._vpns.addMenuItem(item);
+        }
+    }
+
     // No admin rights, and no network that lets everyone see the status.
     _buildAdminsOnly() {
         if (this._same(['admins']))
@@ -307,6 +327,13 @@ const KillSwitchToggle = GObject.registerClass({
     }
 
     _onClicked() {
+        if (this._held) {
+            // the daemon would refuse it; the switch goes back, with the way out
+            Main.notify(_('Kiwi Kill Switch'),
+                `${_('Held until your network sends a good file.')} ${heldOut()}`);
+            this._refresh();
+            return;
+        }
         if (this._limited) {
             // turning it on or off is for administrators; the switch goes back
             Main.notify(_('Kiwi Kill Switch'), _('Only an administrator can turn this on or off.'));
@@ -356,7 +383,7 @@ const KillSwitchToggle = GObject.registerClass({
             for (const k in dict)
                 st[k] = dict[k].deepUnpack();
             // your own connections, unless a network locks this computer
-            if (!this._limited && (!st.network || !st.network_locked)) {
+            if (!this._limited && !st.network_held && (!st.network || !st.network_locked)) {
                 const v = await call('ListVpns', null,
                     new GLib.VariantType('(a(sss))'), this._cancellable);
                 vpns = v.deepUnpack()[0];
@@ -411,12 +438,15 @@ const KillSwitchToggle = GObject.registerClass({
             return;
         }
         const state = st.state ?? legacyState(st);
+        this._held = Boolean(st.network_held);
         if (!this._busy) {
             this.checked = state !== 'off';
             this.reactive = true;
         }
         this.in_panel = state !== 'off';
-        if (st.network)
+        if (this._held)
+            this._buildHeld();
+        else if (st.network)
             this._buildModeList(st, vpns);
         else
             this._buildVpnList(vpns, st.vpn || '', Boolean(st.split), st.auto_connect);
@@ -470,7 +500,9 @@ const KillSwitchToggle = GObject.registerClass({
             sub = st.detail || _('Protected');
         }
         this._warned = false;
-        if (st.network && st.network_locked)
+        if (this._held)
+            sub += _(' · held by your network');
+        else if (st.network && st.network_locked)
             sub += _(' · set by your network');
         else if (st.pending && Number(st.pending) > 0)
             sub += _(' · unapplied changes');

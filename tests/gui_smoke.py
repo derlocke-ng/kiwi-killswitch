@@ -281,6 +281,51 @@ def states(app):
           win.banner.get_revealed() and "in use, with one part left out: gateway gw" in win.banner.get_title(),
           win.banner.get_title())
     win.destroy()
+
+    # a refused first file holds the computer (network_held): shown as a
+    # locked one, with the way out on the card, not left to spring back
+    why = "it is not valid JSON (JSONDecodeError)"
+    held = {"state": "blocking", "armed": True, "enforcing": True, "mode": "full", "vpn": "",
+            "network": "", "network_held": True, "network_refused": "closed", "network_error": why,
+            "detail": f"only WireGuard gets out: the network's file was refused ({why}), "
+                      "and there was no good one yet"}
+    for st_, word, colour in ((held, "Blocking everything", ["warn"]),
+                              (dict(held, state="protected", exit_iface="wg0"), "Protected", ["ok"])):
+        win = window(FakeDaemon(st_), app)
+        sub = win.hero_sub.get_label()
+        check(f"held, {st_['state']}: the card keeps its word and colour, says why and names the way out",
+              win.hero_title.get_label() == word and tone(win) == colour and "was refused" in sub
+              and sub.endswith("as root: kiwi-killswitch panic"), f"{win.hero_title.get_label()!r} {sub!r}")
+        win.destroy()
+    win = window(FakeDaemon(held), app)
+    check("held: the switch on the card is fixed, and says why",
+          not win.arm_switch.get_sensitive() and win.arm_switch.get_tooltip_text() == view.HELD,
+          win.arm_switch.get_tooltip_text())
+    check("held: one line in the list, nothing to tick",
+          [(i["kind"], i["title"]) for i, _r, _c in win._entry_rows] == [("empty", "Held by your network")]
+          and win.list_group.get_description() == view.HELD + ".",
+          str([i["title"] for i, _r, _c in win._entry_rows]))
+    check("held: what a locked computer fixes is fixed here too, and says so; the way in stays",
+          all(not win._settings[k].row.get_sensitive() for k in view.OWN_KEYS + view.LOCK_KEYS
+              if k in win._settings)
+          and view.HELD in (group_note(win, win.own_group) or "")
+          and win._settings["mgmt_subnets"].row.get_sensitive()
+          and win._settings["hardening"].row.get_sensitive(),
+          group_note(win, win.own_group))
+    check("held: the window's title says it is held, not which connection was ticked before",
+          win.header.kit_title.get_subtitle() == "Blocking everything · held by your network",
+          win.header.kit_title.get_subtitle())
+    check("held: the banner still says why the file was refused",
+          win.banner.get_revealed() and why in win.banner.get_title(), win.banner.get_title())
+    win.destroy()
+    win = window(FakeDaemon(dict(held, network_held=False)), app)
+    check("held by a file that says it is not locked: the switch works, the list and settings are yours",
+          win.arm_switch.get_sensitive() and not any(i["kind"] == "empty" for i, _r, _c in win._entry_rows)
+          and any(i["kind"] == "off" and i["can"] for i, _r, _c in win._entry_rows)
+          and all(win._settings[k].row.get_sensitive() for k in view.OWN_KEYS if k in win._settings)
+          and "kiwi-killswitch panic" not in win.hero_sub.get_label(),
+          str([(i["kind"], i["can"]) for i, _r, _c in win._entry_rows]))
+    win.destroy()
     win = window(FakeDaemon({"state": "blocking", "conflicts": "riseup-ovpn"}), app)
     check("another tunnel is named in the banner",
           win.banner.get_revealed() and "riseup-ovpn" in win.banner.get_title())

@@ -3413,8 +3413,30 @@ def t_ext():
                 RESULTS["ok" if ln.startswith("  ok") else "fail"] += 1
         check("...and the service-gone run ran to the end", "END" in out,
               (g.stderr.read() or "\n".join(out))[-800:])
+        child.kill()
+        child.wait()
+
+        # a new computer whose first file is refused: held
+        fresh()
+        net_file(raw=b"{ torn")
+        child = subprocess.Popen([sys.executable, "-B", __file__, "_serve", "fast"],
+                                 env=dict(os.environ, LAB_VPNS="own-wg:wireguard,kiwi-home:wireguard"))
+        for _ in range(50):
+            if subprocess.run(["gdbus", "call", "--session", "-d", ksd.BUS_NAME, "-o", ksd.OBJ_PATH,
+                               "-m", f"{ksd.BUS_NAME}.GetStatus"], capture_output=True).returncode == 0:
+                break
+            time.sleep(0.2)
+        r = subprocess.run(["gjs", "-m", os.path.join(HERE, "extension_smoke.js"), ext, "held"],
+                           env=env, capture_output=True, text=True, timeout=120)
+        for ln in r.stdout.splitlines():
+            if ln.startswith(("  ok", "  FAIL")):
+                print(ln)
+                RESULTS["ok" if ln.startswith("  ok") else "fail"] += 1
+        check("...and the held run ran to the end", "END" in r.stdout.splitlines(),
+              (r.stderr or r.stdout)[-800:])
     finally:
         child.kill()
+        net_gone()
 
 
 # ---------------------------------------------------------------------------
@@ -5002,6 +5024,8 @@ def t_refused():
         check("...and a deadman that runs out does not open it", ks.present() and ks.held
               and ks.status["network_refused"] == "closed", str(ks.status))
         check("...and it says the hardening it has", st["hardening"] == "strict", str(st))
+        check("...and that it is held, so the front-ends show it as locked", st["network_held"] is True
+              and ks.status["network_held"] is True, str(st))
         tunnel(True)
         cfg["mgmt_subnets"] = "172.31.0.0/16"
         ks.sync()
@@ -5020,6 +5044,7 @@ def t_refused():
               not why and ksd.truthy(cfg["allow_lan"]), why)
         check("...and applying one while held leaves the hold in force, and said",
               st["state"] == "blocking" and st["network_refused"] == "closed" and ks.present(), str(st))
+        check("...without network_held: nothing is shown as locked", st["network_held"] is False, str(st))
         why = raised(svc._dispatch, "WriteSplit", V("(a{ss})", ({"vpn": "plain", "split": "1"},)))
         check("...so does an own VPN's choice", not why and ks.status["state"] == "blocking" and ks.present(),
               f"{why} {ks.status}")
@@ -5103,7 +5128,7 @@ def t_refused():
         ks._notify = lambda: None
         st = look(ks)
         check("...the daemon after it: off, said that it is open", st["armed"] is False and st["network_refused"] == "open"
-              and ks.held is None and ksd.Config()["network_aside"] != "", str(st))
+              and ks.held is None and ksd.Config()["network_aside"] != "" and st["network_held"] is False, str(st))
         net_file(raw=b"{ torn otherwise")
         st = look(ks)
         check("...until the network sends another file, refused or not: closed again", st["network_refused"] == "closed", str(st))

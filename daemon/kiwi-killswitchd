@@ -4463,6 +4463,10 @@ class KillSwitch:
              "network_error": self.policy_error or "; ".join(
                  self.policy.left_out if self.policy is not None else ()),
              "network_refused": self._refused(),
+             # a refused first file holds this computer, locked (held_by_network):
+             # the front-ends show its controls as on a locked one and name the
+             # way out, instead of letting every change be refused
+             "network_held": self._held_locked(),
              "network_gateways": "",
              "network_dns": "", "network_mesh": "", "network_domains": "",
              "network_version": 0, "network_masters": "", "network_exit": "",
