@@ -4083,18 +4083,38 @@ def t_mgmt(phase="1"):
               and "10.9.0.0/24 via" not in sh("ip", "route"), sh("ip", "route"))
         ks._del_mgmt_routes()
 
-        # node mode: the pins follow the setting, and names go to the node's resolver or nowhere
+        # node mode: the pins follow the setting, and names go to the node's
+        # resolver when it has one, else where the DNS settings send them (0.8.1)
         mac = peer.run("ip", "-o", "link", "show", "peer0").split("link/ether ")[1].split()[0]
-        for ndns, path, said in (("10.9.0.2", "system", "lookups forced to 10.9.0.2"), ("", "blocked", "has no resolver")):
+        m1 = lambda ndns: [{"name": "m1", "ip": "10.9.0.2", "mac": mac, "dns": ndns}]   # noqa: E731
+        sh("ip", "link", "add", "wgt", "type", "wireguard")
+        sh("ip", "addr", "add", "10.77.1.2/24", "dev", "wgt")
+        sh("ip", "link", "set", "wgt", "up")
+        for half in ("0.0.0.0/1", "128.0.0.0/1"):
+            sh("ip", "route", "replace", half, "dev", "wgt")
+        FAKE["show"][("IP4.DNS,IP6.DNS", "wgt")] = "IP4.DNS[1]:10.77.0.1"
+        cfg, ks = fresh(mode="node", vpn="wgt", nodes=m1("10.9.0.2"), trusted_node="m1")
+        ks.arm()
+        st = ks.status
+        check("node mode, the VPN up and carrying everything beside the node: names to the VPN's "
+              "resolver, as in 0.8.1, and let through",
+              st["dns_path"] == "tunnel" and "lookups forced to 10.77.0.1" in st["detail"]
+              and "ip daddr 10.77.0.1 udp dport 53 accept" in chain("output"), f"{st} {chain('output')}")
+        ks.disarm()
+        sh("ip", "link", "del", "wgt")
+        for half in ("0.0.0.0/1", "128.0.0.0/1"):
+            sh("ip", "route", "replace", half, "dev", "tun9")
+        for ndns, path, addr in (("10.9.0.2", "system", "10.9.0.2"), ("", "custom", "9.9.9.9")):
             FAKE["calls"].clear()
             cfg, ks = fresh(mgmt_subnets="172.31.0.0/16", mode="node", dns_mode="custom", dns_custom="9.9.9.9",
-                            nodes=[{"name": "m1", "ip": "10.9.0.2", "mac": mac, "dns": ndns}], trusted_node="m1")
+                            nodes=m1(ndns), trusted_node="m1")
             ks.arm()
             st = ks.status
             check(f"node mode, a node {'with' if ndns else 'without'} a resolver, dns_mode custom: "
-                  f"names {'to it' if ndns else 'nowhere'}, and said so",
-                  st["state"] == "dns-only" and st["node"] == "m1" and st["dns_path"] == path and said in st["detail"]
-                  and (resolvectl("dns", "lan0", ndns) if ndns else not resolvectl("dns", "lan0", "9.9.9.9")),
+                  f"names to {'it' if ndns else 'the custom one, as in 0.8.1'}, and let through",
+                  st["state"] == "dns-only" and st["node"] == "m1" and st["dns_path"] == path
+                  and f"lookups forced to {addr}" in st["detail"] and resolvectl("dns", "lan0", addr)
+                  and f"ip daddr {addr} udp dport 53 accept" in chain("output"),
                   f"{st} {[c for c in FAKE['calls'] if c[0] == 'resolvectl']}")
             if ndns:
                 ks.disarm()

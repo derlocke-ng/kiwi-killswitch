@@ -3067,14 +3067,13 @@ class Situation:
         node_dns = str((ev.node or {}).get("dns") or "")
         if not is_literal_ip(node_dns):
             node_dns = ""
-        if p["mode"] == "node":
-            # the node's resolver or none, as Firewall.node lets through and the
-            # app says: anything else was steered to and dropped, and every
-            # lookup failed
-            if ev.node and node_dns:
-                ev.resolver, ev.dns_link, ev.dns_path = node_dns, ev.gw_dev, "system"
-            else:
-                ev.dns_path = "blocked"
+        if p["mode"] == "node" and ev.node and node_dns:
+            # Firewall.node lets the node's resolver through when it has one,
+            # and drops every other: a resolver picked below was steered to
+            # and dropped, and every lookup failed. Without one, or with the
+            # VPN carrying the traffic (ev.node is cleared then), the choice
+            # below is what it lets through, as in 0.8.1.
+            ev.resolver, ev.dns_link, ev.dns_path = node_dns, ev.gw_dev, "system"
         elif mode == "custom" and is_literal_ip(p["dns_custom"]):
             ev.resolver, ev.dns_path = p["dns_custom"], "custom"
             ev.dns_link = ev.exit_iface or Net.physical_gw()[1]

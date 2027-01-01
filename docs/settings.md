@@ -50,7 +50,7 @@ used when you choose it here.
 
 | Row in the app | Key | Default | What it does |
 |---|---|---|---|
-| Mode | `mode` | `full` | `full` is the kill switch: nothing leaves except through the protected connection. `node` ("Node access") only forces DNS lookups to the trusted kiwi-node's **Resolver on This Node** and leaves the Internet open; with no resolver set for the node, or away from it, lookups are blocked and the status says so. `node` is not leak protection, and the app and the toggle say so. |
+| Mode | `mode` | `full` | `full` is the kill switch: nothing leaves except through the protected connection. `node` ("Node access") only forces DNS lookups to the trusted kiwi-node's **Resolver on This Node** and leaves the Internet open. With no resolver set for the node, away from the node, or while the VPN carries the traffic, lookups go where the DNS settings send them; where that is nowhere, they are blocked and the status says so. `node` is not leak protection, and the app and the toggle say so. |
 | Satisfied by This Node | `trusted_node` | empty | The name of the trusted kiwi-node that may stand in for the VPN. With none, and **Accept Any Trusted Node** off, the VPN is always required. |
 | Accept Any Trusted Node | `auto_node` | `0` | Any trusted kiwi-node that is the gateway may stand in for the VPN. It overrides `trusted_node`. |
 | Auto-connect | `auto_connect` | `0` | The kill switch turns the protected connection off behind a trusted node, and on everywhere else ([Auto-connect](usage.md#auto-connect)). |

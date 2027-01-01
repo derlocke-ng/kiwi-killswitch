@@ -33,7 +33,8 @@ Fixes from an outside review of 0.8.1. The update keeps your settings.
 - A saved configuration that cannot be read, with a network file in force:
   the network's rules apply, and the status says that instead of "blocking".
 - Also Restrict Inbound Replies (`strict_input`) holds while no tunnel is up.
-- Node mode sends names to the node's resolver, or blocks them and says so.
+- In node mode, lookups go to the node's resolver when it has one. Before,
+  they could be sent to another resolver, which the node's rules dropped.
 - Virtual machines and containers of this computer cannot ask a resolver on
   the LAN or a bypass subnet. Their lookups go through the tunnel.
 - A computer held by a refused first file looks like a locked one in the
