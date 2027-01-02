@@ -217,9 +217,11 @@ CHOOSE_SEC = 2
 ND_OUT = "nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit, mld2-listener-report"
 
 
-def locked_settings(p):
+def locked_settings(p, mesh=()):
     """The settings a locked computer goes by: the person's, without those that
-    let traffic out around the network or end the protection.
+    let traffic out around the network or end the protection. `mesh`: the
+    network's own ranges, which belong to its tunnel; a way in around them
+    (10.0.0.0/8 around the mesh) is one around the rest.
 
     Refusing to change them is not enough: one set before the network locked
     the computer stayed in force, and a bypass of 0.0.0.0/0 was a way out under
@@ -231,7 +233,7 @@ def locked_settings(p):
     for which only the answers of the inbound ports go out
     (Firewall._way_in_rules). Nothing on this computer can open a connection
     to them, so they may also be set while it is locked."""
-    private = [n for n in subnets_of(p.get("mgmt_subnets", "")) if is_private_net(n)]
+    private = [n for n in less_nets(subnets_of(p.get("mgmt_subnets", "")), mesh) if is_private_net(n)]
     return dict(p, bypass_subnets="", allow_lan=False, mgmt_subnets="",
                 ways_in=" ".join(private),
                 developer_mode=False, deadman_sec=0,
@@ -3001,15 +3003,16 @@ class Situation:
                           dns_dot=False,
                           dns_search=" ".join("~" + d for d in policy.domains))
             self.nodes = policy.gateways
-            if policy.locked:
-                self.p = locked_settings(self.p)
             # A management range around the network's own ones (10.0.0.0/8
             # around the mesh) was accepted before the rules that keep the
             # mesh in its tunnel: with the tunnel down, the mesh's traffic
             # went out on whatever LAN this is. The routes already went
             # around them (_around_network); the rules now do the same.
+            # Before the lock: its ways in are made of what is left.
             self.p["mgmt_subnets"] = " ".join(less_nets(subnets_of(self.p["mgmt_subnets"]),
                                                         policy.mesh))
+            if policy.locked:
+                self.p = locked_settings(self.p)
 
     def _match_node(self, wanted):
         """Find a trusted kiwi-node on ANY uplink we currently have.
@@ -5397,7 +5400,7 @@ class KillSwitch:
         takes out of them."""
         p = self.cfg.settings()
         pol = self.policy
-        return locked_settings(p) if pol is not None and pol.locked and not self.aside() else p
+        return locked_settings(p, pol.mesh) if pol is not None and pol.locked and not self.aside() else p
 
     def _load_fallback(self, p=None):
         """Something went wrong: block. True if SOME block got loaded."""
@@ -6882,6 +6885,10 @@ def restore_only():
     p = cfg.settings()
     try:
         pol, err, digest = read_network(cfg)
+        if pol is not None and cfg["network_aside"] != digest:
+            # no tunnel is up yet: a management range around the network's
+            # own ranges would let them out on the LAN (see Situation)
+            p = dict(p, mgmt_subnets=" ".join(less_nets(subnets_of(p["mgmt_subnets"]), pol.mesh)))
         if (pol is not None and pol.locked and cfg["network_aside"] != digest) \
                 or (pol is None and err and not cfg["armed"]):
             p = locked_settings(p)

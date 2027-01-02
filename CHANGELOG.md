@@ -15,7 +15,8 @@ kit of kiwi-template. The update keeps your settings.
   See [Recovery](docs/recovery.md).
 - **Management ranges and the network's own range.** The rules for a wide
   management range now leave the network's own range out, as its routes
-  already did.
+  already did. This holds for the answers of the way in on a locked
+  computer and for the block at boot as well.
 - **A locked computer shows the DNS-over-HTTPS servers and path as fixed** in
   the app, as the daemon already treated them.
 - The rule that keeps an SSH session from before arming open is narrower.

@@ -1783,6 +1783,22 @@ def t_waymesh():
     def dev(addr):
         f = sh("ip", "route", "get", addr).split()
         return f[f.index("dev") + 1] if "dev" in f else ""
+
+    def nets(comment):
+        """The ranges of the output rules with this comment (one, or a set)."""
+        out = []
+        for ln in chain("output").splitlines():
+            if f'comment "{comment}"' in ln and " daddr " in ln:
+                rest = ln.split(" daddr ", 1)[1]
+                items = rest[1:rest.index("}")].split(",") if rest.startswith("{") else [rest.split()[0]]
+                out += [ipaddress.ip_network(i.strip()) for i in items]
+        return out
+
+    def around(comment):
+        """Rules with this comment let out 10.5.0.1 and nothing of the mesh."""
+        n = nets(comment)
+        return bool(n) and not any(ipaddress.ip_address(a) in x for x in n for a in ("10.99.0.1", "10.99.250.3")) \
+            and any(ipaddress.ip_address("10.5.0.1") in x for x in n)
     try:
         lan(peer)
         net_world()
@@ -1817,6 +1833,22 @@ def t_waymesh():
               f"{why} {sh('ip', 'rule')} {sh('ip', 'route')}")
         check("...the rest of the way in is on the LAN", dev("10.5.0.1") == "lan0"
               and dev("10.100.0.1") == "lan0" and dev("10.98.255.1") == "lan0", sh("ip", "rule"))
+        # locked, the way in lets only answers out, but those went to the
+        # whole 10.0.0.0/8: with the tunnel down, SSH answered a mesh address
+        # on the LAN
+        check("...locked, the answers of the way in go around the network's range as well",
+              around("way in"), f"{nets('way in')} {chain('output')}")
+        with ks._lock:
+            ks._load_fallback()
+        check("...and those of the hard block when a ruleset fails", around("way in"),
+              f"{nets('way in')} {chain('output')}")
+        ksd.nft_drop_tables()
+        ks._loaded = None
+        check("...and those of the block at boot", ksd.restore_only() == 0 and around("way in"),
+              f"{nets('way in')} {sh('nft', 'list', 'ruleset')}")
+        ksd.nft_drop_tables()
+        ks._loaded = None
+        ks.sync()
         # Not locked, the management network is accepted as a whole, and that
         # came before anything that keeps the mesh in its tunnel: with the
         # tunnel down, the mesh went out on the LAN. (Locked, it only lets
@@ -1838,6 +1870,16 @@ def t_waymesh():
         check("...the hard block, when a ruleset fails, goes around it too",
               mg and not any(ipaddress.ip_address("10.99.0.1") in n for n in mg)
               and any(ipaddress.ip_address("10.5.0.1") in n for n in mg), f"{mg} {chain('output')}")
+        ksd.nft_drop_tables()
+        ks._loaded = None
+        armed, cfg["armed"] = cfg["armed"], True
+        cfg.save()
+        check("...and the block at boot, when no tunnel can be up yet",
+              ksd.restore_only() == 0 and around("mgmt"), f"{nets('mgmt')} {sh('nft', 'list', 'ruleset')}")
+        cfg["armed"] = armed
+        cfg.save()
+        ksd.nft_drop_tables()
+        ks._loaded = None
         ks.sync()
         net_file(locked=True, modes=["full", "off"])
         ks.load_policy()
