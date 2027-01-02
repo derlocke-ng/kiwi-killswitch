@@ -32,8 +32,10 @@ kit of kiwi-template. The update keeps your settings.
   update. A daemon that hangs no longer stretches the wait. The rules stay in
   force throughout. See [Install](docs/install.md).
 - **An update that cannot put the previous version back in full** (a full
-  disk) keeps that version's files and says where. An uninstall whose rules
-  cannot be removed stops before it deletes anything.
+  disk) keeps that version's files and says where. One that stops part-way,
+  at a file it cannot write, says whether the previous version runs again.
+  An uninstall whose rules cannot be removed stops before it deletes
+  anything.
 - An install that was stopped between swapping the app's old folder for the
   new one puts the old folder back first.
 - The kit of kiwi-template 0.1.9 (kit 0.1.9): About credits kiwi-icons for the

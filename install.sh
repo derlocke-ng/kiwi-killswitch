@@ -219,7 +219,11 @@ roll_back() {
     for f in "${SYS_FILES[@]}"; do
         b="$PREV/$(basename "$f")"
         [[ -f $b ]] || continue
-        if put "$(stat -c %a "$b")" "$b" "$f"; then
+        # not replaced yet: nothing to write, and no "could not put back"
+        # when its folder is what refused the update
+        if cmp -s "$b" "$f" && [[ $(stat -c %a "$b") == $(stat -c %a "$f") ]]; then
+            back=1
+        elif put "$(stat -c %a "$b")" "$b" "$f"; then
             back=1
         else
             ok=0
@@ -228,7 +232,7 @@ roll_back() {
     done
     (( ok )) && rm -rf "$PREV"
     PREV=""
-    (( back )) || return 1          # a first install: there is nothing to go back to
+    (( back )) || return 2          # a first install: there is nothing to go back to
     bus_reload
     systemctl daemon-reload
     systemctl restart kiwi-killswitchd.service
@@ -240,6 +244,20 @@ roll_back() {
     (( ok ))
 }
 
+# An update that stopped part-way (a file that could not be written): the
+# files it had replaced go back, and it says how that went.
+stopped() {
+    local rc=$? r
+    if (( rc )) && [[ -n $PREV ]]; then
+        roll_back; r=$?
+        case $r in
+            0) warn "update not installed; the previous version runs again" ;;
+            1) warn "update not installed, and the previous version is not back in full — check: journalctl -u kiwi-killswitchd" ;;
+        esac
+    fi
+    exit "$rc"
+}
+
 sys_install() {
     sys_preflight
     say "installing kiwi-killswitchd (root daemon) + D-Bus service"
@@ -249,7 +267,7 @@ sys_install() {
     for f in "${SYS_FILES[@]}"; do
         if [[ -f $f ]]; then cp -p "$f" "$PREV/"; fi
     done
-    trap 'rc=$?; (( rc )) && roll_back; exit $rc' EXIT
+    trap stopped EXIT
     put 755 "$SRC/daemon/kiwi-killswitchd" "$DAEMON"
     put 755 "$SRC/bin/kiwi-killswitch"     "$CLI"
     local grp

@@ -6880,6 +6880,7 @@ def t_sysinstall():
     # st/hang: each asking takes 5 s of that clock; st/hang_real: the first one
     # hangs for real, as a daemon that owns the name and answers nothing.
     # st/full: writing the previous version back fails, as on a full disk.
+    # st/ro_bus: the bus policy's folder cannot be written (read-only).
     # st/stuck: nft cannot delete a table.
     for name, body in (("systemctl", f'echo "systemctl $*" >> {calls}\n[ "$1" = is-active ] && exit 3\n'
                                      f'if [ "$1" = show ]; then n=$(($(cat {st}/shows 2>/dev/null || echo 0) + 1)); '
@@ -6892,7 +6893,8 @@ def t_sysinstall():
                                  f'echo $((c + d)) > {st}/clock\nexit 0'),
                        ("date", f'if [ "$1" = +%s ]; then echo $(($(cat {st}/clock 2>/dev/null || echo 0) / 100)); exit 0; fi\n'
                                 'exec /usr/bin/date "$@"'),
-                       ("install", f'if [ -e {st}/full ]; then case "$2" in */kiwi-killswitch-update.*/policy) ;; '
+                       ("install", f'if [ -e {st}/ro_bus ]; then case "$3" in */system.d/*) exit 1;; esac; fi\n'
+                                   f'if [ -e {st}/full ]; then case "$2" in */kiwi-killswitch-update.*/policy) ;; '
                                    '*/kiwi-killswitch-update.*) echo half > "$3"; exit 1;; esac; fi\nexec /usr/bin/install "$@"'),
                        ("python3", f'if [ "$1 $2 $4 $5" = "-I -c kv GetStatus" ]; then n=$(($(cat {st}/asks 2>/dev/null || echo 0) + 1)); '
                                    f'echo $n > {st}/asks; a=$(cat {st}/answer_at 2>/dev/null || echo 0); '
@@ -7023,6 +7025,20 @@ def t_sysinstall():
           and "not back in full" in out, f"{kept} {out}")
     for k in kept:
         shutil.rmtree(k)
+
+    # an update that stops part-way: the bus policy's folder cannot be
+    # written, after the daemon and the command were replaced. The rollback
+    # was silent, and it would have called the untouched policy "not back"
+    olds()
+    rc, out, log_ = inst("update", 1, "", "ro_bus")
+    check("an update that stops part-way (a folder it cannot write): the daemon and the command go back",
+          rc != 0 and "# old daemon" in open(path(daemon)).read() and open(path(cli)).read() == "#!/bin/sh\nexit 0\n"
+          and open(path(conf)).read() == "<!-- old policy -->\n", f"rc {rc} {out[-400:]}")
+    check("...the previous daemon is started again, and it says the previous version runs again",
+          "systemctl restart kiwi-killswitchd.service" in log_ and "the previous version runs again" in out
+          and "not back in full" not in out and "could not put" not in out, out[-500:])
+    check("...nothing of it is left under /run", not [f for f in os.listdir(os.path.join(box, "run"))
+                                                    if "update" in f], str(os.listdir(os.path.join(box, "run"))))
 
     # uninstall while neither the daemon nor its panic answers: the tables were
     # deleted while the daemon still ran, which put them back, and then it stopped
