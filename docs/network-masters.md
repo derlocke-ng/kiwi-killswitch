@@ -236,7 +236,7 @@ itself:
   `network_master_states`), after 20 seconds of that, and not at home through a
   node. A master that answers ends it.
 - It asks the DNS-over-HTTPS servers of the setting `doh_servers`
-  ([Settings](settings.md)) over each network card that has a default route,
+  ([Settings](settings.md); on a locked computer the default ones) over each network card that has a default route,
   outside the VPN. Only the kill switch's own lookups get out for this, to
   those servers on port 443. They carry a mark that only programs running as
   root can set; a program without it gets nothing out, one of root's neither.

@@ -54,7 +54,7 @@ ksd.nft_apply.__defaults__ = (ksd.RUNTIME_RULESET,)
 LOG = []
 ksd.log = LOG.append                     # keep the daemon's chatter out of the report
 
-REAL = {"ip", "nft"}
+REAL = {"ip", "nft", "ss"}   # (ss only reads, and only this namespace's sockets)
 FAKE = {"active": [], "all": [], "show": {}, "calls": [], "wg": {}}
 # A Kiwi network's own connection, as NetworkManager would keep its profile:
 # just enough of `connection show/modify/up/down id <name>` for NetConn.
@@ -1644,6 +1644,182 @@ def t_wayin():
         peer.close()
 
 
+def t_droptables():
+    """A table that cannot be deleted is not reported as gone: Disarm and
+    --panic said "off" over rules that still blocked everything."""
+    peer = Peer()
+    ran = ksd.run
+
+    def stuck(cmd, **kw):
+        if cmd[:3] == ["nft", "delete", "table"]:
+            return subprocess.CompletedProcess(cmd, 1, "", "Device or resource busy")
+        return ran(cmd, **kw)
+    try:
+        lan(peer)
+        cfg, ks = fresh()
+        ks.arm()
+        check("armed", "kiwi_ks" in tables())
+        ksd.run = stuck
+        ks.disarm()
+        ksd.run = ran
+        st = ks.status
+        check("disarm while the table cannot be deleted: not reported as off",
+              "kiwi_ks" in tables() and st["state"] != "off" and "could not be removed" in st["detail"],
+              str(st))
+        ks.disarm()
+        check("...asked again, once it can: off", "kiwi_ks" not in tables() and ks.status["state"] == "off",
+              str(ks.status))
+        ks.arm()
+        ksd.run = stuck
+        rc = ksd.panic()
+        ksd.run = ran
+        check("--panic while the table cannot be deleted: exit 1, and the log says why",
+              rc == 1 and "kiwi_ks" in tables() and any("could not be removed" in line for line in LOG[-6:]),
+              f"rc {rc} {LOG[-4:]}")
+        rc = ksd.panic()
+        check("...and 0 once it can", rc == 0 and "kiwi_ks" not in tables(), f"rc {rc} {LOG[-4:]}")
+    finally:
+        ksd.run = ran
+        peer.close()
+
+
+def t_wayopen():
+    """An SSH session that was open before a locked file armed stays up. Its
+    conntrack entry began with this computer's next packet, so conntrack took
+    the computer for the side that opened it, and the way in lets only
+    answers out: the session died."""
+    peer = Peer()
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    client = None
+    try:
+        srv.bind(("0.0.0.0", 22))
+        srv.listen(4)
+        srv.settimeout(5)
+        lan(peer)
+        client = peer.popen("python3", "-c",
+            "import socket\ns=socket.create_connection(('10.9.0.1',22),3)\ns.settimeout(8)\n"
+            "b=b''\ntry:\n  while b'bye' not in b:\n    d=s.recv(99)\n    if not d: break\n    b+=d\n"
+            "except OSError: pass\nprint(b.decode(), flush=True)\nimport time\ntime.sleep(6)")
+        conn, _ = srv.accept()
+        conn.send(b"one ")
+        time.sleep(0.5)
+        net_world()
+        cfg, ks = fresh(mgmt_subnets="10.9.0.0/24")
+        net_file(locked=True, modes=["full", "off"])
+        ks.load_policy()
+        ks.follow_policy()
+        check("locked, with a way in from the LAN", cfg["armed"] and "way in" in chain("output"),
+              chain("output"))
+        conn.send(b"two ")
+        time.sleep(2)
+        conn.send(b"bye")
+        got = client.stdout.readline()     # (the client keeps its end open a while)
+        check("a session that was open before the lock: still up", "two" in got and "bye" in got,
+              f"{got!r} {chain('output')}")
+        out = chain("output")
+        check("...let out by its own four numbers; the way in still lets only answers out",
+              re.search(r"ip saddr 10\.9\.0\.1 ip daddr 10\.9\.0\.2 tcp sport 22 tcp dport \d+ accept", out)
+              and "tcp sport 22 ct state established ct direction reply accept" in out, out)
+        later = peer.popen("python3", "-c",
+            "import socket,time\ns=socket.create_connection(('10.9.0.1',22),3)\ntime.sleep(4)")
+        conn2, _ = srv.accept()
+        text = ks._loaded
+        ks.sync()
+        check("...one opened after the lock gets no line of its own: the rules stay as they are",
+              ks._loaded == text and chain("output").count("open before") == 1, chain("output"))
+        conn.close()
+        time.sleep(0.5)
+        ks.sync()
+        check("...the old one's line goes with it", "open before" not in chain("output"), chain("output"))
+        conn2.close()
+        later.kill()
+    finally:
+        if client and client.poll() is None:
+            client.kill()
+        srv.close()
+        peer.close()
+
+
+def t_waymesh():
+    """A management network around the network's own range leaves that range
+    in the tunnel; and one whose two ends are local is still checked in
+    between."""
+    peer = Peer()
+
+    def dev(addr):
+        f = sh("ip", "route", "get", addr).split()
+        return f[f.index("dev") + 1] if "dev" in f else ""
+    try:
+        lan(peer)
+        net_world()
+        cfg, ks = on_network(locked=True, modes=["full", "off"])
+        svc = ksd.Service.__new__(ksd.Service)
+        svc.cfg, svc.ks, svc.conn = cfg, ks, None
+
+        def put(key, val):
+            why = raised(svc._dispatch, "SetPending", ksd.GLib.Variant("(ss)", (key, val)))
+            svc._dispatch("Apply", None)
+            return why
+        # the network's connection as NetworkManager sets up a full WireGuard
+        # tunnel: its one address, and everything, the mesh included, in a
+        # table of its own behind two policy rules
+        sh("ip", "link", "add", "kiwi-home", "type", "wireguard")
+        sh("ip", "addr", "add", "10.99.0.7/32", "dev", "kiwi-home")
+        sh("ip", "link", "set", "kiwi-home", "up")
+        sh("ip", "route", "add", "default", "dev", "kiwi-home", "table", "51820")
+        sh("ip", "route", "add", "10.99.0.0/16", "dev", "kiwi-home", "table", "51820")
+        sh("ip", "rule", "add", "lookup", "main", "suppress_prefixlength", "0", "priority", "30999")
+        sh("ip", "rule", "add", "not", "fwmark", "0xca6c", "lookup", "51820", "priority", "31000")
+        FAKE["active"] = ["kiwi-home:wireguard:kiwi-home"]
+        FAKE["show"][("IP4.ADDRESS,IP6.ADDRESS,IP4.GATEWAY", "kiwi-home")] = "IP4.ADDRESS[1]:10.99.0.7/32"
+        ks.sync()
+        check("locked, the tunnel carries everything, its range included",
+              dev("1.1.1.1") == "kiwi-home" and dev("10.99.0.1") == "kiwi-home", str(ks.status))
+        why = put("mgmt_subnets", "10.0.0.0/8")
+        # the way in's rule and pin sent the mesh and the network's resolvers
+        # to the LAN, where the ruleset lets none of it out
+        check("...a way in around it (10.0.0.0/8): the network's range stays in the tunnel",
+              not why and dev("10.99.0.1") == "kiwi-home" and dev("10.99.250.3") == "kiwi-home",
+              f"{why} {sh('ip', 'rule')} {sh('ip', 'route')}")
+        check("...the rest of the way in is on the LAN", dev("10.5.0.1") == "lan0"
+              and dev("10.100.0.1") == "lan0" and dev("10.98.255.1") == "lan0", sh("ip", "rule"))
+        put("mgmt_subnets", "")
+        check("...taken back: no rule and no pin of ours left", "lookup main" not in
+              sh("ip", "rule", "show", "priority", str(ksd.MGMT_RULE_PRIO))
+              and f"metric {ksd.MGMT_METRIC}" not in sh("ip", "route") and not ks.mgmt_routes,
+              f"{sh('ip', 'rule')} {ks.mgmt_routes}")
+        net_gone()
+        ks.load_policy()
+        ks.follow_policy()
+        for c in (("rule", "del", "priority", "31000"), ("rule", "del", "priority", "30999"),
+                  ("route", "flush", "table", "51820"), ("link", "del", "kiwi-home")):
+            sh("ip", *c)
+
+        # not on a network: a full tunnel of the person's own, and a management
+        # network both of whose ends are local (the LAN at the start, a second
+        # address of it at the end); 0.8.2 asked only the two ends
+        cfg, ks = fresh()
+        sh("ip", "addr", "add", "10.9.255.1/24", "dev", "lan0")
+        sh("ip", "link", "add", "own-wg", "type", "wireguard")
+        sh("ip", "addr", "add", "10.77.0.2/32", "dev", "own-wg")
+        sh("ip", "link", "set", "own-wg", "up")
+        for half in ("0.0.0.0/1", "128.0.0.0/1"):
+            sh("ip", "route", "add", half, "dev", "own-wg")
+        check("a wide management network, local at both ends, in the tunnel between",
+              dev("10.9.0.9") == "lan0" and dev("10.9.255.9") == "lan0" and dev("10.9.100.1") == "own-wg")
+        ks._sync_mgmt(dict(cfg.settings(), mgmt_subnets="10.9.0.0/16"))
+        check("...is pinned to the LAN's router for the part between",
+              dev("10.9.100.1") == "lan0" and dev("10.9.0.9") == "lan0" and ks.mgmt_routes
+              and ks.mgmt_routes[0]["gw"] == "10.9.0.2", f"{sh('ip', 'route')} {ks.mgmt_routes}")
+        ks._sync_mgmt(dict(cfg.settings(), mgmt_subnets=""))
+        check("...and let go again", not ks.mgmt_routes and dev("10.9.100.1") == "own-wg")
+        sh("ip", "link", "del", "own-wg")
+        sh("ip", "addr", "del", "10.9.255.1/24", "dev", "lan0")
+    finally:
+        peer.close()
+
+
 def t_lanrange():
     """The LAN picks its own range: one that overlaps a VPN's networks must
     not open them (scan of 2026-12-20)."""
@@ -2220,7 +2396,8 @@ def t_netlocked():
           and "mgmt_subnets" not in cfg["pending"])
     for key, val in (("bypass_subnets", "0.0.0.0/0"), ("allow_lan", "1"),
                      ("hardening", "standard"), ("developer_mode", "1"), ("deadman_sec", "60"),
-                     ("vpn", "other-vpn"), ("dns_mode", "custom")):
+                     ("vpn", "other-vpn"), ("dns_mode", "custom"),
+                     ("doh_servers", "203.0.113.77"), ("doh_path", "/q")):
         check(f"...SetPending {key}={val}", "set by your network" in
               raised(svc._dispatch, "SetPending", V("(ss)", (key, val))) and key not in cfg["pending"])
     check("...but not what keeps it closed: hardening paranoid, inbound ports",
@@ -2236,7 +2413,7 @@ def t_netlocked():
           and ks.network_mode() == "full")
     before = {"bypass_subnets": "0.0.0.0/0 ::/0", "mgmt_subnets": "172.31.0.0/16 128.0.0.0/1",
               "allow_lan": True, "hardening": "standard", "developer_mode": True,
-              "deadman_sec": "60"}
+              "deadman_sec": "60", "doh_servers": "203.0.113.77#doh.example", "doh_path": "/q"}
     was = {k: cfg[k] for k in before}
     cfg.data.update(before)                                 # set before the lock came
     cfg.save()
@@ -2251,7 +2428,13 @@ def t_netlocked():
           "ks-drop-fwd" in chain("forward"), chain("forward"))
     now = svc._dispatch("GetConfig", None).unpack()[0]
     check("...what is shown is what is in effect", now["bypass_subnets"] == "" and now["mgmt_subnets"] == "172.31.0.0/16"
-          and now["allow_lan"] == "0" and now["hardening"] == "strict", str(now))
+          and now["allow_lan"] == "0" and now["hardening"] == "strict"
+          and now["doh_servers"] == ksd.DEFAULTS["doh_servers"], str(now))
+    # the answers of a resolver become the VPN's endpoints, which every process
+    # may reach: one of the caller's choosing was a way out at an address of theirs
+    check("...hostname lookups use the default resolvers, not ones set before the lock",
+          ks.resolver.servers() == [(ip, "") for ip in ksd.DEFAULTS["doh_servers"].split()]
+          and ks.resolver.path() == ksd.DEFAULTS["doh_path"], str(ks.resolver.servers()))
     ksd.nft_drop_tables()
     ks._loaded = None
     ks._load_fallback()
@@ -2268,7 +2451,8 @@ def t_netlocked():
     check("...and they are the person's again when the lock ends",
           'ip daddr 172.31.0.0/16 accept comment "mgmt"' in chain("output")
           and svc._dispatch("GetConfig", None).unpack()[0]["mgmt_subnets"]
-          == "172.31.0.0/16 128.0.0.0/1")
+          == "172.31.0.0/16 128.0.0.0/1"
+          and ks.resolver.servers() == [("203.0.113.77", "doh.example")] and ks.resolver.path() == "/q")
     cfg.data.update(was)
     cfg.save()
     net_file(locked=True, modes=["full", "network", "off"])
@@ -2665,6 +2849,7 @@ def t_forall():
     keep = {f: open(f).read() for f in ("/etc/group", "/etc/passwd")}
     sh("mount", "-t", "tmpfs", "t", os.path.realpath("/usr/local"))
     sh("mount", "-t", "tmpfs", "t", "/etc")
+    sh("mount", "-t", "tmpfs", "t", "/run")   # the installer keeps the previous version there
     for f, text in keep.items():
         with open(f, "w") as fh:
             fh.write(text)
@@ -3083,11 +3268,11 @@ def t_netsettings():
             ("deadman_sec", "60", {"developer_mode": True}, False,
              dict({c: (A, armed_deadman) for c in CASES[:4]}, locked=R)),
             ("doh_servers", "203.0.113.53", {}, False,
-             dict({c: (A, has("ip daddr 203.0.113.53 tcp dport 443")) for c in CASES},
-                  network=(M, lacks("203.0.113.53")))),
+             dict({c: (A, has("ip daddr 203.0.113.53 tcp dport 443")) for c in CASES[:4]},
+                  network=(M, lacks("203.0.113.53")), locked=R)),
             ("doh_path", "/q", {}, False,
-             dict({c: (A, lambda c: c["cfg"]["doh_path"] == "/q") for c in CASES},
-                  network=(M, lambda c: c["cfg"]["doh_path"] == "/q"))),
+             dict({c: (A, lambda c: c["cfg"]["doh_path"] == "/q") for c in CASES[:4]},
+                  network=(M, lambda c: c["cfg"]["doh_path"] == "/q"), locked=R)),
         ]
         done = set()
         for key, value, pre, exit, expect in ROWS:
@@ -3200,6 +3385,20 @@ def t_ownsplit():
               'ip daddr 10.51.0.0/16 oifname != "corp"' in out and "dport 53 counter drop" not in out, out)
         check("...the connection itself is never changed", not nm("modify") and not nm("up")
               and not nm("down"))
+        # a tun device has a link-local address, and its fe80::/64 route is
+        # one "of its networks" on the face of it: every card's link-local
+        # traffic (neighbour answers to the router included) then had to go
+        # through it, and the LAN's IPv6 died
+        sh("ip", "-6", "route", "add", "fe80::/64", "dev", "corp")
+        sh("ip", "-6", "route", "add", "ff05::/16", "dev", "corp")
+        ks.sync()
+        out = chain("output")
+        check("...link-local and multicast are no network of its own", not any(
+              n.startswith(("fe80", "ff")) for n in ks.status["split_subnets"].split())
+              and "fe80" not in out and "ff05" not in out, f"{ks.status['split_subnets']} {out}")
+        sh("ip", "-6", "route", "del", "fe80::/64", "dev", "corp")
+        sh("ip", "-6", "route", "del", "ff05::/16", "dev", "corp")
+        ks.sync()
         FAKE["wg"]["corp"] = [("K=", "0", "25")]
         ks.sync()
         check("corp without a WireGuard session: still only its networks, and the status says "
@@ -4853,6 +5052,32 @@ def t_autoown():
         ks.arm("own-wg")
         check("only its networks: no node stands in for that, the VPN is left alone", look() == [], str(FAKE["calls"]))
         cfg["split"] = {}
+        # a name that is no VPN's, such as the Wi-Fi the node is on (the CLI
+        # takes any name): root took the computer's own network down
+        off_()
+        FAKE["all"].append("Home WiFi:802-11-wireless")
+        keep = cfg["vpn"], list(FAKE["active"])
+        cfg["vpn"] = "Home WiFi"
+        FAKE["active"] = FAKE["active"] + ["Home WiFi:802-11-wireless:lan0"]
+        ks.auto._home = None
+        got = look()
+        check("a connection that is no VPN (the Wi-Fi, named as vpn): not switched at home",
+              got == [] and ks.status["state"] == "trusted-node", f"{got} {ks.status['state']}")
+        real_mac, ksd.Net.gw_mac = ksd.Net.gw_mac, staticmethod(lambda *_a: "02:00:00:00:00:99")
+        look()
+        got = look()
+        ksd.Net.gw_mac = staticmethod(real_mac)
+        check("...nor brought up elsewhere, where it would move the card to another network",
+              got == [] and ks.status["state"] == "blocking", f"{got} {ks.status['state']}")
+        cfg["runtime"]["auto_down"] = "Home WiFi"
+        FAKE["calls"].clear()
+        ks.auto.undo()
+        check("...nor brought back by the undo", not nm("up"), str(FAKE["calls"]))
+        cfg["vpn"], FAKE["active"] = keep
+        FAKE["all"].remove("Home WiFi:802-11-wireless")
+        ks.auto._home = None
+        on_()
+        look()
         for bad in ({"vpn": ""}, {"mode": "node"}):
             keep = {k: cfg[k] for k in bad}
             for k, v in bad.items():
@@ -5695,8 +5920,9 @@ def t_moved():
         F._since -= F.GRACE_SEC
         ks.sync()
         out = chain("output")
+        # (a locked computer asks the default DoH servers, whatever its own settings say)
         check("20 s later it is looked for: the daemon's lookups get out, by their mark", F.looking == ["a"]
-              and "meta mark 0x6b776e73 ip daddr 1.1.1.1 tcp dport 443 accept" in out, out)
+              and "meta mark 0x6b776e73 ip daddr { 1.1.1.1, 9.9.9.9 } tcp dport 443 accept" in out, out)
         check("...the person reads it", ks.status["detail"].endswith("so nothing gets through — looking for the new address of a"),
               ks.status["detail"])
         got = others()
@@ -5747,7 +5973,7 @@ def t_moved():
             cfg[k] = v
             check(f"...with {k} {v} too", due()["network_master_found"] == "a 203.0.113.60", str(ks.status))
         rs = sh("nft", "list", "table", "netdev", ksd.NETDEV_TABLE)
-        check("...Paranoid's layer lets out the same and nothing else", "meta mark 0x6b776e73 ip daddr 1.1.1.1 tcp dport 443" in rs
+        check("...Paranoid's layer lets out the same and nothing else", "meta mark 0x6b776e73 ip daddr { 1.1.1.1, 9.9.9.9 } tcp dport 443" in rs
               and "meta mark 0x0000cc4d ip daddr 203.0.113.60 udp dport 51820" in rs, rs)
         cfg["strict_input"], cfg["hardening"] = False, "strict"
 
@@ -6494,6 +6720,96 @@ def serve(fast=False):
     GLib.MainLoop().run()
 
 
+def t_sysinstall():
+    """The root half of install.sh, in a mount namespace of its own whose
+    /etc parts, /usr/local and /run are folders of the lab: nothing of the
+    host's is read or written, and no bus or resolver of the host's can be
+    reached (no /run). systemctl and busctl are stubs; nft is the lab's."""
+    box = os.path.join(SCR, "sys")
+    calls = os.path.join(box, "calls.log")
+    usrlocal = os.path.realpath("/usr/local")
+    binds = {"etc-ks": "/etc/kiwi-killswitch", "dbus": "/etc/dbus-1/system.d",
+             "units": "/etc/systemd/system", "usrlocal": usrlocal, "run": "/run"}
+    stub = os.path.join(box, "stubs")
+    repo = os.path.join(HERE, "..")
+    shutil.rmtree(box, ignore_errors=True)
+    for d in list(binds) + ["stubs"]:
+        os.makedirs(os.path.join(box, d))
+    for d in ("bin", "sbin"):
+        os.makedirs(os.path.join(box, "usrlocal", d))
+    for name, body in (("systemctl", f'echo "systemctl $*" >> {calls}\n[ "$1" = is-active ] && exit 3\nexit 0'),
+                       ("busctl", f'echo "busctl $*" >> {calls}\nexit 0'),
+                       ("nft", f'echo "nft $*" >> {calls}\nexec /usr/sbin/nft "$@"')):
+        with open(os.path.join(stub, name), "w") as fh:
+            fh.write(f"#!/bin/sh\n{body}\n")
+        os.chmod(os.path.join(stub, name), 0o755)
+    mounts = "".join(f"mount --bind {os.path.join(box, k)} {v}\n" for k, v in binds.items())
+    env = {k: v for k, v in os.environ.items() if not k.startswith("DBUS_")}
+    env.update(PATH=f"{stub}:/usr/sbin:/usr/bin:/sbin:/bin", KIWI_SCOPE="system")
+
+    def inst(action):
+        with open(calls, "w"):
+            pass
+        r = subprocess.run(["unshare", "-m", "--propagation", "private", "bash", "-euc",
+                            mounts + f'exec bash {repo}/install.sh {action}'],
+                           env=env, capture_output=True, text=True, timeout=120)
+        return r.returncode, r.stdout + r.stderr, open(calls).read()
+
+    def path(p):
+        """Where a path of the installer's is in the lab. Never the host's:
+        a path outside the binds is a mistake of the test."""
+        if p.startswith("/usr/local/"):
+            p = usrlocal + p[len("/usr/local"):]
+        for k, v in binds.items():
+            if p.startswith(v + "/"):
+                return os.path.join(box, k, p[len(v) + 1:])
+        raise AssertionError(f"{p} is not in the lab")
+
+    def old(p, text, mode=0o755):
+        os.makedirs(os.path.dirname(path(p)), exist_ok=True)
+        with open(path(p), "w") as fh:
+            fh.write(text)
+        os.chmod(path(p), mode)
+
+    daemon, cli = "/usr/local/sbin/kiwi-killswitchd", "/usr/local/bin/kiwi-killswitch"
+    conf = "/etc/dbus-1/system.d/eu.kiwinetwork.KillSwitch.conf"
+    unit = "/etc/systemd/system/kiwi-killswitchd.service"
+    new_daemon = open(os.path.join(repo, "daemon", "kiwi-killswitchd")).read()
+
+    rc, out, log_ = inst("install")
+    check("a first install whose daemon does not answer (no bus here): installed, with a warning",
+          rc == 0 and open(path(daemon)).read() == new_daemon and "not answering" in out
+          and os.path.exists(path(conf)), out[-400:])
+
+    # an update from a version that answered to one that does not: the
+    # computer was left with a daemon nobody can reach, and "installed"
+    for p_, text in ((daemon, "#!/bin/sh\n# old daemon\nexit 0\n"), (cli, "#!/bin/sh\nexit 0\n"),
+                     (conf, "<!-- old policy -->\n"), (unit, "[Service]\n# old unit\n")):
+        old(p_, text, 0o644 if p_ in (conf, unit) else 0o755)
+    rc, out, log_ = inst("update")
+    check("an update whose new daemon does not answer: the previous version is put back, and it says so",
+          rc != 0 and "# old daemon" in open(path(daemon)).read() and open(path(cli)).read() == "#!/bin/sh\nexit 0\n"
+          and "old policy" in open(path(conf)).read() and "old unit" in open(path(unit)).read()
+          and os.stat(path(daemon)).st_mode & 0o777 == 0o755, f"rc {rc} {out[-500:]}")
+    check("...and the previous daemon is started again", log_.count("restart kiwi-killswitchd.service") == 2
+          and "daemon-reload" in log_.split("restart kiwi-killswitchd.service")[1], log_)
+    left = [f for d in ("usrlocal/bin", "usrlocal/sbin", "dbus", "units")
+            for f in os.listdir(os.path.join(box, d)) if f.startswith(".") or f.endswith((".new", ".tmp"))]
+    check("...no half-written file is left beside them", not left and not [
+          f for f in os.listdir(os.path.join(box, "run")) if "update" in f], str(left))
+
+    # uninstall while neither the daemon nor its panic answers: the tables were
+    # deleted while the daemon still ran, which put them back, and then it stopped
+    old(daemon, "#!/bin/sh\nexit 1\n")
+    old(cli, "#!/bin/sh\nexit 1\n")
+    rc, out, log_ = inst("uninstall")
+    lines = log_.splitlines()
+    stop = next((i for i, x in enumerate(lines) if "disable --now kiwi-killswitchd.service" in x), 99)
+    drop = next((i for i, x in enumerate(lines) if x.startswith("nft delete table inet kiwi_ks")), -1)
+    check("uninstall with a daemon that answers nothing: stopped before its tables go",
+          rc == 0 and 0 <= stop < drop and not os.path.exists(path(daemon)), log_)
+
+
 def t_install():
     """The user half of install.sh in a throwaway home: the app icon through
     install, a choice in Preferences, update, uninstall, reinstall and purge.
@@ -6572,9 +6888,9 @@ def t_install():
 GROUPS = {"validate": t_validate, "limits": t_limits, "rulesets": t_rulesets, "failclosed": t_failclosed,
           "inject": t_inject, "mgmt": t_mgmt, "endpoints": t_endpoints, "near": t_near, "pcathome": t_pcathome, "refused": t_refused, "moved": t_moved, "replies": t_replies, "nodeonly": t_nodeonly, "autoown": t_autoown, "net6": t_net6,
           "arp": t_arp, "classify": t_classify, "nm": t_nm, "fwd": t_fwd, "churn": t_churn,
-          "monitor": t_monitor, "dbus": t_dbus, "install": t_install, "hotspot": t_hotspot,
+          "monitor": t_monitor, "dbus": t_dbus, "install": t_install, "sysinstall": t_sysinstall, "hotspot": t_hotspot,
           "netfile": t_netfile, "netabsent": t_netabsent, "netfull": t_netfull,
-          "nexthop": t_nexthop, "gatecut": t_gatecut, "wayin": t_wayin, "lanrange": t_lanrange, "netgateway": t_netgateway, "netv2": t_netv2, "netv2dns": t_netv2dns,
+          "nexthop": t_nexthop, "gatecut": t_gatecut, "wayin": t_wayin, "waymesh": t_waymesh, "wayopen": t_wayopen, "droptables": t_droptables, "lanrange": t_lanrange, "netgateway": t_netgateway, "netv2": t_netv2, "netv2dns": t_netv2dns,
           "netnetwork": t_netnetwork, "netoff": t_netoff, "netbad": t_netbad, "gate6": t_gate6, "netlocked": t_netlocked,
           "netchoice": t_netchoice, "netauto": t_netauto, "rights": t_rights, "forall": t_forall,
           "netown": t_netown, "netsettings": t_netsettings, "ownsplit": t_ownsplit,
