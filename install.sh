@@ -51,12 +51,16 @@ die()  { printf 'error: %s\n' "$*" >&2; exit 1; }
 # put <mode> <source> <target>: the new file beside the old one, then one
 # rename. An update cut short (a full disk, a kill) leaves the one or the
 # other in place, never half of a file.
+# A failed write stops here: the rollback runs with `set +e`, and there a
+# half-written file took the place of the good one.
 put() {
     local tmp
     tmp="$(dirname "$3")/.$(basename "$3").new"
-    mkdir -p "$(dirname "$3")"
-    install -m"$1" "$2" "$tmp"
-    mv -f "$tmp" "$3"
+    mkdir -p "$(dirname "$3")" || return 1
+    if ! install -m"$1" "$2" "$tmp" || ! mv -f "$tmp" "$3"; then
+        rm -f "$tmp"
+        return 1
+    fi
 }
 
 # The admin group this distribution uses: wheel on Fedora, Arch, openSUSE and
@@ -92,26 +96,32 @@ gui_files() {
         put 644 "$SRC/extension/$f" "$data/gnome-shell/extensions/$EXT_UUID/$f"
     done
     # the new copy complete beside the old one first, then swapped: the old
-    # one was deleted before the copy, and a copy that failed left no app
+    # one was deleted before the copy, and a copy that failed left no app.
+    # Stopped between the two renames last time: the old one is put back first.
+    if [[ ! -d $lib/kiwi_killswitch && -d $lib/.kiwi_killswitch.old ]]; then
+        mv -T "$lib/.kiwi_killswitch.old" "$lib/kiwi_killswitch"
+    fi
     rm -rf "${lib:?}/.kiwi_killswitch.new" "${lib:?}/.kiwi_killswitch.old"
-    cp -r "$SRC/src/kiwi_killswitch" "$lib/.kiwi_killswitch.new"
+    # a copy cut short by a full disk is not left there to keep it full
+    cp -r "$SRC/src/kiwi_killswitch" "$lib/.kiwi_killswitch.new" \
+        || { rm -rf "${lib:?}/.kiwi_killswitch.new"; return 1; }
     find "$lib/.kiwi_killswitch.new" -name __pycache__ -type d -prune -exec rm -rf {} +
     # readable for everybody, whatever the umask and the source's modes were
     chmod -R u=rwX,go=rX "$lib/.kiwi_killswitch.new"
-    if [[ -d $lib/kiwi_killswitch ]]; then mv "$lib/kiwi_killswitch" "$lib/.kiwi_killswitch.old"; fi
-    mv "$lib/.kiwi_killswitch.new" "$lib/kiwi_killswitch"
+    if [[ -d $lib/kiwi_killswitch ]]; then mv -T "$lib/kiwi_killswitch" "$lib/.kiwi_killswitch.old"; fi
+    mv -T "$lib/.kiwi_killswitch.new" "$lib/kiwi_killswitch"
     rm -rf "${lib:?}/.kiwi_killswitch.old"
     # the stock icon, kept for "back to the stock icon" in Preferences
     put 644 "$SRC/data/kiwi-killswitch.svg" "$lib/data/kiwi-killswitch.svg"
     # -P: a folder named like the package in the current directory must not
     # stand in for it
+    # %q: a home folder with a space or a quote in its name
     cat > "$bin.new" <<EOW
 #!/usr/bin/env bash
-export PYTHONPATH="$lib\${PYTHONPATH:+:\$PYTHONPATH}"
+export PYTHONPATH=$(printf %q "$lib")"\${PYTHONPATH:+:\$PYTHONPATH}"
 exec python3 -P -m kiwi_killswitch.ui "\$@"
 EOW
-    chmod 755 "$bin.new"
-    mv -f "$bin.new" "$bin"
+    chmod 755 "$bin.new" && mv -f "$bin.new" "$bin" || { rm -f "$bin.new"; return 1; }
     mkdir -p "$data/applications"
     put 644 "$SRC/data/kiwi-killswitch.desktop" "$data/applications/$APP_ID.desktop"
 }
@@ -173,9 +183,19 @@ SYS_FILES=("$DAEMON" "$CLI" "$BUS_CONF" "$UNIT_DIR/kiwi-killswitchd.service"
 PREV=""
 
 answers() {
-    # (3: it answers, and refuses the network's file)
+    # (3: it answers, and refuses the network's file). At most 5 s: a daemon
+    # that owns the name and hangs held each ask for the bus's 30 s.
     [[ -x $CLI ]] || return 1
-    "$CLI" status >/dev/null 2>&1 || [[ $? == 3 ]]
+    timeout 5 "$CLI" status >/dev/null 2>&1 || [[ $? == 3 ]]
+}
+
+now() { date +%s; }
+
+# The daemon's process, 0 while none runs
+main_pid() {
+    local p
+    p="$(systemctl show -p MainPID --value kiwi-killswitchd.service 2>/dev/null)" || p=0
+    echo "${p:-0}"
 }
 
 bus_reload() {
@@ -189,19 +209,35 @@ bus_reload() {
 
 # Put back what the update replaced, and start it. Also on the way out of an
 # update that stopped half-way (the EXIT trap).
+# 0 when the previous version answers again. A file that could not be put
+# back keeps the copies: they were deleted, and a full disk left no daemon at
+# all.
 roll_back() {
     set +e
-    local f
+    local f b ok=1 back=0 t0
     [[ -n $PREV && -d $PREV ]] || return 0
     for f in "${SYS_FILES[@]}"; do
-        [[ -f "$PREV/$(basename "$f")" ]] && put "$(stat -c %a "$PREV/$(basename "$f")")" \
-            "$PREV/$(basename "$f")" "$f"
+        b="$PREV/$(basename "$f")"
+        [[ -f $b ]] || continue
+        if put "$(stat -c %a "$b")" "$b" "$f"; then
+            back=1
+        else
+            ok=0
+            warn "could not put $f back; the previous version is kept in $PREV"
+        fi
     done
-    rm -rf "$PREV"
+    (( ok )) && rm -rf "$PREV"
     PREV=""
+    (( back )) || return 1          # a first install: there is nothing to go back to
     bus_reload
     systemctl daemon-reload
     systemctl restart kiwi-killswitchd.service
+    t0=$(now)
+    until answers; do
+        (( $(now) - t0 < 30 )) || return 1
+        sleep 0.25
+    done
+    (( ok ))
 }
 
 sys_install() {
@@ -248,17 +284,39 @@ sys_install() {
     # first CLI or GUI call fail for no visible reason. Wait for a real method
     # call to succeed, not merely for the name to appear: those are different
     # moments, and only the second one means the daemon is usable.
-    # (longer before an update is taken back: a first lookup of a VPN server's
-    # name can hold a starting daemon up for some seconds)
-    local ready=0
-    for _ in $(seq $(( was ? 120 : 40 ))); do
+    # Before an update is taken back, a daemon that is still starting is
+    # waited for, one that died is not. Waiting 30 s for either sent a slow
+    # machine back to the old version at every update: lookups of a VPN
+    # server's name that a firewall drops hold a starting daemon up for 16 s
+    # each. Past 30 s, only the same process counts as still starting, up
+    # to five minutes; one that ended or was started again is a failed one.
+    # (The rules stay loaded through all of it: nothing here touches them,
+    # and a daemon that stops leaves them in the kernel.)
+    # By the clock, not by counting asks: each one can take up to 5 s.
+    local ready=0 pid=0 t0 t
+    t0=$(now)
+    while :; do
         if answers; then ready=1; break; fi
+        t=$(( $(now) - t0 ))
+        if (( ! was )); then
+            (( t < 10 )) || break
+        elif (( t >= 30 )); then
+            if (( pid == 0 )); then
+                pid="$(main_pid)"
+                (( pid > 0 )) || break
+                say "the new daemon is still starting — waiting for it (up to 5 minutes)"
+            elif [[ "$(main_pid)" != "$pid" ]] || (( t >= 300 )); then
+                break
+            fi
+        fi
         sleep 0.25
     done
     if (( ! ready && was )); then
         warn "the new daemon is not answering on $BUS_NAME — putting the previous version back"
-        roll_back
-        die "update not installed; the previous version runs again — check: journalctl -u kiwi-killswitchd"
+        if roll_back; then
+            die "update not installed; the previous version runs again — check: journalctl -u kiwi-killswitchd"
+        fi
+        die "update not installed, and the previous version is not back in full — check: journalctl -u kiwi-killswitchd"
     fi
     rm -rf "$PREV"
     PREV=""
@@ -312,6 +370,11 @@ sys_uninstall() {
     systemctl disable --now kiwi-killswitch-boot.service 2>/dev/null || true
     nft delete table inet kiwi_ks 2>/dev/null || true
     nft delete table netdev kiwi_ks_egress 2>/dev/null || true
+    # Rules that are still there keep the tools that remove them: deleted, the
+    # computer stayed blocked with nothing left to unblock it.
+    if nft list tables 2>/dev/null | grep -qxE 'table (inet kiwi_ks|netdev kiwi_ks_egress)'; then
+        die "the kill switch's rules could not be removed, so nothing was uninstalled — run: $DAEMON --panic"
+    fi
     rm -f "$DAEMON" "$CLI" \
           "$BUS_CONF" \
           "$UNIT_DIR/kiwi-killswitchd.service" \

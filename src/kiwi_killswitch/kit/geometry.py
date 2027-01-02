@@ -6,6 +6,7 @@ import contextlib
 import json
 
 from .info import AppInfo
+from .settings import replace_text
 
 
 def saved(info: AppInfo) -> tuple[int, int, bool]:
@@ -35,8 +36,9 @@ def remember(window, info: AppInfo) -> None:
     width, height = window.get_default_size()
     try:
         info.config_dir().mkdir(parents=True, exist_ok=True)
-        (info.config_dir() / "window.json").write_text(
-            json.dumps({"width": width, "height": height, "maximized": window.is_maximized()})
+        replace_text(
+            info.config_dir() / "window.json",
+            json.dumps({"width": width, "height": height, "maximized": window.is_maximized()}),
         )
     except OSError:
         pass

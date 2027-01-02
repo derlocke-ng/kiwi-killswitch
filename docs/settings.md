@@ -104,7 +104,7 @@ name up itself, over HTTPS to the servers below
 
 | Row in the app | Key | Default | What it does |
 |---|---|---|---|
-| DNS-over-HTTPS Servers | `doh_servers` | `1.1.1.1 9.9.9.9` | The DNS-over-HTTPS servers, as IP addresses. A hostname would need a lookup first, which is the problem this solves. Each address may be followed by `#name`, the name its certificate is checked against. |
+| DNS-over-HTTPS Servers | `doh_servers` | `1.1.1.1 8.8.8.8` | The DNS-over-HTTPS servers, as IP addresses. A hostname would need a lookup first, which is the problem this solves. Each address may be followed by `#name`, the name its certificate is checked against. |
 | Query Path | `doh_path` | `/dns-query` | The path of the query on those servers. |
 
 ### Developer mode

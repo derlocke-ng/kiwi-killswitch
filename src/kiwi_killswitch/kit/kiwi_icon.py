@@ -63,6 +63,7 @@ GLYPHS: dict[str, dict] = {
     "mailalias": {"s": "M68 64a4 4 0 1 1-8 0a4 4 0 1 1 8 0v2a3 3 0 0 0 6 0v-2a10 10 0 1 0-4 8", "f": ""},
     "mailsend": {"s": "M53 63L75 53L67 75L63 66ZM63 66L75 53", "f": ""},
     "mailinbox": {"s": "M53 66h7l2 3h4l2-3h7M53 66l4-11h14l4 11v7a1 1 0 0 1-1 1H54a1 1 0 0 1-1-1Z", "f": ""},
+    "hotspot": {"s": "M58.25 67.44A8 8 0 0 1 69.75 67.44M53.21 62.58A15 15 0 0 1 74.79 62.58", "f": "M61.4 73.0a2.6 2.6 0 1 0 5.2 0a2.6 2.6 0 1 0 -5.2 0"},
 }
 
 # Each family app's own hue (matches palette/kiwi-palette.json).
@@ -73,6 +74,7 @@ APP_HUES = {
     "chat": 180, "docs": 232, "monitor": 150, "vault": 330, "dns": 283,
     "mail": 105, "mailprivate": 105, "mailtemp": 105, "mailalias": 105,
     "mailsend": 105, "mailinbox": 105,
+    "hotspot": 4,
 }
 
 # Named colorways users can pick from. hue = main color, tone = saturation

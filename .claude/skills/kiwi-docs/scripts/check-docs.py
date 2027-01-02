@@ -115,8 +115,17 @@ def links(text):
             yield n, False, m.group(1)
 
 
+REPO = None     # the checked repository, as it really lies (set in main)
+
+
 def read(path):
-    with open(path, encoding="utf-8") as f:
+    """A file of the repository. A symbolic link in it may lead anywhere on this computer, and what the checker says of a
+    page quotes it: one that leaves the repository is an error, and is not read."""
+    real = os.path.realpath(path)
+    if REPO and os.path.commonpath([real, REPO]) != REPO:
+        err(os.path.relpath(path), "a symbolic link that leaves the repository; it is not read")
+        return ""
+    with open(real, encoding="utf-8") as f:
         return f.read()
 
 
@@ -322,11 +331,13 @@ def check_upstream():
 
 
 def main(argv):
+    global REPO
     args = [a for a in argv if not a.startswith("--")]
     repo = os.path.abspath(args[0] if args else ".")
     if not os.path.isdir(repo):
         print(f"not a folder: {repo}")
         return 2
+    REPO = os.path.realpath(repo)
     cwd = os.getcwd()
     os.chdir(repo)
     if "--docs-only" not in argv:

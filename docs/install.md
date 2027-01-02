@@ -143,6 +143,18 @@ system half removes the shared copy.
 `./install.sh update` does the same as `install` and keeps your settings.
 kiwi-updater runs it when it updates the app.
 
+If the kill switch's daemon answered before the update and the new one does
+not, the update puts the previous version back and ends with an error. It
+waits up to five minutes for a new daemon that is still starting. It does not
+wait for one that stopped or was started again, and each question to the
+daemon ends after five seconds, so a daemon that hangs does not stretch the
+wait. The kill switch's rules stay in force throughout: the update does not
+touch them, and a daemon that stops leaves them loaded.
+
+If a file of the previous version cannot be put back, for example because the
+disk is full, the update says which one and where the previous version's
+files are kept (a folder under `/run`), and leaves that folder in place.
+
 ## Uninstall
 
 ```bash
@@ -154,7 +166,8 @@ The system half **disarms first**, so removing it cannot leave you blocked.
 If the daemon does not answer, it runs the daemon's `--panic` instead
 ([Recovery](recovery.md#when-the-daemon-does-not-answer)). Then it removes the
 files above and keeps `/etc/kiwi-killswitch` with your settings, so a new
-install starts where you left off.
+install starts where you left off. If the rules cannot be removed, the
+uninstall stops before it deletes anything and tells you to run `--panic`.
 
 Add `--purge` to remove the settings too. `--purge` never removes
 `/etc/kiwi-killswitch/network.json`: that file belongs to your Kiwi network.

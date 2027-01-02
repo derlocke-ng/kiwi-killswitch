@@ -78,13 +78,15 @@ PRIO = -10
 
 # In GetStatus, for programs that depend on what this version can do. The same
 # as in kiwi.manifest; tests/lab.py compares them.
-VERSION = "0.8.3"
+VERSION = "0.8.4"
 
 DEBOUNCE_MS = 1200        # collapse event bursts
 DEBOUNCE_MAX_MS = 5000    # ...but never sit on a pending event longer than this
 RECONCILE_SEC = 15        # safety net: catch anything both watchers miss
 RESYNC_SEC = 300          # ...and re-evaluate from scratch this often regardless
 WG_REJECT_SEC = 180       # WireGuard drops a session's keys this long after its handshake
+# doh_servers defaults of earlier versions (see Config.load)
+OLD_DOH_DEFAULTS = ("1.1.1.1 9.9.9.9",)
 RESOLVE_TTL = 120         # ask DoH about one hostname endpoint at most this often
 SUBPROCESS_TIMEOUT = 20   # no helper may hold the main loop for longer
 
@@ -111,7 +113,9 @@ DEFAULTS = {
     "developer_mode": False,        # reveal the dangerous recovery aids
     "deadman_sec": 0,               # 0 = off. See KillSwitch._arm_deadman.
     "hardening_confirm_sec": 90,
-    "doh_servers": "1.1.1.1 9.9.9.9",   # IP literals, optionally ip#name (see Resolver)
+    # Resolvers that answer every name: 9.9.9.9 filters, and no resolver that
+    # filters stands as a default (it also answers HTTP/1.1 with 505 now)
+    "doh_servers": "1.1.1.1 8.8.8.8",   # IP literals, optionally ip#name (see Resolver)
     "doh_path": "/dns-query",
     # --- data, not settings ---
     "nodes": [],                    # [{name, ip, mac, dns}]
@@ -346,21 +350,47 @@ def nft_apply(ruleset, path=RUNTIME_RULESET):
     return r.returncode == 0
 
 
+def nft_tables_left():
+    """Our tables the kernel still has, or None when nft cannot say. Asked
+    one by one, a failed `nft list table` (nft missing, a timeout) read as
+    "gone"."""
+    r = run(["nft", "list", "tables"])
+    if r.returncode != 0:
+        return None
+    have = set(r.stdout.split("\n"))
+    return [f"{fam} {tbl}" for fam, tbl in (("inet", TABLE), ("netdev", NETDEV_TABLE))
+            if f"table {fam} {tbl}" in have]
+
+
 def nft_drop_tables():
     """Delete both tables; True when the kernel has neither afterwards. A
     delete that failed was taken for done: Disarm and --panic said "off"
     over rules that still blocked everything."""
-    left = []
-    for fam, tbl in (("inet", TABLE), ("netdev", NETDEV_TABLE)):
-        for _ in range(2):
-            run(["nft", "delete", "table", fam, tbl])
-            if run(["nft", "list", "table", fam, tbl]).returncode != 0:
-                break
-        else:
-            left.append(f"{fam} {tbl}")
-    if left:
-        log(f"the table(s) {', '.join(left)} could not be removed")
-    return not left
+    left = nft_tables_left()
+    for _ in range(2):
+        if left == []:
+            return True
+        for fam, tbl in (("inet", TABLE), ("netdev", NETDEV_TABLE)):
+            if left is None or f"{fam} {tbl}" in left:
+                run(["nft", "delete", "table", fam, tbl])
+        left = nft_tables_left()
+    log(f"the table(s) {', '.join(left) if left else '(nft cannot list them)'} could not be removed")
+    return False
+
+
+def less_nets(nets, minus):
+    """`nets` without the parts that lie in `minus`: a management range around
+    a Kiwi network's own ranges, which belong to its tunnel."""
+    cut = [ipaddress.ip_network(m, strict=False) for m in minus if norm_subnet(m)]
+    out = []
+    for sn in nets:
+        parts = [ipaddress.ip_network(sn, strict=False)]
+        for m in cut:
+            parts = [piece for part in parts for piece in
+                     ((part,) if part.version != m.version or not part.overlaps(m)
+                      else () if part.subnet_of(m) else part.address_exclude(m))]
+        out += sorted(str(x) for x in parts)
+    return list(dict.fromkeys(out))
 
 
 def nft_present(netdev=False):
@@ -1272,11 +1302,13 @@ class Resolver:
         path = self._settings()["doh_path"] or "/dns-query"
         return path if _PATH_RE.match(path) else "/dns-query"
 
-    def _doh_query(self, server, verify_as, name, qtype, dev="", mark=0):
-        """`dev` and `mark`: past a VPN that is up, see MasterFinder."""
+    def _doh_query(self, server, verify_as, name, qtype, dev="", mark=0, path=None):
+        """`dev` and `mark`: past a VPN that is up, see MasterFinder. `path`:
+        read before, by a caller on another thread (the settings are the main
+        loop's)."""
         wire = self._encode(name, qtype)
         # The certificate IS verified, against the address we dialled. The big
-        # public resolvers (1.1.1.1, 9.9.9.9, 8.8.8.8) all carry their IPs as
+        # public resolvers (1.1.1.1, 8.8.8.8) carry their IPs as
         # subjectAltName entries, so no name has to be resolved first — the
         # chicken-and-egg that an earlier revision used as a reason to switch
         # verification off does not exist. It matters: an unverified answer
@@ -1295,7 +1327,7 @@ class Resolver:
         conn = http.client.HTTPConnection(server, 443, timeout=self.TIMEOUT)
         conn.sock = tls
         try:
-            path = self.path()
+            path = path or self.path()
             # GET with base64url is the widest-supported DoH form and needs no
             # HTTP/2 (http.client is HTTP/1.1 only)
             q = base64.urlsafe_b64encode(wire).rstrip(b"=").decode()
@@ -1453,23 +1485,25 @@ class MasterFinder:
                 self._tries = (cards, tries + 1, now)
                 self._asking = True
                 # started from the main loop, so after the rules of this apply
-                GLib.idle_add(self._start, lost, list(cards), self.resolver.servers())
+                GLib.idle_add(self._start, lost, list(cards), self.resolver.servers(),
+                              self.resolver.path())
             else:
                 self._again_in(wait)
         return True
 
-    def _start(self, lost, cards, servers):
+    def _start(self, lost, cards, servers, path="/dns-query"):
         # up to several seconds for each server that does not answer: never on
         # the main loop
-        threading.Thread(target=self._ask, args=(lost, cards, servers), daemon=True).start()
+        threading.Thread(target=self._ask, args=(lost, cards, servers, path), daemon=True).start()
         return False
 
-    def _ask(self, lost, cards, servers):
+    def _ask(self, lost, cards, servers, path="/dns-query"):
         answers = {}
         for name, server, kind in lost:
             for dev, (ip, verify_as) in ((d, s) for d in cards for s in servers):
                 try:
-                    got = self.resolver._doh_query(ip, verify_as, server, kind, dev=dev, mark=self.MARK)
+                    got = self.resolver._doh_query(ip, verify_as, server, kind, dev=dev,
+                                                   mark=self.MARK, path=path)
                 except Exception as e:  # noqa: BLE001 — any failure is just "try next"
                     log(f"doh {ip} on {dev}: {e}")
                     continue
@@ -1557,6 +1591,10 @@ class Config:
                 self.unreadable = True
         for k, v in (loaded or {}).items():
             self.data[k] = v
+        # save() writes every key, so a default of before is in every file as
+        # if somebody had chosen it; the one nobody chose follows the new one
+        if self.data.get("doh_servers") in OLD_DOH_DEFAULTS:
+            self.data["doh_servers"] = DEFAULTS["doh_servers"]
         if self.unreadable:
             self.data["armed"] = True
         # containers we index into must have the right shape whatever the
@@ -1842,7 +1880,7 @@ class Net:
             if (lp in ports and 0 < pp < 65536 and loc.version == peer.version
                     and any(peer.version == n.version and peer in n for n in want)):
                 out.append((str(loc), lp, str(peer), pp))
-        return out[:most]
+        return out[:most] if most else out
 
     @staticmethod
     def is_vpn_conn(conn):
@@ -2965,6 +3003,13 @@ class Situation:
             self.nodes = policy.gateways
             if policy.locked:
                 self.p = locked_settings(self.p)
+            # A management range around the network's own ones (10.0.0.0/8
+            # around the mesh) was accepted before the rules that keep the
+            # mesh in its tunnel: with the tunnel down, the mesh's traffic
+            # went out on whatever LAN this is. The routes already went
+            # around them (_around_network); the rules now do the same.
+            self.p["mgmt_subnets"] = " ".join(less_nets(subnets_of(self.p["mgmt_subnets"]),
+                                                        policy.mesh))
 
     def _match_node(self, wanted):
         """Find a trusted kiwi-node on ANY uplink we currently have.
@@ -3468,13 +3513,18 @@ class Firewall:
             # was let out by its own four numbers, which only its socket has.
             # Only those: one opened later is tracked the right way round, and
             # each new one would reload the rules and zero their counters.
-            now = Net.open_sessions(ports, nets)
+            # In a fixed order, and at most 32 from the start: cut off in the
+            # order `ss` printed them, one still open fell out of the set. No
+            # SYN: a process that binds the same port and dials the same
+            # peer port while the rule is still loaded opens nothing.
+            now = set(Net.open_sessions(ports, nets, most=0))
             if self.open_before is None:
-                self.open_before = set(now)
-            self.open_before &= set(now)
+                self.open_before = set(sorted(now)[:32])
+            self.open_before &= now
             o += [f'    {"ip6" if is_ipv6(loc) else "ip"} saddr {loc} {"ip6" if is_ipv6(loc) else "ip"} '
-                  f'daddr {peer} tcp sport {lp} tcp dport {pp} accept comment "way in, open before"'
-                  for loc, lp, peer, pp in now if (loc, lp, peer, pp) in self.open_before]
+                  f'daddr {peer} tcp sport {lp} tcp dport {pp} tcp flags & syn == 0 accept '
+                  'comment "way in, open before"'
+                  for loc, lp, peer, pp in sorted(self.open_before)]
         return o
 
     # ---- the full fail-closed ruleset ----
@@ -4556,6 +4606,7 @@ class KillSwitch:
         self._hard_timer = 0
         self._deadman_timer = 0
         self._loaded = None         # the exact ruleset text the kernel has
+        self._stuck = False         # disarmed, but our tables could not be removed
         # A Kiwi network's policy: the one in force (possibly the last good
         # one, kept because the file on disk was refused), why the file was
         # refused, and the hash of the policy in force.
@@ -4961,6 +5012,10 @@ class KillSwitch:
             who = ""
         else:
             return ""
+        if who and key in ("doh_servers", "doh_path"):
+            # the network's file has no such setting: the defaults are used
+            return (f"{key} cannot be changed on a computer {who} manages: "
+                    "the default is used, and yours is kept")
         if (key in NET_DECIDES or key in LOCK_DECIDES
                 or (key == "hardening" and str(value).strip() == "standard")):
             return (f"{key} is set by {who} on this computer" if who
@@ -4993,7 +5048,10 @@ class KillSwitch:
             # the boot's block for a network file that is gone now, say: the
             # status says off, so nothing may stay blocked
             log("startup: removing a ruleset of ours that nothing asks for any more")
-            nft_drop_tables()
+            if not nft_drop_tables():
+                # not "off" over rules that are still there; the tick tries again
+                self._stuck = True
+                self._status_disarmed()
 
     # ---- mgmt bypass routing (survives a full tunnel) ----
     @staticmethod
@@ -5107,16 +5165,7 @@ class KillSwitch:
         pol = self.policy
         if pol is None or self.network_mode() in ("", "own", "off"):
             return nets
-        own = [ipaddress.ip_network(m, strict=False) for m in pol.mesh if norm_subnet(m)]
-        out = []
-        for sn in nets:
-            parts = [ipaddress.ip_network(sn, strict=False)]
-            for m in own:
-                parts = [piece for part in parts for piece in
-                         ((part,) if part.version != m.version or not part.overlaps(m)
-                          else () if part.subnet_of(m) else part.address_exclude(m))]
-            out += sorted(str(x) for x in parts)
-        return list(dict.fromkeys(out))
+        return less_nets(nets, pol.mesh)
 
     def _del_one_mgmt_route(self, rec):
         """Delete only the exact route we installed.
@@ -5353,7 +5402,14 @@ class KillSwitch:
     def _load_fallback(self, p=None):
         """Something went wrong: block. True if SOME block got loaded."""
         try:
-            if self._load(self.fw.hard_block(p if p is not None else self.settings())):
+            if p is None:
+                # as Situation does: a management range around the network's
+                # own range would let that range out on the LAN
+                p = dict(self.settings())
+                pol = self.policy if self.network_mode() not in ("", "own") else None
+                if pol is not None and pol.mesh:
+                    p["mgmt_subnets"] = " ".join(less_nets(subnets_of(p["mgmt_subnets"]), pol.mesh))
+            if self._load(self.fw.hard_block(p)):
                 return True
         except Exception as e:  # noqa: BLE001 — the rung below needs no input at all
             log(f"hard block could not be built: {e}")
@@ -6145,7 +6201,15 @@ class KillSwitch:
         self._arm_deadman()
         self._notify()
 
+    STUCK = ("disarmed, but its rules could not be removed and are still in force: "
+             "disarm again, or run kiwi-killswitch panic")
+
     def _disarm_now(self):
+        """True when the rules are gone. When they are not, the management
+        routes and the resolver settings stay as they were, for the rules that
+        are still there: without its route, the SSH session the rules let
+        through went into the tunnel and died. The reconcile tick tries the
+        tables again (retry_drop)."""
         self._cancel_watchdog()
         self._cancel_deadman()
         self.fw.open_before = None
@@ -6162,19 +6226,35 @@ class KillSwitch:
         self.cfg["armed"] = False
         self.cfg.unreadable = False
         self.cfg.save()
-        self._aux("dns", self.dns.clear)
-        self._aux("mgmt", self._del_mgmt_routes)
+        self._stuck = not gone
+        if gone:
+            self._let_go()
         self._split_now = None          # nothing is routed or asked through it now
         self._split_route = ""
         self.watch = ("", False, "")
         self.watch_exit = ("", False, "")
         self.finder.reset()
         self._status_disarmed()
-        if not gone:
-            self.status.update(enforcing=True, state="blocking",
-                               detail="disarmed, but its rules could not be removed and still "
-                                      "block everything: disarm again, or run kiwi-killswitchd --panic")
         self._uplink_opened(True)
+        return gone
+
+    def _let_go(self):
+        self._aux("dns", self.dns.clear)
+        self._aux("mgmt", self._del_mgmt_routes)
+
+    def retry_drop(self):
+        """Disarmed with tables that could not be removed: again, and once they
+        are gone, the rest of the disarm."""
+        if not self._stuck or self.on():
+            return
+        with self._gate_lock:
+            if not nft_drop_tables():
+                return
+        self._stuck = False
+        log("the rules that could not be removed are gone now")
+        self._let_go()
+        self._status_disarmed()
+        self._notify()
 
     def _status_disarmed(self):
         # clear the whole picture, not just `armed` — leaving the last-applied
@@ -6188,6 +6268,8 @@ class KillSwitch:
                            hardening=self.cfg["hardening"],
                            detail=("disarmed — set aside by panic until the network "
                                    "sends new settings" if self.aside() else "disarmed"))
+        if self._stuck:
+            self.status.update(enforcing=True, state="blocking", detail=self.STUCK)
         self.status.update(self._net_fields())
 
     def disarm(self):
@@ -6497,6 +6579,7 @@ class Service:
             self._check_policy()
             if not self.ks.on():
                 self._fp = ""             # no baseline while disarmed
+                self.ks.retry_drop()
                 return True
             # INVARIANT 7. The table can vanish under us at any moment — a stray
             # `nft flush ruleset`, another admin, a tool that owns the ruleset.
@@ -6612,6 +6695,14 @@ class Service:
                 var[k] = GLib.Variant("s", str(v))
         return GLib.Variant("(a{sv})", (var,))
 
+    def _stuck_why(self):
+        """Turned off, but the rules are still there: an error for the caller.
+        Answered as done, `kiwi-killswitch panic` printed "disarmed" and never
+        reached --panic, and the person stayed blocked by the way out."""
+        if not self.cfg["armed"] and self.ks._stuck:
+            raise RuntimeError("the kill switch's rules could not be removed and are still "
+                               "in force — try again, or run: kiwi-killswitch panic")
+
     def _dispatch(self, method, params):
         cfg = self.cfg
         if self.ks.held and method in ("Arm", "Disarm"):
@@ -6630,6 +6721,7 @@ class Service:
                 self.ks.request_mode("off")
             else:
                 self.ks.disarm()
+            self._stuck_why()
             return None
         if method == "SetMode":
             was_armed = cfg["armed"]
@@ -6638,6 +6730,7 @@ class Service:
                 # from off into a mode that arms: that is arming, and the
                 # deadman covers arming (as Arm does without a network)
                 self.ks._arm_deadman()
+            self._stuck_why()
             return None
         if method == "Apply":
             with cfg.change("the staged changes"):
@@ -6854,6 +6947,8 @@ def panic():
     cfg.unreadable = False
     why = "" if cfg.save() else cfg.unsaved
     gone = nft_drop_tables()
+    state = ("the rules are gone and this machine is NOT protected" if gone else
+             "the kill switch's rules could not be removed and still block")
     if not why:
         # ask the disk, not our memory: it is what the daemon will read
         try:
@@ -6862,17 +6957,16 @@ def panic():
         except Exception as e:  # noqa: BLE001 — unknown is not a yes
             why = f"the saved settings cannot be checked ({e})"
     if why:
-        log(f"PANIC: the rules are gone and this machine is NOT protected, but {why}. "
+        log(f"PANIC: {state}, but {why}. "
             "The daemon stays stopped, because it would block again at once, and so will "
             f"a reboot. Make {STATE_DIR} writable, then run --panic again")
         return 1
     r = run(["systemctl", "start", "kiwi-killswitchd.service"], timeout=60)
     if r.returncode != 0:
-        log("PANIC: the rules are gone and this machine is NOT protected, but the daemon did "
-            f"not start again — {r.stderr.strip() or 'see systemctl status kiwi-killswitchd'}")
+        log(f"PANIC: {state}, but the daemon did not start again — "
+            f"{r.stderr.strip() or 'see systemctl status kiwi-killswitchd'}")
         return 1
-    if not gone and (nft_present() or run(["nft", "list", "table", "netdev",
-                                           NETDEV_TABLE]).returncode == 0):
+    if not gone and nft_tables_left() != []:
         # (the daemon started disarmed tries again; it may have succeeded)
         log("PANIC: the kill switch's rules could not be removed and still block everything. "
             "Run --panic again")

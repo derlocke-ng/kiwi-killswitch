@@ -11,6 +11,8 @@ are the same in every app. An app adds its groups and further pages:
 
 from __future__ import annotations
 
+import threading
+
 from gi.repository import Adw, Gio, GLib, Gtk
 
 from . import geometry, icon
@@ -101,15 +103,19 @@ class Preferences(Adw.PreferencesDialog):
         except OSError as exc:
             self.toast(f"Not saved: {exc}")
             return
-        error = icon.apply(self.info, self.store)
+        error = icon.apply(self.info, self.store, cache=False)
+        threading.Thread(target=icon.refresh_cache, args=(self.info,), daemon=True).start()
         self._show_icon()
         if error:
             self.toast(f"Icon not changed: {error}")
 
     def _open_icons_folder(self, *_args) -> None:
         folder = self.info.icons_dir()
-        folder.mkdir(parents=True, exist_ok=True)
-        Gio.AppInfo.launch_default_for_uri(GLib.filename_to_uri(str(folder), None), None)
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            Gio.AppInfo.launch_default_for_uri(GLib.filename_to_uri(str(folder), None), None)
+        except (OSError, GLib.Error) as exc:
+            self.toast(f"Cannot open {folder}: {getattr(exc, 'message', None) or exc}")
 
     # ── Window ────────────────────────────────────────────────────────────
     def _build_window(self, jobs: bool) -> None:
@@ -139,11 +145,17 @@ class Preferences(Adw.PreferencesDialog):
                 subtitle="off: only the kiwi fills; the output opens if something fails",
                 active=self.store["kit.show_output"],
             )
-            output.connect(
-                "notify::active",
-                lambda row, _p: self.store.set("kit.show_output", row.get_active()),
-            )
+            output.connect("notify::active", self._on_show_output)
             group.add(output)
+
+    def _on_show_output(self, row, _param) -> None:
+        if row.get_active() == self.store["kit.show_output"]:
+            return
+        try:
+            self.store.set("kit.show_output", row.get_active())
+        except OSError as exc:
+            self.toast(f"Not saved: {exc}")
+            row.set_active(self.store["kit.show_output"])
 
     def toast(self, text: str) -> None:
         self.add_toast(Adw.Toast(title=GLib.markup_escape_text(text), timeout=4))

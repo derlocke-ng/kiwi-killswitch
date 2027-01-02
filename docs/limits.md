@@ -106,8 +106,8 @@ These have not been tested on real hardware yet:
   namespaces; the test LAN has IPv4 only.
 - A second physical network card. The tests used a virtual second uplink.
 - Looking up a VPN server's name over DNS-over-HTTPS against a real server.
-  Only the certificate check against 1.1.1.1, 9.9.9.9 and 8.8.8.8 was tested
-  from the test machine.
+  Only the lookups and the certificate check against 1.1.1.1 and 8.8.8.8 were
+  tested, from the workstation.
 - A trusted kiwi-node that really tunnels. The tests used the LAN's router in
   its place.
 - A kiwi-hotspot with real Wi-Fi.

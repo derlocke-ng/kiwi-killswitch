@@ -15,6 +15,7 @@ happened; see design/TODO.md.
 import errno
 import importlib.machinery
 import importlib.util
+import ipaddress
 import itertools
 import hashlib
 import json
@@ -1669,6 +1670,36 @@ def t_droptables():
         ks.disarm()
         check("...asked again, once it can: off", "kiwi_ks" not in tables() and ks.status["state"] == "off",
               str(ks.status))
+        # the way out's route: removed while the rules were still there, it sent
+        # the SSH session they let through into the tunnel
+        cfg, ks = fresh(mgmt_subnets="10.9.0.0/24")
+        ks.arm()
+        cfg["runtime"]["mgmt_routes"].append({"subnet": "10.9.0.0/24", "rule": True, "gw": "", "dev": ""})
+        ksd.run = stuck
+        ks.disarm()
+        ksd.run = ran
+        check("stuck, the management routes stay for the rules that are still there",
+              cfg["runtime"]["mgmt_routes"] and ks.status["state"] == "blocking", str(cfg["runtime"]))
+        ksd.run = stuck
+        ks.retry_drop()
+        ksd.run = ran
+        check("...the tick tries again, and while it cannot, nothing changes",
+              "kiwi_ks" in tables() and ks.status["state"] == "blocking" and ks._stuck)
+        ks.retry_drop()
+        check("...once it can: the tables, the routes and the status go as a disarm's",
+              "kiwi_ks" not in tables() and not cfg["runtime"]["mgmt_routes"]
+              and ks.status["state"] == "off" and not ks._stuck, f"{ks.status} {cfg['runtime']}")
+
+        def mute(cmd, **kw):
+            if cmd[:3] == ["nft", "list", "tables"]:
+                return subprocess.CompletedProcess(cmd, 124, "", "")
+            return ran(cmd, **kw)
+        ks.arm()
+        ksd.run = mute
+        gone = ksd.nft_drop_tables()
+        ksd.run = ran
+        check("an nft that cannot list the tables is not taken for \"they are gone\"", gone is False)
+        ks.disarm()
         ks.arm()
         ksd.run = stuck
         rc = ksd.panic()
@@ -1676,6 +1707,8 @@ def t_droptables():
         check("--panic while the table cannot be deleted: exit 1, and the log says why",
               rc == 1 and "kiwi_ks" in tables() and any("could not be removed" in line for line in LOG[-6:]),
               f"rc {rc} {LOG[-4:]}")
+        check("...and does not say the rules are gone", not any("rules are gone" in line for line in LOG[-6:]),
+              str(LOG[-6:]))
         rc = ksd.panic()
         check("...and 0 once it can", rc == 0 and "kiwi_ks" not in tables(), f"rc {rc} {LOG[-4:]}")
     finally:
@@ -1718,8 +1751,8 @@ def t_wayopen():
         check("a session that was open before the lock: still up", "two" in got and "bye" in got,
               f"{got!r} {chain('output')}")
         out = chain("output")
-        check("...let out by its own four numbers; the way in still lets only answers out",
-              re.search(r"ip saddr 10\.9\.0\.1 ip daddr 10\.9\.0\.2 tcp sport 22 tcp dport \d+ accept", out)
+        check("...let out by its own four numbers, never a SYN; the way in still lets only answers out",
+              re.search(r"ip saddr 10\.9\.0\.1 ip daddr 10\.9\.0\.2 tcp sport 22 tcp dport \d+ tcp flags ! syn accept", out)
               and "tcp sport 22 ct state established ct direction reply accept" in out, out)
         later = peer.popen("python3", "-c",
             "import socket,time\ns=socket.create_connection(('10.9.0.1',22),3)\ntime.sleep(4)")
@@ -1784,6 +1817,31 @@ def t_waymesh():
               f"{why} {sh('ip', 'rule')} {sh('ip', 'route')}")
         check("...the rest of the way in is on the LAN", dev("10.5.0.1") == "lan0"
               and dev("10.100.0.1") == "lan0" and dev("10.98.255.1") == "lan0", sh("ip", "rule"))
+        # Not locked, the management network is accepted as a whole, and that
+        # came before anything that keeps the mesh in its tunnel: with the
+        # tunnel down, the mesh went out on the LAN. (Locked, it only lets
+        # answers out.)
+        net_file(locked=False, modes=["full", "off"])
+        ks.load_policy()
+        ks.follow_policy()
+        mg = [ipaddress.ip_network(ln.split(" daddr ")[1].split()[0]) for ln in chain("output").splitlines()
+              if 'comment "mgmt"' in ln and " daddr " in ln]
+        check("...not locked, the rules go around it as well: no management accept covers the network's range",
+              mg and not any(ipaddress.ip_address(a) in n for n in mg for a in ("10.99.0.1", "10.99.250.3"))
+              and all(any(ipaddress.ip_address(a) in n for n in mg) for a in ("10.5.0.1", "10.100.0.1")),
+              f"{mg} {chain('output')}")
+        check("...and the config still says 10.0.0.0/8", cfg["mgmt_subnets"] == "10.0.0.0/8", cfg["mgmt_subnets"])
+        with ks._lock:
+            ks._load_fallback()
+        mg = [ipaddress.ip_network(ln.split(" daddr ")[1].split()[0]) for ln in chain("output").splitlines()
+              if 'comment "mgmt"' in ln and " daddr " in ln]
+        check("...the hard block, when a ruleset fails, goes around it too",
+              mg and not any(ipaddress.ip_address("10.99.0.1") in n for n in mg)
+              and any(ipaddress.ip_address("10.5.0.1") in n for n in mg), f"{mg} {chain('output')}")
+        ks.sync()
+        net_file(locked=True, modes=["full", "off"])
+        ks.load_policy()
+        ks.follow_policy()
         put("mgmt_subnets", "")
         check("...taken back: no rule and no pin of ours left", "lookup main" not in
               sh("ip", "rule", "show", "priority", str(ksd.MGMT_RULE_PRIO))
@@ -2398,7 +2456,8 @@ def t_netlocked():
                      ("hardening", "standard"), ("developer_mode", "1"), ("deadman_sec", "60"),
                      ("vpn", "other-vpn"), ("dns_mode", "custom"),
                      ("doh_servers", "203.0.113.77"), ("doh_path", "/q")):
-        check(f"...SetPending {key}={val}", "set by your network" in
+        said = "the default is used" if key in ("doh_servers", "doh_path") else "set by your network"
+        check(f"...SetPending {key}={val}", said in
               raised(svc._dispatch, "SetPending", V("(ss)", (key, val))) and key not in cfg["pending"])
     check("...but not what keeps it closed: hardening paranoid, inbound ports",
           not raised(svc._dispatch, "SetPending", V("(ss)", ("hardening", "paranoid")))
@@ -2891,7 +2950,10 @@ def t_forall():
               or os.stat(os.path.join(d, n)).st_mode & 0o022]
     check("...everyone can read it, only root can write it, with a strict umask as well", not closed, str(closed[:6]))
     text = open("/usr/local/bin/kiwi-killswitch-settings").read()
-    check("...the launcher runs that copy", 'PYTHONPATH="/usr/local/lib/kiwi-killswitch' in text
+    line = next((ln for ln in text.splitlines() if ln.startswith("export PYTHONPATH=")), "")
+    got = subprocess.run(["bash", "-c", f"{line}; echo \"$PYTHONPATH\""], capture_output=True, text=True,
+                         env=dict(os.environ, PYTHONPATH="/theirs")).stdout.strip()
+    check("...the launcher runs that copy", got == "/usr/local/lib/kiwi-killswitch:/theirs"
           and "$HOME" not in text and home not in text and os.access("/usr/local/bin/kiwi-killswitch-settings", os.X_OK), text)
     r = subprocess.run([sys.executable, "-P", "-c", "from kiwi_killswitch import INFO; print(INFO.stock_icon)"], cwd="/",
                        env=dict(env, PYTHONPATH="/usr/local/lib/kiwi-killswitch"), capture_output=True, text=True)
@@ -3284,8 +3346,12 @@ def t_netsettings():
                 FAKE["calls"].clear()
                 why = raised(svc._dispatch, "SetPending", V("(ss)", (key, value)))
                 if e == R:
+                    # the network's file has no DoH setting: the default is
+                    # used there, and the reason says so, not "set by"
+                    said = ("the default is used" if key in ("doh_servers", "doh_path")
+                            else "set by your network")
                     check(f"{key}={value} — {case}: refused, with the reason",
-                          "set by your network" in why and key not in cfg["pending"], why)
+                          said in why and key not in cfg["pending"], why)
                 else:
                     kind, pred = e
                     if not why:
@@ -4052,6 +4118,14 @@ def t_failclosed():
           and any("dns step failed" in line for line in LOG))
 
     # ---- the config file ----
+    # save() writes every key: the old DoH default is in every file as if chosen
+    for saved, want in (("1.1.1.1 9.9.9.9", "1.1.1.1 8.8.8.8"), ("9.9.9.9", "9.9.9.9"),
+                        ("1.1.1.1 9.9.9.9#dns.quad9.net", "1.1.1.1 9.9.9.9#dns.quad9.net")):
+        fresh()
+        with open(ksd.CONFIG_JSON, "w") as fh:
+            json.dump({"doh_servers": saved}, fh)
+        got = ksd.Config()["doh_servers"]
+        check(f"doh_servers {saved!r} in the file: {want!r} in effect", got == want, got)
     ksd.nft_drop_tables()
     cfg, ks = fresh(armed=True, mgmt_subnets="192.168.0.0/16")
     with open(ksd.CONFIG_JSON, "w") as fh:
@@ -5922,7 +5996,7 @@ def t_moved():
         out = chain("output")
         # (a locked computer asks the default DoH servers, whatever its own settings say)
         check("20 s later it is looked for: the daemon's lookups get out, by their mark", F.looking == ["a"]
-              and "meta mark 0x6b776e73 ip daddr { 1.1.1.1, 9.9.9.9 } tcp dport 443 accept" in out, out)
+              and "meta mark 0x6b776e73 ip daddr { 1.1.1.1, 8.8.8.8 } tcp dport 443 accept" in out, out)
         check("...the person reads it", ks.status["detail"].endswith("so nothing gets through — looking for the new address of a"),
               ks.status["detail"])
         got = others()
@@ -5973,7 +6047,7 @@ def t_moved():
             cfg[k] = v
             check(f"...with {k} {v} too", due()["network_master_found"] == "a 203.0.113.60", str(ks.status))
         rs = sh("nft", "list", "table", "netdev", ksd.NETDEV_TABLE)
-        check("...Paranoid's layer lets out the same and nothing else", "meta mark 0x6b776e73 ip daddr { 1.1.1.1, 9.9.9.9 } tcp dport 443" in rs
+        check("...Paranoid's layer lets out the same and nothing else", "meta mark 0x6b776e73 ip daddr { 1.1.1.1, 8.8.8.8 } tcp dport 443" in rs
               and "meta mark 0x0000cc4d ip daddr 203.0.113.60 udp dport 51820" in rs, rs)
         cfg["strict_input"], cfg["hardening"] = False, "strict"
 
@@ -5992,6 +6066,8 @@ def t_moved():
         took = time.monotonic() - t
         check("no server at all: the daemon goes on meanwhile, and asks again later", took < 3 and turn()["network_master_found"] == ""
               and F._timer != 0 and F.looking == ["a"], str(took))
+        check("...the address the master had stays open meanwhile: nobody is locked out by a DoH server nobody reaches",
+              f"ip daddr {NEW} udp dport 51820 accept comment \"vpn endpoint\"" in chain("output"), chain("output"))
         srv = serve_()
 
         # when not to
@@ -6513,6 +6589,21 @@ def t_churn():
         ks.resolver.resolve("vpn.example.com")
     check("a hostname endpoint is not re-resolved on every apply", len(asked) == 2, str(len(asked)))
 
+    # a firewall drops both DoH servers while armed: the addresses known from before
+    def dropped(*a):
+        raise OSError("timed out")
+    ks.resolver._asked.clear()
+    ks.resolver._doh_query = dropped
+    keep = ksd.nft_present
+    ksd.nft_present = lambda *a, **k: True          # armed: the system's resolver is shut
+    try:
+        got = ks.resolver.resolve("vpn.example.com")
+        check("no DoH server answers while armed: the server's addresses known from before are used",
+              got == ["198.51.100.7"] and any("using 1 cached" in line for line in LOG), str(got))
+        check("...and kept for the next time", cfg["endpoint_cache"]["vpn.example.com"] == ["198.51.100.7"])
+    finally:
+        ksd.nft_present = keep
+
 
 def t_monitor():
     from gi.repository import GLib
@@ -6604,13 +6695,19 @@ def t_monitor():
 
 def t_dbus():
     """The real Service, on a private session bus, driven like a client would."""
-    child = subprocess.Popen([sys.executable, "-B", __file__, "_serve"])
+    stuck = os.path.join(SCR, "stuck")
+    child = subprocess.Popen([sys.executable, "-B", __file__, "_serve"], env=dict(os.environ, LAB_STUCK=stuck))
     dest, obj = ksd.BUS_NAME, ksd.OBJ_PATH
 
     def call(method, *args):
         r = subprocess.run(["gdbus", "call", "--session", "-d", dest, "-o", obj,
                             "-m", f"{dest}.{method}", *args], capture_output=True, text=True)
         return r.returncode, (r.stdout + r.stderr).strip()
+
+    def cli(*args):
+        r = subprocess.run(["bash", os.path.join(HERE, "..", "bin", "kiwi-killswitch"), *args], capture_output=True,
+                           text=True, env=dict(os.environ, KIWI_KILLSWITCH_BUS="--session"))
+        return r.returncode, r.stdout.strip(), r.stderr.strip()
 
     try:
         for _ in range(50):
@@ -6651,6 +6748,35 @@ def t_dbus():
               "kiwi_ks" in tables() and "'enforcing': <true>" in call("GetStatus")[1], call("GetStatus")[1])
         check("Disarm works", call("Disarm")[0] == 0 and "'state': <'off'>" in call("GetStatus")[1]
               and our_rules() == [], call("GetStatus")[1] + str(our_rules()))
+
+        # rules that cannot be removed: Disarm answered "done", so `panic`
+        # printed "disarmed" and never reached --panic, the way out. Its
+        # --panic here is a stand-in: /usr/local/sbin of this namespace only.
+        sbin = os.path.realpath("/usr/local/sbin")
+        fake = os.path.join(SCR, "sbin")
+        os.makedirs(fake, exist_ok=True)
+        with open(os.path.join(fake, "kiwi-killswitchd"), "w") as fh:
+            fh.write("#!/bin/sh\necho \"stand-in $*\"\n")
+        os.chmod(os.path.join(fake, "kiwi-killswitchd"), 0o755)
+        sh("mount", "--bind", fake, sbin)
+        try:
+            call("Arm", "")
+            open(stuck, "w").close()
+            rc, out, err = cli("disarm")
+            check("CLI disarm while the rules cannot be removed: exit 1, and why", rc == 1
+                  and "could not be removed" in err and "disarmed" not in out, f"{rc} {out} {err}")
+            check("...and the status says so", "'state': <'blocking'>" in call("GetStatus")[1]
+                  and "kiwi_ks" in tables(), call("GetStatus")[1])
+            rc, out, err = cli("panic")
+            check("CLI panic: on to --panic, not \"disarmed\"", "stand-in --panic" in out
+                  and "disarmed" not in out and "tearing it down directly" in err, f"{rc} {out} {err}")
+        finally:
+            sh("umount", sbin)
+            if os.path.exists(stuck):
+                os.unlink(stuck)
+        rc, out, err = cli("disarm")
+        check("...once they can go: disarmed", rc == 0 and out == "disarmed" and our_rules() == []
+              and "'state': <'off'>" in call("GetStatus")[1], f"{rc} {out} {err}")
         rc, out = subprocess.getstatusoutput(
             f"gdbus introspect --session -d {dest} -o {obj} | grep -cE '^ +(Arm|GetStatus|Changed)\\('")
         check("introspection lists the interface", out.strip() == "3", out)
@@ -6705,6 +6831,14 @@ def serve(fast=False):
         # a file change has to reach the daemon even where inotify does not
         # work (a user namespace may have none to spare): tick every second
         ksd.RECONCILE_SEC = 1
+    if os.environ.get("LAB_STUCK"):
+        ran = ksd.run
+
+        def stuck(cmd, **kw):
+            if cmd[:3] == ["nft", "delete", "table"] and os.path.exists(os.environ["LAB_STUCK"]):
+                return subprocess.CompletedProcess(cmd, 1, "", "Device or resource busy")
+            return ran(cmd, **kw)
+        ksd.run = stuck
     if os.environ.get("LAB_NO_NM"):
         class NoNM:
             def __init__(self, *_a):
@@ -6733,13 +6867,39 @@ def t_sysinstall():
     stub = os.path.join(box, "stubs")
     repo = os.path.join(HERE, "..")
     shutil.rmtree(box, ignore_errors=True)
-    for d in list(binds) + ["stubs"]:
+    for d in list(binds) + ["stubs", "state"]:
         os.makedirs(os.path.join(box, d))
     for d in ("bin", "sbin"):
         os.makedirs(os.path.join(box, "usrlocal", d))
-    for name, body in (("systemctl", f'echo "systemctl $*" >> {calls}\n[ "$1" = is-active ] && exit 3\nexit 0'),
+    st = os.path.join(box, "state")
+    # systemctl show: the daemon's process, from st/pids ("4242 4343": the first
+    # asking gets 4242, every later one 4343; none: 0, nothing runs). The CLI's
+    # status answers from the st/answer_at-th asking on (none: never). sleep
+    # takes no time but moves a clock of the lab's (st/clock, in hundredths),
+    # and `date +%s` reads that one: five minutes of waiting are some seconds.
+    # st/hang: each asking takes 5 s of that clock; st/hang_real: the first one
+    # hangs for real, as a daemon that owns the name and answers nothing.
+    # st/full: writing the previous version back fails, as on a full disk.
+    # st/stuck: nft cannot delete a table.
+    for name, body in (("systemctl", f'echo "systemctl $*" >> {calls}\n[ "$1" = is-active ] && exit 3\n'
+                                     f'if [ "$1" = show ]; then n=$(($(cat {st}/shows 2>/dev/null || echo 0) + 1)); '
+                                     f'echo $n > {st}/shows; set -- $(cat {st}/pids 2>/dev/null || echo 0); '
+                                     'while [ $# -gt 1 ] && [ $n -gt 1 ]; do shift; n=$((n - 1)); done; echo $1; fi\nexit 0'),
                        ("busctl", f'echo "busctl $*" >> {calls}\nexit 0'),
-                       ("nft", f'echo "nft $*" >> {calls}\nexec /usr/sbin/nft "$@"')):
+                       ("nft", f'echo "nft $*" >> {calls}\n'
+                               f'[ -e {st}/stuck ] && [ "$1 $2" = "delete table" ] && exit 1\nexec /usr/sbin/nft "$@"'),
+                       ("sleep", f'c=$(cat {st}/clock 2>/dev/null || echo 0)\ncase "$1" in 0.25) d=25;; *) d=$((${{1%%.*}} * 100));; esac\n'
+                                 f'echo $((c + d)) > {st}/clock\nexit 0'),
+                       ("date", f'if [ "$1" = +%s ]; then echo $(($(cat {st}/clock 2>/dev/null || echo 0) / 100)); exit 0; fi\n'
+                                'exec /usr/bin/date "$@"'),
+                       ("install", f'if [ -e {st}/full ]; then case "$2" in */kiwi-killswitch-update.*/policy) ;; '
+                                   '*/kiwi-killswitch-update.*) echo half > "$3"; exit 1;; esac; fi\nexec /usr/bin/install "$@"'),
+                       ("python3", f'if [ "$1 $2 $4 $5" = "-I -c kv GetStatus" ]; then n=$(($(cat {st}/asks 2>/dev/null || echo 0) + 1)); '
+                                   f'echo $n > {st}/asks; a=$(cat {st}/answer_at 2>/dev/null || echo 0); '
+                                   f'[ -e {st}/hang_real ] && [ $n = 1 ] && exec /usr/bin/sleep 60; '
+                                   f'[ -e {st}/hang ] && echo $(($(cat {st}/clock 2>/dev/null || echo 0) + 500)) > {st}/clock; '
+                                   '[ "$a" -gt 0 ] && [ "$n" -ge "$a" ] && { echo "state = protected"; exit 0; }; exit 1; fi\n'
+                                   'exec /usr/bin/python3 "$@"')):
         with open(os.path.join(stub, name), "w") as fh:
             fh.write(f"#!/bin/sh\n{body}\n")
         os.chmod(os.path.join(stub, name), 0o755)
@@ -6747,9 +6907,15 @@ def t_sysinstall():
     env = {k: v for k, v in os.environ.items() if not k.startswith("DBUS_")}
     env.update(PATH=f"{stub}:/usr/sbin:/usr/bin:/sbin:/bin", KIWI_SCOPE="system")
 
-    def inst(action):
+    def inst(action, answer_at=0, pids="", *marks):
         with open(calls, "w"):
             pass
+        for f in os.listdir(st):
+            os.unlink(os.path.join(st, f))
+        for f, v in (("answer_at", answer_at), ("pids", pids)) + tuple((m, 1) for m in marks):
+            if v:
+                with open(os.path.join(st, f), "w") as fh:
+                    fh.write(f"{v}\n")
         r = subprocess.run(["unshare", "-m", "--propagation", "private", "bash", "-euc",
                             mounts + f'exec bash {repo}/install.sh {action}'],
                            env=env, capture_output=True, text=True, timeout=120)
@@ -6783,9 +6949,22 @@ def t_sysinstall():
 
     # an update from a version that answered to one that does not: the
     # computer was left with a daemon nobody can reach, and "installed"
-    for p_, text in ((daemon, "#!/bin/sh\n# old daemon\nexit 0\n"), (cli, "#!/bin/sh\nexit 0\n"),
-                     (conf, "<!-- old policy -->\n"), (unit, "[Service]\n# old unit\n")):
-        old(p_, text, 0o644 if p_ in (conf, unit) else 0o755)
+    def olds():
+        for p_, text in ((daemon, "#!/bin/sh\n# old daemon\nexit 0\n"), (cli, "#!/bin/sh\nexit 0\n"),
+                         (conf, "<!-- old policy -->\n"), (unit, "[Service]\n# old unit\n")):
+            old(p_, text, 0o644 if p_ in (conf, unit) else 0o755)
+
+    def rolled_back(rc):
+        return rc != 0 and "# old daemon" in open(path(daemon)).read()
+
+    # the rules of the computer while all of it happens: the update never
+    # touches them, and the daemon that stops leaves them in the kernel
+    with open(os.path.join(box, "rules.nft"), "w") as fh:
+        fh.write("table inet kiwi_ks { chain output { type filter hook output priority -10; policy drop; }; }\n")
+    sh("nft", "-f", os.path.join(box, "rules.nft"))
+    rules = sh("nft", "list", "table", "inet", "kiwi_ks")
+    check("(the rules of the computer are loaded)", "kiwi_ks" in tables() and "policy drop" in rules, rules)
+    olds()
     rc, out, log_ = inst("update")
     check("an update whose new daemon does not answer: the previous version is put back, and it says so",
           rc != 0 and "# old daemon" in open(path(daemon)).read() and open(path(cli)).read() == "#!/bin/sh\nexit 0\n"
@@ -6793,10 +6972,57 @@ def t_sysinstall():
           and os.stat(path(daemon)).st_mode & 0o777 == 0o755, f"rc {rc} {out[-500:]}")
     check("...and the previous daemon is started again", log_.count("restart kiwi-killswitchd.service") == 2
           and "daemon-reload" in log_.split("restart kiwi-killswitchd.service")[1], log_)
+    check("...the blocking stays in force all the while: no rule is touched", "nft " not in log_
+          and sh("nft", "list", "table", "inet", "kiwi_ks") == rules, log_)
+
+    # a slow machine: the new daemon answers after 50 s. It was taken back
+    # after 30, at every update, so the update never arrived
+    olds()
+    rc, out, log_ = inst("update", answer_at=200, pids="4242")
+    check("a new daemon still starting after 30 s is waited for, and it is the update",
+          rc == 0 and open(path(daemon)).read() == new_daemon and "still starting" in out
+          and log_.count("restart kiwi-killswitchd.service") == 1, f"rc {rc} {out[-500:]}")
+    olds()
+    rc, out, log_ = inst("update", pids="4242 4343")
+    check("...one that was started again meanwhile is not: it failed, and the previous version is back",
+          rolled_back(rc) and "nft " not in log_, f"rc {rc} {out[-400:]}")
+    olds()
+    rc, out, log_ = inst("update", pids="4242")
+    def waited():
+        return int(open(os.path.join(st, "clock")).read()) / 100
+
+    check("...nor one silent for five minutes", rolled_back(rc) and 300 <= waited() < 301,
+          f"rc {rc} {waited()} s {out[-400:]}")
+    # a daemon that owns the name and answers nothing: each asking waited for
+    # the bus's 30 s, and the five minutes were more than an hour
+    olds()
+    t0 = time.time()
+    rc, out, log_ = inst("update", 0, "4242", "hang", "hang_real")
+    check("...nor one that owns the name and hangs: each asking ends after 5 s, and it is taken back "
+          "after five minutes by the clock", rolled_back(rc) and time.time() - t0 < 30 and 300 <= waited() < 310,
+          f"rc {rc} {time.time() - t0:.0f} s real, {waited()} s {out[-400:]}")
+    check("the blocking is still the same", sh("nft", "list", "table", "inet", "kiwi_ks") == rules)
+    sh("nft", "delete", "table", "inet", "kiwi_ks")
     left = [f for d in ("usrlocal/bin", "usrlocal/sbin", "dbus", "units")
             for f in os.listdir(os.path.join(box, d)) if f.startswith(".") or f.endswith((".new", ".tmp"))]
     check("...no half-written file is left beside them", not left and not [
           f for f in os.listdir(os.path.join(box, "run")) if "update" in f], str(left))
+
+    # the disk is full while the previous version goes back: the half-written
+    # file took the good one's place, and then the copies were deleted
+    olds()
+    rc, out, log_ = inst("update", 0, "", "full")
+    kept = [os.path.join(box, "run", f) for f in os.listdir(os.path.join(box, "run")) if "update" in f]
+    check("a full disk while the previous version goes back: no half-written file takes a good one's place",
+          rc != 0 and open(path(daemon)).read() == new_daemon
+          and not [f for d in ("usrlocal/bin", "usrlocal/sbin", "dbus", "units")
+                   for f in os.listdir(os.path.join(box, d)) if f.endswith(".new")], f"rc {rc} {out[-400:]}")
+    check("...and the copies of the previous version are kept, and it says where",
+          len(kept) == 1 and "# old daemon" in open(os.path.join(kept[0], "kiwi-killswitchd")).read()
+          and f"kept in {kept[0].replace(os.path.join(box, 'run'), '/run')}" in out
+          and "not back in full" in out, f"{kept} {out}")
+    for k in kept:
+        shutil.rmtree(k)
 
     # uninstall while neither the daemon nor its panic answers: the tables were
     # deleted while the daemon still ran, which put them back, and then it stopped
@@ -6808,6 +7034,18 @@ def t_sysinstall():
     drop = next((i for i, x in enumerate(lines) if x.startswith("nft delete table inet kiwi_ks")), -1)
     check("uninstall with a daemon that answers nothing: stopped before its tables go",
           rc == 0 and 0 <= stop < drop and not os.path.exists(path(daemon)), log_)
+
+    # rules that cannot be removed: the daemon and the command that remove
+    # them were deleted anyway, and the computer stayed blocked
+    old(daemon, "#!/bin/sh\nexit 0\n")
+    old(cli, "#!/bin/sh\nexit 0\n")
+    sh("nft", "-f", os.path.join(box, "rules.nft"))
+    check("(loaded again)", "kiwi_ks" in tables())
+    rc, out, log_ = inst("uninstall", 0, "", "stuck")
+    check("uninstall while the rules cannot be removed: nothing is uninstalled, and it says what to run",
+          rc != 0 and os.path.exists(path(daemon)) and os.path.exists(path(cli))
+          and "nothing was uninstalled" in out and "--panic" in out, f"rc {rc} {out[-300:]} LOG {log_}")
+    sh("nft", "delete", "table", "inet", "kiwi_ks")
 
 
 def t_install():

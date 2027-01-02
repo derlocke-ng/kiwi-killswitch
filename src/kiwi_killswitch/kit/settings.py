@@ -14,6 +14,7 @@ The kit's own keys start with "kit." (icon, output pane).
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +26,20 @@ KIT_DEFAULTS = {
     "kit.icon_style": "classic",
     "kit.show_output": True,  # open the output pane when a job starts
 }
+
+
+def replace_text(path: Path, text: str) -> None:
+    """Write path in one step: a full disk or a kill leaves the old file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        with tmp.open("w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 class Store:
@@ -50,8 +65,6 @@ class Store:
     def set(self, key: str, value: Any) -> None:
         if key not in self.defaults:
             raise KeyError(key)
-        self._data[key] = value
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self._data, indent=2, sort_keys=True) + "\n")
-        tmp.replace(self.path)
+        data = {**self._data, key: value}
+        replace_text(self.path, json.dumps(data, indent=2, sort_keys=True) + "\n")
+        self._data = data  # only what is on disk: an OSError leaves the old value
