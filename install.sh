@@ -37,6 +37,8 @@ APP_ID="eu.kiwinetwork.KiwiKillSwitch"
 # here looked exactly like "the daemon is not answering".
 CLI=/usr/local/bin/kiwi-killswitch
 DAEMON=/usr/local/sbin/kiwi-killswitchd
+BUS_CONF="/etc/dbus-1/system.d/$BUS_NAME.conf"
+UNIT_DIR=/etc/systemd/system
 FOR_ALL=/etc/kiwi-killswitch/gui-for-all
 ALL_LIB=/usr/local/lib/kiwi-killswitch
 ALL_BIN=/usr/local/bin/kiwi-killswitch-settings
@@ -45,6 +47,17 @@ ALL_DATA=/usr/local/share
 say()  { printf ':: %s\n' "$*"; }
 warn() { printf 'warning: %s\n' "$*" >&2; }
 die()  { printf 'error: %s\n' "$*" >&2; exit 1; }
+
+# put <mode> <source> <target>: the new file beside the old one, then one
+# rename. An update cut short (a full disk, a kill) leaves the one or the
+# other in place, never half of a file.
+put() {
+    local tmp
+    tmp="$(dirname "$3")/.$(basename "$3").new"
+    mkdir -p "$(dirname "$3")"
+    install -m"$1" "$2" "$tmp"
+    mv -f "$tmp" "$3"
+}
 
 # The admin group this distribution uses: wheel on Fedora, Arch, openSUSE and
 # Alpine; sudo on Debian and Ubuntu, which have no wheel group. The bus policy
@@ -76,24 +89,31 @@ gui_files() {
     local lib="$1" bin="$2" data="$3" f
     mkdir -p "$lib/data" "$(dirname "$bin")" "$data/gnome-shell/extensions/$EXT_UUID"
     for f in extension.js metadata.json; do
-        install -m644 "$SRC/extension/$f" "$data/gnome-shell/extensions/$EXT_UUID/$f"
+        put 644 "$SRC/extension/$f" "$data/gnome-shell/extensions/$EXT_UUID/$f"
     done
-    rm -rf "${lib:?}/kiwi_killswitch"
-    cp -r "$SRC/src/kiwi_killswitch" "$lib/kiwi_killswitch"
-    find "$lib" -name __pycache__ -type d -prune -exec rm -rf {} +
+    # the new copy complete beside the old one first, then swapped: the old
+    # one was deleted before the copy, and a copy that failed left no app
+    rm -rf "${lib:?}/.kiwi_killswitch.new" "${lib:?}/.kiwi_killswitch.old"
+    cp -r "$SRC/src/kiwi_killswitch" "$lib/.kiwi_killswitch.new"
+    find "$lib/.kiwi_killswitch.new" -name __pycache__ -type d -prune -exec rm -rf {} +
     # readable for everybody, whatever the umask and the source's modes were
-    chmod -R u=rwX,go=rX "$lib/kiwi_killswitch"
+    chmod -R u=rwX,go=rX "$lib/.kiwi_killswitch.new"
+    if [[ -d $lib/kiwi_killswitch ]]; then mv "$lib/kiwi_killswitch" "$lib/.kiwi_killswitch.old"; fi
+    mv "$lib/.kiwi_killswitch.new" "$lib/kiwi_killswitch"
+    rm -rf "${lib:?}/.kiwi_killswitch.old"
     # the stock icon, kept for "back to the stock icon" in Preferences
-    install -m644 "$SRC/data/kiwi-killswitch.svg" "$lib/data/kiwi-killswitch.svg"
+    put 644 "$SRC/data/kiwi-killswitch.svg" "$lib/data/kiwi-killswitch.svg"
     # -P: a folder named like the package in the current directory must not
     # stand in for it
-    cat > "$bin" <<EOW
+    cat > "$bin.new" <<EOW
 #!/usr/bin/env bash
 export PYTHONPATH="$lib\${PYTHONPATH:+:\$PYTHONPATH}"
 exec python3 -P -m kiwi_killswitch.ui "\$@"
 EOW
-    chmod 755 "$bin"
-    install -Dm644 "$SRC/data/kiwi-killswitch.desktop" "$data/applications/$APP_ID.desktop"
+    chmod 755 "$bin.new"
+    mv -f "$bin.new" "$bin"
+    mkdir -p "$data/applications"
+    put 644 "$SRC/data/kiwi-killswitch.desktop" "$data/applications/$APP_ID.desktop"
 }
 
 gui_files_remove() {
@@ -145,41 +165,79 @@ private_files() {
     done
 }
 
-sys_install() {
-    sys_preflight
-    say "installing kiwi-killswitchd (root daemon) + D-Bus service"
-    install -Dm755 "$SRC/daemon/kiwi-killswitchd" "$DAEMON"
-    install -Dm755 "$SRC/bin/kiwi-killswitch"     "$CLI"
-    local grp
-    grp="$(admin_group)" || { grp=""; warn "no wheel, sudo or admin group — only root can control the daemon"; }
-    # the shipped policy names wheel; write this machine's admin group instead
-    # (no group at all: drop that <policy> block, root keeps its own)
-    mkdir -p /etc/dbus-1/system.d
-    if [[ -n $grp ]]; then
-        sed "s/<policy group=\"wheel\">/<policy group=\"$grp\">/" "$SRC/data/dbus/$BUS_NAME.conf" \
-            > "/etc/dbus-1/system.d/$BUS_NAME.conf"
-    else
-        sed '/<policy group="wheel">/,/<\/policy>/d' "$SRC/data/dbus/$BUS_NAME.conf" \
-            > "/etc/dbus-1/system.d/$BUS_NAME.conf"
-    fi
-    chmod 644 "/etc/dbus-1/system.d/$BUS_NAME.conf"
-    say "passwordless control for members of '${grp:-<none>}' (D-Bus policy)"
-    install -Dm644 "$SRC/data/systemd/kiwi-killswitchd.service" \
-        /etc/systemd/system/kiwi-killswitchd.service
-    install -Dm644 "$SRC/data/systemd/kiwi-killswitch-boot.service" \
-        /etc/systemd/system/kiwi-killswitch-boot.service
-    install -dm755 /etc/kiwi-killswitch
-    [[ -f /etc/kiwi-killswitch/config.json ]] || \
-        (umask 077 && printf '{}\n' > /etc/kiwi-killswitch/config.json)
-    private_files
+# The root files an update replaces. Kept aside until the new daemon answers:
+# one that does not was left running, nobody could reach it, and the update
+# said "installed".
+SYS_FILES=("$DAEMON" "$CLI" "$BUS_CONF" "$UNIT_DIR/kiwi-killswitchd.service"
+           "$UNIT_DIR/kiwi-killswitch-boot.service")
+PREV=""
 
-    # The system bus must reload to honour the new policy (passwordless wheel).
+answers() {
+    # (3: it answers, and refuses the network's file)
+    [[ -x $CLI ]] || return 1
+    "$CLI" status >/dev/null 2>&1 || [[ $? == 3 ]]
+}
+
+bus_reload() {
     # ReloadConfig is the canonical trigger and works for dbus-daemon AND
     # dbus-broker; the systemctl calls are only a fallback for odd setups.
     busctl call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus \
         ReloadConfig 2>/dev/null \
         || systemctl reload dbus-broker 2>/dev/null \
         || systemctl reload dbus 2>/dev/null || true
+}
+
+# Put back what the update replaced, and start it. Also on the way out of an
+# update that stopped half-way (the EXIT trap).
+roll_back() {
+    set +e
+    local f
+    [[ -n $PREV && -d $PREV ]] || return 0
+    for f in "${SYS_FILES[@]}"; do
+        [[ -f "$PREV/$(basename "$f")" ]] && put "$(stat -c %a "$PREV/$(basename "$f")")" \
+            "$PREV/$(basename "$f")" "$f"
+    done
+    rm -rf "$PREV"
+    PREV=""
+    bus_reload
+    systemctl daemon-reload
+    systemctl restart kiwi-killswitchd.service
+}
+
+sys_install() {
+    sys_preflight
+    say "installing kiwi-killswitchd (root daemon) + D-Bus service"
+    local was=0 f
+    answers && was=1
+    PREV="$(mktemp -d /run/kiwi-killswitch-update.XXXXXX)"
+    for f in "${SYS_FILES[@]}"; do
+        if [[ -f $f ]]; then cp -p "$f" "$PREV/"; fi
+    done
+    trap 'rc=$?; (( rc )) && roll_back; exit $rc' EXIT
+    put 755 "$SRC/daemon/kiwi-killswitchd" "$DAEMON"
+    put 755 "$SRC/bin/kiwi-killswitch"     "$CLI"
+    local grp
+    grp="$(admin_group)" || { grp=""; warn "no wheel, sudo or admin group — only root can control the daemon"; }
+    # the shipped policy names wheel; write this machine's admin group instead
+    # (no group at all: drop that <policy> block, root keeps its own)
+    if [[ -n $grp ]]; then
+        sed "s/<policy group=\"wheel\">/<policy group=\"$grp\">/" "$SRC/data/dbus/$BUS_NAME.conf" \
+            > "$PREV/policy"
+    else
+        sed '/<policy group="wheel">/,/<\/policy>/d' "$SRC/data/dbus/$BUS_NAME.conf" \
+            > "$PREV/policy"
+    fi
+    put 644 "$PREV/policy" "$BUS_CONF"
+    say "passwordless control for members of '${grp:-<none>}' (D-Bus policy)"
+    put 644 "$SRC/data/systemd/kiwi-killswitchd.service" "$UNIT_DIR/kiwi-killswitchd.service"
+    put 644 "$SRC/data/systemd/kiwi-killswitch-boot.service" "$UNIT_DIR/kiwi-killswitch-boot.service"
+    install -dm755 /etc/kiwi-killswitch
+    [[ -f /etc/kiwi-killswitch/config.json ]] || \
+        (umask 077 && printf '{}\n' > /etc/kiwi-killswitch/config.json)
+    private_files
+
+    # The system bus must reload to honour the new policy (passwordless wheel).
+    bus_reload
 
     systemctl daemon-reload
     systemctl enable kiwi-killswitch-boot.service 2>/dev/null || true
@@ -190,12 +248,20 @@ sys_install() {
     # first CLI or GUI call fail for no visible reason. Wait for a real method
     # call to succeed, not merely for the name to appear: those are different
     # moments, and only the second one means the daemon is usable.
+    # (longer before an update is taken back: a first lookup of a VPN server's
+    # name can hold a starting daemon up for some seconds)
     local ready=0
-    for _ in $(seq 40); do
-        # (3: it answers, and refuses the network's file)
-        if "$CLI" status >/dev/null 2>&1 || [[ $? == 3 ]]; then ready=1; break; fi
+    for _ in $(seq $(( was ? 120 : 40 ))); do
+        if answers; then ready=1; break; fi
         sleep 0.25
     done
+    if (( ! ready && was )); then
+        warn "the new daemon is not answering on $BUS_NAME — putting the previous version back"
+        roll_back
+        die "update not installed; the previous version runs again — check: journalctl -u kiwi-killswitchd"
+    fi
+    rm -rf "$PREV"
+    PREV=""
     if (( ! ready )); then
         warn "the daemon is not answering on $BUS_NAME — check: journalctl -u kiwi-killswitchd"
     fi
@@ -240,15 +306,16 @@ sys_uninstall() {
             "$DAEMON" --panic >/dev/null 2>&1 || true
         fi
     fi
-    nft delete table inet kiwi_ks 2>/dev/null || true
-    nft delete table netdev kiwi_ks_egress 2>/dev/null || true
-
+    # Stopped before its tables go: a daemon still running put them back
+    # (TableMonitor), and stopped a moment later it left them loaded.
     systemctl disable --now kiwi-killswitchd.service 2>/dev/null || true
     systemctl disable --now kiwi-killswitch-boot.service 2>/dev/null || true
+    nft delete table inet kiwi_ks 2>/dev/null || true
+    nft delete table netdev kiwi_ks_egress 2>/dev/null || true
     rm -f "$DAEMON" "$CLI" \
-          "/etc/dbus-1/system.d/$BUS_NAME.conf" \
-          /etc/systemd/system/kiwi-killswitchd.service \
-          /etc/systemd/system/kiwi-killswitch-boot.service \
+          "$BUS_CONF" \
+          "$UNIT_DIR/kiwi-killswitchd.service" \
+          "$UNIT_DIR/kiwi-killswitch-boot.service" \
           /run/kiwi-killswitch.nft /run/kiwi-killswitch-boot.nft
     if [[ -d $ALL_LIB ]]; then
         gui_files_remove "$ALL_LIB" "$ALL_BIN" "$ALL_DATA"

@@ -161,13 +161,13 @@ netsettings` checks every cell of this table.
 | `auto_connect` | your VPN is off behind your trusted node, on elsewhere | stored; the network's own [Auto-connect](#auto-connect) counts | stored; the network's own counts | refused |
 | `dns_mode`, `dns_custom`, `dns_dot`, `dns_search` | where your lookups go | stored; every name goes to the network's resolvers | stored; every name goes to the network's resolvers | refused |
 | `bypass_subnets`, `allow_lan` | reachable around the tunnel, outbound | applies | applies: reachable around the mesh block, never for DNS | refused; a value set before is kept, but not used |
-| `mgmt_subnets` | reachable both ways, kept off the tunnel | applies | applies: outbound around the mesh block, and the routing rule | applies, but only as a way in: private networks only, and this computer can answer them but not connect to them |
+| `mgmt_subnets` | reachable both ways, kept off the tunnel | applies | applies: outbound around the mesh block, and the routing rule, less the network's own ranges | applies, but only as a way in: private networks only, and this computer can answer them but not connect to them |
 | `allow_in_ports`, `strict_input` | what may come in | applies | nothing inbound is filtered in this mode | applies |
 | `hardening` | standard, strict (forwarded traffic), paranoid (the network card) | applies | `strict` gives forwarded traffic the same DNS and mesh rules; `paranoid` acts as `strict` | `strict` and `paranoid` apply; `standard` is refused |
 | `hardening_confirmed`, `hardening_confirm_sec` | confirming paranoid, and its deadline | applies | nothing to confirm: no paranoid layer | applies |
 | `instant_apply` | changes apply at once | applies | applies | applies |
 | `developer_mode`, `deadman_sec` | the auto-disarm after arming | applies, also when you pick a mode from Off | applies, also when you pick a mode from Off | refused, and the timer never turns a locked computer off |
-| `doh_servers`, `doh_path` | looking up a VPN server's name while everything is blocked | applies, for the network's server | nothing is blocked in this mode | applies |
+| `doh_servers`, `doh_path` | looking up a VPN server's name while everything is blocked | applies, for the network's server | nothing is blocked in this mode | refused: the default servers and path are used |
 
 **Only its networks**, for one of your own connections, is not one of the
 settings above but a choice per connection (`kiwi-killswitch split on <name>`,
@@ -187,11 +187,13 @@ reason, and so are the settings of `own`: `vpn`, `mode`, `trusted_node`,
 
 The settings that would let traffic leave outside the tunnel, or switch the
 protection off unattended, are refused as well: `bypass_subnets`,
-`allow_lan`, `developer_mode`, `deadman_sec`, and `hardening` set to
-`standard`. A change to one of them that was staged before the lock
+`allow_lan`, `developer_mode`, `deadman_sec`, `hardening` set to
+`standard`, and `doh_servers` and `doh_path`, whose lookups leave beside the
+tunnel (a locked computer asks the default servers). A change to one of them that was staged before the lock
 came is dropped at Apply. A value that was in effect before the lock came is
 kept, but not used while the computer is locked: `standard` counts as
-`strict`, and the others as empty or off. `kiwi-killswitch config` shows what
+`strict`, the DNS-over-HTTPS settings as their defaults, and the others as
+empty or off. `kiwi-killswitch config` shows what
 is in effect. The auto-disarm timer (deadman) does not turn a locked computer
 off.
 

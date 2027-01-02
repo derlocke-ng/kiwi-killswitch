@@ -124,8 +124,10 @@ outside the node or the VPN while it changes. With two cards in use, such as
 Wi-Fi and mobile data, the one your computer sends through decides: the VPN
 goes off only when that one leads to the node.
 
-If you start the VPN by hand behind the node, it stays on until you come there
-the next time. Without a trusted node in the kill switch, your VPN is always
+It switches only a VPN connection (WireGuard, OpenVPN and the other VPN types
+of NetworkManager). A Wi-Fi or cable connection chosen as protected is never
+switched. If you start the VPN by hand behind the node, it stays on until you
+come there the next time. Without a trusted node in the kill switch, your VPN is always
 on. The connection has to be able to start without asking you for a password:
 in GNOME Settings, store it for all users. From a terminal:
 

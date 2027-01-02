@@ -3,6 +3,29 @@
 Releases of kiwi-killswitch. The newest is on top; its heading is the
 version in kiwi.manifest.
 
+## Unreleased
+
+Hardening, from an outside review of 0.8.2 and our own list. The update keeps
+your settings.
+
+- **Off means off.** When the kill switch's rules cannot be removed, Disarm
+  and `--panic` say so and keep it shown as blocking, instead of reporting
+  "off".
+- **A locked computer asks the default DNS-over-HTTPS servers.** `doh_servers`
+  and `doh_path` are set by the network there, like the other settings whose
+  traffic leaves beside the tunnel.
+- **Management ranges and the network's own ranges.** A wide management range
+  no longer takes the network's own addresses off its tunnel. A management
+  range that lies partly behind the VPN is now routed around it in full.
+- **An SSH session through a way in that was open before arming stays up.**
+- **Auto-connect switches VPN connections only**, never a Wi-Fi or cable
+  connection chosen as protected.
+- **Updates:** a new daemon that does not answer within 30 seconds is replaced
+  by the previous version again, and no half-written file is left. An
+  uninstall stops the daemon before it removes the rules.
+- Link-local and multicast ranges of a VPN are no longer counted as networks
+  of your own for *Only its networks*.
+
 ## 0.8.2 — 2027-01-01
 
 Fixes from an outside review of 0.8.1. The update keeps your settings.
