@@ -566,6 +566,11 @@ def notes(app):
           and "kept, but not used here" in (group_note(win, group_of(win, "allow_lan")) or "")
           and "never turns this computer off" in (group_note(win, group_of(win, "deadman_sec")) or "")
           and "does not allow Standard" in (group_note(win, group_of(win, "hardening")) or ""))
+    # the daemon refused them, and the app offered them until Apply failed
+    check("locked: the DoH servers and path are fixed too, and it says the default is used",
+          not win._settings["doh_servers"].row.get_sensitive() and not win._settings["doh_path"].row.get_sensitive()
+          and "the default is used" in (group_note(win, group_of(win, "doh_servers")) or ""),
+          group_note(win, group_of(win, "doh_servers")))
     win.destroy()
 
     win = window(FakeDaemon({"state": "dns-only", "mode": "node"}, config={"mode": "node"}), app)

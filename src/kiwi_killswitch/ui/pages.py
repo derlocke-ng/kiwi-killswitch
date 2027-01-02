@@ -86,7 +86,7 @@ class Pages:
             "trusted path.",
         )
         self._note(c, ("dns_custom", "dns_dot"))
-        self._entry(c, "dns_custom", "Resolver Address", "An IP address, e.g. 9.9.9.9")
+        self._entry(c, "dns_custom", "Resolver Address", "An IP address, e.g. 1.1.1.1")
         self._switch(c, "dns_dot", "DNS-over-TLS", "encrypt lookups to that resolver")
 
         s = Adw.PreferencesGroup(
@@ -396,7 +396,7 @@ class Pages:
             r,
             "doh_servers",
             "DNS-over-HTTPS Servers",
-            "Space separated IP addresses, e.g. 1.1.1.1 9.9.9.9",
+            "Space separated IP addresses, e.g. 1.1.1.1 8.8.8.8",
         )
         self._entry(r, "doh_path", "Query Path", "Usually /dns-query")
 

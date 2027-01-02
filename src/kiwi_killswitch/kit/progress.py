@@ -144,6 +144,8 @@ class JobArea(Gtk.Box):
         self._done = 0
         self._hide = None
 
+        self._window = None
+
         self.kiwi = KiwiProgress()
         self.title = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END)
         self.title.add_css_class("heading")
@@ -235,6 +237,32 @@ class JobArea(Gtk.Box):
 
         self._hide = GLib.timeout_add(1800 if ok else 6000, fold)
 
+    # ── closing the window while a command runs ───────────────────────────
+    def _keep_window(self) -> None:
+        """Closing the window ended the app, and with it the command's output:
+        the command died at the next line it wrote. The window is hidden
+        instead, and closes when the job has ended. Opening the app again
+        brings it back."""
+        window = self.get_root()
+        if self._window is None and isinstance(window, Gtk.Window):
+            self._window = window
+            window.connect("close-request", self._on_close)
+
+    def _on_close(self, window) -> bool:
+        if not self.busy:
+            return False
+        window.set_visible(False)
+        return True
+
+    def _let_go(self, ok: bool) -> None:
+        # a job started by on_done keeps it; a failure is shown
+        if self._window is None or self.busy or self._window.get_visible():
+            return
+        if ok:
+            self._window.destroy()  # close() does nothing for a hidden one
+        else:
+            self._window.present()
+
     # ── one command as a job ──────────────────────────────────────────────
     def run(self, label: str, argv: list[str], *, steps: int = 0, is_step=None, on_done=None):
         """Run argv with its output streamed into the pane. is_step(line)
@@ -242,6 +270,7 @@ class JobArea(Gtk.Box):
         is called on the main loop. stdin is closed, so a command that needs
         root asks through pkexec's dialog, not in a terminal nobody sees."""
         self.start(label, steps)
+        self._keep_window()
         self.log("\n$ " + " ".join(shlex.quote(a) for a in argv) + "\n")
 
         def line(text: str) -> bool:
@@ -252,8 +281,11 @@ class JobArea(Gtk.Box):
 
         def done(rc: int) -> bool:
             self.finish(rc == 0)
-            if on_done:
-                on_done(rc)
+            try:
+                if on_done:
+                    on_done(rc)
+            finally:
+                self._let_go(rc == 0)
             return False
 
         def worker() -> None:
@@ -264,13 +296,17 @@ class JobArea(Gtk.Box):
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",  # a file name in another encoding is no reason to stop
                     stdin=subprocess.DEVNULL,
                 )
-                for out in proc.stdout:
-                    GLib.idle_add(line, out)
+                with proc.stdout:
+                    for out in proc.stdout:
+                        GLib.idle_add(line, out)
                 rc = proc.wait()
-            except OSError as exc:
+            except (OSError, ValueError) as exc:
                 GLib.idle_add(line, f"{exc}\n")
-            GLib.idle_add(done, rc)
+            finally:
+                GLib.idle_add(done, rc)  # whatever happened: the next job has to be able to start
 
         threading.Thread(target=worker, daemon=True).start()

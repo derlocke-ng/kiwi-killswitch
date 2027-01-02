@@ -116,7 +116,10 @@ jobs:
           # kiwi installs the highest version tag; a lower one would never
           # reach anybody.
           latest="$(git tag -l | grep -E "$release_re" | grep -vxF "$TAG" | sed 's/^v//' | sort -V | tail -1 || true)"
-          if [[ -n $latest && "$(printf '%s\n' "$latest" "$version" | sort -V | tail -1)" != "$version" ]]; then
+          # v1.2, 1.2 and 1.2.0 are one version, and one tag only
+          num() { local n="${1#v}"; while [[ $n == *.0 ]]; do n="${n%.0}"; done; printf '%s' "$n"; }
+          if [[ -n $latest ]] && [[ "$(num "$latest")" == "$(num "$version")" ||
+                                    "$(printf '%s\n' "$latest" "$version" | sort -V | tail -1)" != "$version" ]]; then
               echo "::error::$version is not newer than the newest release, $latest"
               bad=1
           fi

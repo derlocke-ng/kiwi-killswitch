@@ -3,6 +3,47 @@
 Releases of kiwi-killswitch. The newest is on top; its heading is the
 version in kiwi.manifest.
 
+## 0.8.4 — 2027-01-02
+
+Hardening, from a second outside review and our own tests, and the current
+kit of kiwi-template. The update keeps your settings.
+
+- **`disarm` and `panic` when the rules cannot be removed.** `disarm` ends
+  with an error and the status says the rules still block; `panic` goes on to
+  `--panic` instead of printing "disarmed". The daemon keeps trying to remove
+  them, and keeps the management routes and DNS they need until it can.
+  See [Recovery](docs/recovery.md).
+- **Management ranges and the network's own range.** The rules for a wide
+  management range now leave the network's own range out, as its routes
+  already did. This holds for the answers of the way in on a locked
+  computer and for the block at boot as well.
+- **A locked computer shows the DNS-over-HTTPS servers and path as fixed** in
+  the app, as the daemon already treated them.
+- The rule that keeps an SSH session from before arming open is narrower.
+
+- **The default DNS-over-HTTPS servers are 1.1.1.1 and 8.8.8.8.** 9.9.9.9
+  filters what it answers, and no resolver that filters is a default. It also
+  answers the kill switch's requests with an error now (HTTP 505). A setting
+  that still has the old default, `1.1.1.1 9.9.9.9`, gets the new one. Any
+  other value stays as it is.
+- **An update waits for a new daemon that is still starting**, up to five
+  minutes. One that stopped or was started again, or that still does not
+  answer by then, is replaced by the previous version. The wait was 30
+  seconds, so a slow computer went back to the previous version at every
+  update. A daemon that hangs no longer stretches the wait. The rules stay in
+  force throughout. See [Install](docs/install.md).
+- **An update that cannot put the previous version back in full** (a full
+  disk) keeps that version's files and says where. One that stops part-way,
+  at a file it cannot write, says whether the previous version runs again.
+  An uninstall whose rules cannot be removed stops before it deletes
+  anything.
+- An install that was stopped between swapping the app's old folder for the
+  new one puts the old folder back first.
+- The kit of kiwi-template 0.1.9 (kit 0.1.9): About credits kiwi-icons for the
+  icon, and settings are written atomically.
+- `tools/check-version.sh` checks that the version is the same in every file.
+  The release check counts v1.2 and v1.2.0 as the same version.
+
 ## 0.8.3 — 2027-01-02
 
 Hardening, from an outside review of 0.8.2 and our own list. The update keeps
@@ -11,9 +52,10 @@ your settings.
 - **Off means off.** When the kill switch's rules cannot be removed, Disarm
   and `--panic` say so and keep it shown as blocking, instead of reporting
   "off".
-- **A locked computer asks the default DNS-over-HTTPS servers.** `doh_servers`
-  and `doh_path` are set by the network there, like the other settings whose
-  traffic leaves beside the tunnel.
+- **A locked computer asks the default DNS-over-HTTPS servers.** The network's
+  file has no setting for them, so `doh_servers` and `doh_path` take their
+  defaults there. A value set before the lock is kept, but not used while the
+  lock is in force.
 - **Management ranges and the network's own ranges.** A wide management range
   no longer takes the network's own addresses off its tunnel. A management
   range that lies partly behind the VPN is now routed around it in full.

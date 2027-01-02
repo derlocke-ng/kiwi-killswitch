@@ -24,8 +24,9 @@ network locks, `disarm` is refused; use `panic` below.
 kiwi-killswitch panic
 ```
 
-`panic` first asks the daemon to disarm. If the daemon does not answer or
-refuses, the command runs `/usr/local/sbin/kiwi-killswitchd --panic` as root:
+`panic` first asks the daemon to disarm. If the daemon does not answer,
+refuses, or could not remove the rules, the command runs
+`/usr/local/sbin/kiwi-killswitchd --panic` as root:
 directly when you are root already, else through the first of `sudo`, `doas`,
 `run0` or `pkexec` it finds. You can also run it yourself:
 
@@ -51,6 +52,11 @@ read-only, the rules are still removed, but the daemon stays stopped: it
 would read the old settings and block again at once. The command says so and
 ends with exit status 1. The network stays open until you reboot; a reboot
 blocks again. Make `/etc/kiwi-killswitch` writable, then run `--panic` again.
+
+If the firewall tables cannot be deleted, `--panic` says that the rules still
+block everything and ends with exit status 1. The daemon it started again
+keeps trying to remove them. Run `--panic` again, or remove them by hand as
+below.
 
 ## By hand
 

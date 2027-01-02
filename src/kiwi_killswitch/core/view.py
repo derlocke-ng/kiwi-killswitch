@@ -32,7 +32,7 @@ OWN_KEYS = (
     "dns_dot",
     "dns_search",
 )
-LOCK_KEYS = ("bypass_subnets", "allow_lan", "developer_mode", "deadman_sec")
+LOCK_KEYS = ("bypass_subnets", "allow_lan", "developer_mode", "deadman_sec", "doh_servers", "doh_path")
 KILL_KEYS = (
     "bypass_subnets",
     "allow_lan",
@@ -301,6 +301,8 @@ LOCK_WORDS = {  # refused on a locked computer
     "allow_lan": "Set by your network; yours is kept, but not used here",
     "developer_mode": "Set by your network; the timer never turns this computer off",
     "deadman_sec": "Set by your network; the timer never turns this computer off",
+    "doh_servers": "Fixed on a computer your network manages: the default is used, yours is kept",
+    "doh_path": "Fixed on a computer your network manages: the default is used, yours is kept",
 }
 
 

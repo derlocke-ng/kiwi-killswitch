@@ -16,10 +16,21 @@ make insensitive while refreshing), `header.kit_title` the Adw.WindowTitle.
 
 from __future__ import annotations
 
-from gi.repository import Adw, Gio, Gtk
+from gi.repository import Adw, Gio, GLib, Gtk
 
 from . import about
 from .info import AppInfo
+
+
+def _open_uri(window, uri: str) -> None:
+    def opened(launcher, result) -> None:
+        try:
+            launcher.launch_finish(result)
+        except GLib.Error as exc:
+            if not exc.matches(Gtk.DialogError.quark(), Gtk.DialogError.DISMISSED):
+                Gtk.AlertDialog(message="The page could not be opened", detail=uri).show(window)
+
+    Gtk.UriLauncher(uri=uri).launch(window, None, opened)
 
 
 def _action(window, name: str, callback, accel: str | None = None) -> None:
@@ -62,7 +73,7 @@ def build(
         _action(
             window,
             "help",
-            lambda: Gtk.UriLauncher(uri=info.help_uri()).launch(window, None, None, None),
+            lambda: _open_uri(window, info.help_uri()),
             "F1",
         )
     fixed.append(f"About {info.name}", "win.about")

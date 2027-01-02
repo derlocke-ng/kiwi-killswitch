@@ -13,6 +13,7 @@ import base64
 import contextlib
 import shutil
 import subprocess
+import threading
 
 from . import kiwi_icon
 from .info import AppInfo
@@ -48,8 +49,10 @@ def is_custom(store: Store) -> bool:
     )
 
 
-def apply(info: AppInfo, store: Store) -> str | None:
-    """Write the icon the settings ask for. Returns an error text, or None."""
+def apply(info: AppInfo, store: Store, *, cache: bool = True) -> str | None:
+    """Write the icon the settings ask for. Returns an error text, or None.
+    cache=False: without the icon cache, which can take seconds — call
+    refresh_cache in a thread then."""
     own, color, style = store["kit.icon_file"], store["kit.icon_color"], store["kit.icon_style"]
     out = target(info)
     try:
@@ -80,12 +83,20 @@ def apply(info: AppInfo, store: Store) -> str | None:
         tmp.replace(out)
     except (OSError, ValueError, KeyError) as exc:
         return str(exc)
+    if cache:
+        refresh_cache(info)
+    return None
+
+
+_cache_lock = threading.Lock()
+
+
+def refresh_cache(info: AppInfo) -> None:
     if shutil.which("gtk-update-icon-cache"):
-        with contextlib.suppress(OSError, subprocess.SubprocessError):
+        with _cache_lock, contextlib.suppress(OSError, subprocess.SubprocessError):
             subprocess.run(
                 ["gtk-update-icon-cache", "-qtf", str(info.hicolor_dir())],
                 timeout=20,
                 capture_output=True,
                 stdin=subprocess.DEVNULL,
             )
-    return None

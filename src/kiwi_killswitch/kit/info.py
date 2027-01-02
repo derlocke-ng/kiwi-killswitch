@@ -19,6 +19,7 @@ class AppInfo:
     version: str
     description: str = ""  # one line, as in kiwi.manifest
     homepage: str = ""  # https://github.com/…/<app>
+    developer: str = ""  # who makes it, as About names them: "derlocke-ng"
     docs: str = ""  # the page the menu's Help opens; default: the homepage
     glyph: str | None = None  # key in kiwi_icon.GLYPHS, drawn in the app icon
     # The colourway the stock icon is drawn in, when that is not the glyph's
