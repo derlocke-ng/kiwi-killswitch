@@ -3,7 +3,7 @@
 Releases of kiwi-killswitch. The newest is on top; its heading is the
 version in kiwi.manifest.
 
-## Unreleased
+## 0.8.3 — 2027-01-02
 
 Hardening, from an outside review of 0.8.2 and our own list. The update keeps
 your settings.
